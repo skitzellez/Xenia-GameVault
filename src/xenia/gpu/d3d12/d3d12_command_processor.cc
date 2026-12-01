@@ -9,12 +9,15 @@
 
 #include "xenia/base/gv_perf.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
+
+#include "xenia/base/gv_display.h"
 #include <optional>
 #include "xenia/base/spartan_trace.h"
 #include <fstream>
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
+#include <set>
 #include <vector>
 #include <atomic>
 #include <chrono>
@@ -96,6 +99,15 @@ DEFINE_string(gv_probe_after_ps, "",
               "D3D12");
 DEFINE_int32(gv_probe_draw_every, 0, "Game Vault debugging: during a sequence trace, snapshot the bound color target after every N-th colour draw (0 = off).", "D3D12");
 DEFINE_int32(gv_readback_full_max_kb, 512, "Game Vault: with readback_resolve = \"full\", only copies up to this size (KB) wait for the GPU; bigger ones take the fast path. 0 = all full.", "D3D12");
+DEFINE_int32(gv_readback_max_kb, 0, "Game Vault: resolves bigger than this many KB are not read back (a game that only needs small ones, for its brightness). 0 = no limit.", "D3D12");
+DEFINE_bool(gv_readback_resolve_at_fence, false,
+            "Game Vault: with readback_resolve = fast and deferred, the data is in memory before the game is told how far "
+            "the GPU got (exact, one wait), instead of some time later.",
+            "D3D12");
+DEFINE_int32(gv_readback_memexport_mode, 0,
+             "Game Vault: with readback_memexport, 0 = wait for the GPU after each draw, 1 = never wait, the data "
+             "arrives once the GPU is done, 2 = wait once, when the game is told how far the GPU got, 3 = the same, for the batch before the last.",
+             "D3D12");
 DEFINE_bool(gv_drop_superseded_readbacks, false, "Game Vault: drop pending deferred read-backs fully covered by a newer one (did not matter for Naughty Bear; off).", "D3D12");
 DEFINE_bool(d3d12_log_draw_pairs, false,
             "Game Vault debugging: log each new vertex/pixel shader pair once, with its primitive, vertex count, "
@@ -2036,6 +2048,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
 
   gv_readback_pending_.clear();
+  gv_exports_pending_ = 0;
   if (gv_readback_ring_mapping_) {
     D3D12_RANGE written = {};
     gv_readback_ring_->Unmap(0, &written);
@@ -2952,6 +2965,36 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   EndSubmission(true);
 }
 
+void D3D12CommandProcessor::GvBeforeGuestFence() {
+  if (cvars::gv_readback_resolve_at_fence && !gv_readback_pending_.empty()) {
+    const uint64_t last = gv_readback_pending_.back().submission;
+    if (last < GetCurrentSubmission()) {
+      CheckSubmissionCompletion(last);
+      GvPumpReadbacks();
+    } else if (AwaitAllQueueOperationsCompletion()) {
+      GvPumpReadbacks();
+    }
+    return;
+  }
+  if (!gv_exports_pending_ || cvars::gv_readback_memexport_mode < 2) {
+    return;
+  }
+  if (cvars::gv_readback_memexport_mode == 3) {
+    if (gv_fenced_export_submission_ < GetCurrentSubmission()) {
+      CheckSubmissionCompletion(gv_fenced_export_submission_);
+    }
+    GvPumpReadbacks();
+    gv_fenced_export_submission_ = gv_last_export_submission_;
+    return;
+  }
+  if (gv_last_export_submission_ < GetCurrentSubmission()) {
+    CheckSubmissionCompletion(gv_last_export_submission_);
+    GvPumpReadbacks();
+  } else if (AwaitAllQueueOperationsCompletion()) {
+    GvPumpReadbacks();
+  }
+}
+
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {
   if (!gv_readback_pending_.empty()) {
     completion_timeline_->UpdateCompletedSubmission();
@@ -3514,6 +3557,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       pixel_shader && (pixel_shader->memexport_eM_written() != 0);
   const bool memexport_used = memexport_used_vertex || memexport_used_pixel;
 
+  // Game Vault: memory export draws start on the GPU as soon as the last of them is recorded, so the wait for their
+  // data is short and doesn't cover the rest of the frame.
+  if (gv_exports_pending_ && !memexport_used_vertex && submission_open_ &&
+      cvars::gv_readback_memexport_mode >= 2 && gv_last_export_submission_ == GetCurrentSubmission() &&
+      CanEndSubmissionImmediately()) {
+    EndSubmission(false);
+  }
   if (!BeginSubmission(true)) {
     return false;
   }
@@ -3807,7 +3857,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         }
         vfetch_addresses[vfetch_current_queued] =
             vfetch_constant.address & 0x07FFFFFF;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
+        // Game Vault: Disney Infinity 3.0 gives the largest size there is (64 MB) to buffers near the end of
+        // memory. The GPU reads only what the draw uses, so the part past the end doesn't stop the draw.
+        vfetch_sizes[vfetch_current_queued] =
+            std::min(uint32_t(vfetch_constant.size),
+                     (SharedMemory::kBufferSize >> 2) - vfetch_addresses[vfetch_current_queued]);
+        ++vfetch_current_queued;
       }
     }
 
@@ -3870,18 +3925,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // the result.
   uint32_t memexport_total_size = 0;
   bool memexport_snapshot_taken = false;
+  bool gv_export_ring = false;
+  uint64_t gv_export_start = 0;
   if (memexport_used && GetGPUSetting(GPUSetting::ReadbackMemexport)) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
       memexport_total_size += memexport_range.size_bytes;
     }
     if (memexport_total_size != 0) {
+      gv_export_ring = cvars::gv_readback_memexport_mode > 0 &&
+                       GvReadbackRingAllocate(memexport_total_size * 2, &gv_export_start);
       ID3D12Resource* readback_buffer =
-          RequestReadbackBuffer(memexport_total_size * 2);
+          gv_export_ring ? gv_readback_ring_.Get()
+                         : RequestReadbackBuffer(memexport_total_size * 2);
       if (readback_buffer != nullptr) {
         shared_memory_->UseAsCopySource();
         SubmitBarriers();
         ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
-        uint32_t readback_buffer_offset = 0;
+        uint64_t readback_buffer_offset =
+            gv_export_ring ? gv_export_start % gv_readback_ring_->GetDesc().Width : 0;
         for (const draw_util::MemExportRange& memexport_range :
              memexport_ranges_) {
           deferred_command_list_.D3DCopyBufferRegion(
@@ -4090,12 +4151,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     if (memexport_snapshot_taken) {
       // Read the exported data on the CPU.
       ID3D12Resource* readback_buffer =
-          RequestReadbackBuffer(memexport_total_size * 2);
+          gv_export_ring ? gv_readback_ring_.Get()
+                         : RequestReadbackBuffer(memexport_total_size * 2);
       if (readback_buffer != nullptr) {
         shared_memory_->UseAsCopySource();
         SubmitBarriers();
         ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
-        uint32_t readback_buffer_offset = memexport_total_size;
+        uint64_t readback_buffer_offset =
+            memexport_total_size +
+            (gv_export_ring ? gv_export_start % gv_readback_ring_->GetDesc().Width : 0);
         for (const draw_util::MemExportRange& memexport_range :
              memexport_ranges_) {
           uint32_t memexport_range_size = memexport_range.size_bytes;
@@ -4104,7 +4168,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
               memexport_range.base_address_dwords << 2, memexport_range_size);
           readback_buffer_offset += memexport_range_size;
         }
-        if (AwaitAllQueueOperationsCompletion()) {
+        if (gv_export_ring) {
+          GvPendingReadback pending{gv_export_start, memexport_total_size, 0, GetCurrentSubmission(), {}};
+          for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+            pending.exports.emplace_back(memexport_range.base_address_dwords << 2, memexport_range.size_bytes);
+          }
+          gv_readback_pending_.push_back(std::move(pending));
+          ++gv_exports_pending_;
+          gv_last_export_submission_ = GetCurrentSubmission();
+        } else if (AwaitAllQueueOperationsCompletion()) {
           D3D12_RANGE readback_range;
           readback_range.Begin = 0;
           readback_range.End = memexport_total_size * 2;
@@ -4445,6 +4517,15 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         texture_cache_->GetCurrentScaledResolveBufferBaseOffset();
   }
 
+  {
+    static std::set<uint32_t> gv_sizes;  // each size once, to choose the limit for a game
+    if (gv_sizes.size() < 64 && gv_sizes.insert(readback_length).second) {
+      XELOGI("Game Vault: resolve read-back of {} bytes (first at 0x{:08X})", readback_length, written_address);
+    }
+  }
+  if (cvars::gv_readback_max_kb > 0 && readback_length > uint32_t(cvars::gv_readback_max_kb) * 1024u) {
+    return true;
+  }
   ReadbackResolveMode readback_mode = GetReadbackResolveMode();
   // Game Vault: "full" waits for the GPU on every read-back. Source engine games need it for their letters (small
   // copies), but waiting on the big ones (whole frames) too made Left 4 Dead 2 play badly with stutters (2026-11-10).
@@ -4785,6 +4866,32 @@ void D3D12CommandProcessor::GvPumpReadbacks() {
   while (!gv_readback_pending_.empty() &&
          gv_readback_pending_.front().submission <= completed) {
     const GvPendingReadback& readback = gv_readback_pending_.front();
+    if (!readback.exports.empty()) {
+      // Only the bytes the draw changed, as the game may write around them.
+      const uint8_t* before = gv_readback_ring_mapping_ + readback.start % ring_size;
+      const uint8_t* after = before + readback.length;
+      for (const auto& range : readback.exports) {
+        uint8_t* guest = memory_->TranslatePhysical(range.first);
+        uint32_t i = 0;
+        for (; i + 8 <= range.second; i += 8) {
+          uint64_t a, b;
+          std::memcpy(&a, after + i, 8);
+          std::memcpy(&b, before + i, 8);
+          if (a == b) continue;
+          for (uint32_t j = i; j < i + 8; ++j) {
+            if (after[j] != before[j]) guest[j] = after[j];
+          }
+        }
+        for (; i < range.second; ++i) {
+          if (after[i] != before[i]) guest[i] = after[i];
+        }
+        before += range.second;
+        after += range.second;
+      }
+      --gv_exports_pending_;
+      gv_readback_pending_.pop_front();
+      continue;
+    }
     memory::vastcpy(memory_->TranslatePhysical(readback.address),
                     gv_readback_ring_mapping_ + readback.start % ring_size,
                     readback.length);

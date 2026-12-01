@@ -217,6 +217,9 @@ class SmbGame : public xe::filesystem::NetFile {
     }
     xe::gv_perf::Scope gv_scope(xe::gv_perf::net_read);
     std::unique_lock<std::mutex> lock(lock_);
+    if (OneOff(offset, length) && ReadNet(main_, offset, static_cast<uint8_t*>(buffer), length)) {
+      return true;
+    }
     auto* out = static_cast<uint8_t*>(buffer);
     while (length) {
       uint64_t chunk = offset / kChunk;
@@ -237,7 +240,38 @@ class SmbGame : public xe::filesystem::NetFile {
     return true;
   }
 
+  bool ReadShort(uint64_t offset, void* buffer, size_t length) override {
+    if (offset > size_ || length > size_ - offset) {
+      return false;
+    }
+    {
+      std::unique_lock<std::mutex> lock(lock_);
+      if (!Find(offset / kChunk) && ReadNet(main_, offset, static_cast<uint8_t*>(buffer), length)) {
+        return true;
+      }
+    }
+    return Read(offset, buffer, length);
+  }
+
  private:
+  // Game Vault: a game that jumps around its disc (Disney Infinity 3.0: 32 KB here and there) waited ~100 ms for
+  // a whole piece each time. The first short read of a piece is sent for alone; the piece comes with the second.
+  bool OneOff(uint64_t offset, size_t length) {
+    const uint64_t chunk = offset / kChunk;
+    if (length > 128 * 1024 || (offset + length - 1) / kChunk != chunk || Find(chunk) ||
+        inflight_ == int64_t(chunk) || int64_t(chunk) == last_ || int64_t(chunk) == last_ + 1) {
+      return false;
+    }
+    for (auto& t : touched_) {
+      if (t == int64_t(chunk)) {
+        t = -1;
+        return false;
+      }
+    }
+    touched_[touched_at_++ % touched_.size()] = int64_t(chunk);
+    return true;
+  }
+
   struct Slot {
     int64_t chunk = -1;
     uint64_t used = 0;
@@ -466,6 +500,8 @@ class SmbGame : public xe::filesystem::NetFile {
   uint64_t clock_ = 0;
   int64_t last_ = -1, inflight_ = -1;
   uint64_t ahead_from_ = 1, ahead_to_ = 0;
+  std::vector<int64_t> touched_ = std::vector<int64_t>(256, -1);   // pieces with one short read so far
+  size_t touched_at_ = 0;
   uint64_t ahead_hits_ = 0, ahead_waits_ = 0, misses_ = 0;
   bool stop_ = false, ahead_failed_ = false;
   std::thread ahead_thread_;

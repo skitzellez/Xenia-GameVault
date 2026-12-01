@@ -27,6 +27,10 @@ class Portal {
 
   virtual bool IsConnected() = 0;
 
+  // Game Vault: a read that brings nothing reports "no news" (state 0). Disney Infinity reads at its start until
+  // the base says so.
+  virtual bool ReportsNoNews() const { return false; }
+
   virtual X_STATUS Read(std::span<uint8_t> data, uint32_t& bytes_read,
                         uint16_t& state);
   virtual X_STATUS Write(std::span<uint8_t> data);

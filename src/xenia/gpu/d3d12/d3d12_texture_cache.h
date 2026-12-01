@@ -730,26 +730,28 @@ class D3D12TextureCache final : public TextureCache {
   // Whether decompression is needed on the host (Direct3D only allows creation
   // of block-compressed textures with 4x4-aligned dimensions on PC).
   bool IsDecompressionNeeded(xenos::TextureFormat format, uint32_t width,
-                             uint32_t height) const;
+                             uint32_t height, bool is_cube) const;
   DXGI_FORMAT GetDXGIResourceFormat(xenos::TextureFormat format, uint32_t width,
-                                    uint32_t height) const {
+                                    uint32_t height, bool is_cube) const {
     const HostFormat& host_format = host_formats_[uint32_t(format)];
-    return IsDecompressionNeeded(format, width, height)
+    return IsDecompressionNeeded(format, width, height, is_cube)
                ? host_format.dxgi_format_uncompressed
                : host_format.dxgi_format_resource;
   }
   DXGI_FORMAT GetDXGIResourceFormat(TextureKey key) const {
-    return GetDXGIResourceFormat(key.format, key.GetWidth(), key.GetHeight());
+    return GetDXGIResourceFormat(key.format, key.GetWidth(), key.GetHeight(),
+                  key.dimension == xenos::DataDimension::kCube);
   }
   DXGI_FORMAT GetDXGIUnormFormat(xenos::TextureFormat format, uint32_t width,
-                                 uint32_t height) const {
+                                 uint32_t height, bool is_cube) const {
     const HostFormat& host_format = host_formats_[uint32_t(format)];
-    return IsDecompressionNeeded(format, width, height)
+    return IsDecompressionNeeded(format, width, height, is_cube)
                ? host_format.dxgi_format_uncompressed
                : host_format.dxgi_format_unsigned;
   }
   DXGI_FORMAT GetDXGIUnormFormat(TextureKey key) const {
-    return GetDXGIUnormFormat(key.format, key.GetWidth(), key.GetHeight());
+    return GetDXGIUnormFormat(key.format, key.GetWidth(), key.GetHeight(),
+                  key.dimension == xenos::DataDimension::kCube);
   }
 
   LoadShaderIndex GetLoadShaderIndex(TextureKey key) const;

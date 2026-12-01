@@ -14,6 +14,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
@@ -409,6 +410,28 @@ static std::atomic<uint32_t> gv_lazy_failures_{0};
 void GameVaultSetLazyPhysicalCommit(bool on) { gv_lazy_physical_commit_ = on; }
 uint64_t GameVaultLazyCommittedBytes() { return gv_lazy_committed_bytes_; }
 
+DEFINE_bool(gv_fault_skip_query, true,
+            "Game Vault: do not ask Windows about a page at every write watch fault when the page is known to have "
+            "memory (Disney Infinity 3.0: 1,000 faults a second, ~0.5 ms each under the lock everything waits for).",
+            "Memory");
+// Host pages of the physical memory views (0xA0000000-0xFFFFFFFF) seen with
+// memory behind them. Views of a section are never decommitted.
+static std::atomic<uint64_t> gv_page_has_memory_[0x60000000u >> 12 >> 6];
+static bool GvPageHasMemory(uint64_t fault, uint64_t virtual_membase) {
+  const uint64_t page = (fault - virtual_membase - 0xA0000000ull) >> 12;
+  return fault - virtual_membase >= 0xA0000000ull && page < (0x60000000u >> 12) && cvars::gv_fault_skip_query &&
+         ((gv_page_has_memory_[page >> 6].load(std::memory_order_relaxed) >> (page & 63)) & 1);
+}
+static void GvNotePagesWithMemory(uint64_t start, uint64_t end, uint64_t virtual_membase) {
+  const uint64_t first = virtual_membase + 0xA0000000ull, last = virtual_membase + 0x100000000ull;
+  start = std::max(start, first);
+  end = std::min(end, last);
+  for (uint64_t a = start; a < end; a += 0x1000) {
+    const uint64_t page = (a - first) >> 12;
+    gv_page_has_memory_[page >> 6].fetch_or(uint64_t(1) << (page & 63), std::memory_order_relaxed);
+  }
+}
+
 // True when the fault was on a physical-memory page that had no host memory
 // yet and now has: the access runs again.
 static bool GameVaultCommitOnTouch(uint64_t fault, uint64_t virtual_membase,
@@ -427,6 +450,11 @@ static bool GameVaultCommitOnTouch(uint64_t fault, uint64_t virtual_membase,
   MEMORY_BASIC_INFORMATION info = {};
   if (!VirtualQuery(reinterpret_cast<void*>(fault), &info, sizeof(info)) ||
       info.State != MEM_RESERVE) {
+    if (info.State == MEM_COMMIT) {
+      const uint64_t run = uint64_t(info.BaseAddress);
+      const uint64_t from = std::max(run, fault & ~uint64_t(0xFFFFF));
+      GvNotePagesWithMemory(from, std::min(run + info.RegionSize, from + 0x400000), virtual_membase);
+    }
     return false;
   }
   // 64 KB around the touch, kept inside the uncommitted run.
@@ -450,6 +478,7 @@ static bool GameVaultCommitOnTouch(uint64_t fault, uint64_t virtual_membase,
     }
   }
   gv_lazy_committed_bytes_.fetch_add(end - start, std::memory_order_relaxed);
+  GvNotePagesWithMemory(start, end, virtual_membase);
   return true;
 }
 #endif  // XE_PLATFORM_WIN32
@@ -528,6 +557,12 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
     return false;
 #else
 #if XE_PLATFORM_WIN32
+    // Game Vault: a watch on a page with memory. The callback knows from its own page table whether the watch is
+    // still there (as on Linux and macOS), without asking Windows twice under the lock.
+    if (access_violation_callback_ && GvPageHasMemory(ex->fault_address(), uint64_t(virtual_membase_))) {
+      return access_violation_callback_(std::move(lock), access_violation_callback_context_, fault_host_address,
+                                        is_write, ex);
+    }
     if (GameVaultCommitOnTouch(ex->fault_address(), uint64_t(virtual_membase_),
                                uint64_t(physical_membase_))) {
       return true;

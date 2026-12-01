@@ -77,6 +77,9 @@ class DiscImageDevice : public Device {
     size_t root_size;    // Size (bytes) of root.
   } ParseState;
 
+  // Game Vault: a folder of the disc. Kept for the next time the same disc is opened (it is opened three times to
+  // start a game; from the network each time took 35 s with Disney Infinity 3.0's hundreds of folders).
+  bool ReadFolder(size_t offset, std::vector<uint8_t>& buffer);
   Error Verify(ParseState* state);
   bool VerifyMagic(ParseState* state, size_t offset);
   Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);

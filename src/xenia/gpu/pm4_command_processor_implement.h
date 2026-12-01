@@ -659,6 +659,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_INTERRUPT(
     uint32_t packet, uint32_t count) XE_RESTRICT {
   SCOPE_profile_cpu_f("gpu");
 
+  COMMAND_PROCESSOR::GvBeforeGuestFence();
   // generate interrupt from the command stream
   uint32_t cpu_mask = reader_.ReadAndSwap<uint32_t>();
   for (int n = 0; n < 6; n++) {
@@ -783,7 +784,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
           // User wants it fast and dangerous.
           // do nothing
         } else {
-          xe::threading::Sleep(std::chrono::milliseconds(wait / 0x100));
+          if (cvars::gv_wait_poll_us > 0) {
+            gv_display::WaitUs(cvars::gv_wait_poll_us);
+          } else {
+            xe::threading::Sleep(std::chrono::milliseconds(wait / 0x100));
+          }
           ReturnFromWait();
         }
 
@@ -928,6 +933,7 @@ XE_NOINLINE
 bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
     uint32_t packet, uint32_t count) XE_RESTRICT {
   // generate a VS|PS_done event
+  COMMAND_PROCESSOR::GvBeforeGuestFence();
   uint32_t initiator = reader_.ReadAndSwap<uint32_t>();
   uint32_t address = reader_.ReadAndSwap<uint32_t>();
   uint32_t value = reader_.ReadAndSwap<uint32_t>();

@@ -24,6 +24,11 @@ DEFINE_bool(gv_request_range_lock_free, true,
             "lock the game's threads share.",
             "GPU");
 
+DEFINE_int32(gv_invalidate_pages, 64,
+             "Game Vault: how many 4 KB pages around a game write go to the GPU again (8, 16, 32 or 64). Fewer sends less "
+             "data for games that write here and there, more catches long writes with fewer faults.",
+             "GPU");
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -592,7 +597,16 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   auto global_lock = global_critical_region_.Acquire();
   xe::gv_perf::mem_faults.fetch_add(1, std::memory_order_relaxed);
 
-  if (!exact_range) {
+  const uint32_t gv_pages = uint32_t(cvars::gv_invalidate_pages);
+  if (!exact_range && gv_pages && gv_pages < 64) {
+    // Game Vault: the same, in smaller steps.
+    const uint32_t low = page_first & ~(gv_pages - 1), high = page_last | (gv_pages - 1);
+    const auto gpu_wrote = [this](uint32_t page) {
+      return (system_page_flags_valid_and_gpu_written_[page >> 6] >> (page & 63)) & 1;
+    };
+    while (page_first > low && !gpu_wrote(page_first - 1)) --page_first;
+    while (page_last < high && !gpu_wrote(page_last + 1)) ++page_last;
+  } else if (!exact_range) {
     // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
     // invalidated - if no GPU-written data nearby that was not intended to be
     // invalidated since it's not in sync with CPU memory and can't be

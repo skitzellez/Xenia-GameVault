@@ -18,6 +18,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/gv_display.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
@@ -29,6 +30,10 @@
 #include <winrt/Windows.UI.Core.h>
 #endif
 
+DEFINE_bool(gv_vblank_display_lock, false,
+            "Game Vault test: the emulated vertical blank follows the TV's refresh (59.94 Hz on the Xbox, read from "
+            "the swap chain), so each game frame stays on screen equally long. Needs gv_vblank_steady.",
+            "GPU");
 DEFINE_bool(
     d3d12_allow_variable_refresh_rate_and_tearing, !XE_PLATFORM_WINRT,
     "In fullscreen, allow using variable refresh rate on displays supporting "
@@ -1177,6 +1182,12 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
                                 std::chrono::steady_clock::now() - gv_present_start)
                                 .count());
   ++gv_present_count;
+  if (cvars::gv_vblank_display_lock) {
+    DXGI_FRAME_STATISTICS gv_stats = {};
+    if (SUCCEEDED(paint_context_.swap_chain->GetFrameStatistics(&gv_stats))) {
+      gv_display::OnSync(gv_stats.SyncQPCTime.QuadPart);
+    }
+  }
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.

@@ -28,6 +28,7 @@ namespace {
 
 constexpr uint8_t kHeader0 = 0x0B;
 constexpr uint8_t kHeader1 = 0x14;
+constexpr uint8_t kInfinityHeader1 = 0x15;
 // The real portal reports its figures about every 8 ms; between reports a read finds nothing.
 constexpr auto kStatusInterval = std::chrono::milliseconds(8);
 constexpr uint32_t kLogLimit = 80;
@@ -87,7 +88,9 @@ std::string SafeFileName(const std::string& name) {
 
 }  // namespace
 
-VirtualPortal::VirtualPortal() : Portal() {}
+VirtualPortal::VirtualPortal() : Portal() {
+  infinity_.note = [this](const std::string& line) { Note(line); };
+}
 VirtualPortal::~VirtualPortal() {
   if (log_) std::fclose(log_);
 }
@@ -119,6 +122,13 @@ void VirtualPortal::SetEnabled(bool enabled) {
     commands_logged_ = 0;
     reads_logged_ = 0;
   }
+}
+
+void VirtualPortal::SetInfinity(bool on) {
+  if (infinity_on_ != on) Note(on ? "Disney Infinity base on" : "Disney Infinity base off");
+  infinity_on_ = on;
+  infinity_logged_ = 0;
+  infinity_.Reset();
 }
 
 void VirtualPortal::SetFigureFolder(const std::filesystem::path& folder) {
@@ -379,6 +389,15 @@ void VirtualPortal::HandleCommand(const uint8_t* cmd, size_t size) {
 }
 
 X_STATUS VirtualPortal::WriteInternal(std::span<uint8_t> data) {
+  if (infinity_on_) {
+    if (infinity_logged_ < 400) {
+      ++infinity_logged_;
+      Note(fmt::format("game sent {}", Hex(data.data(), data.size())));
+    }
+    const size_t at = data.size() >= 2 && data[0] == kHeader0 && data[1] == kInfinityHeader1 ? 2 : 0;
+    infinity_.Command(data.data() + at, data.size() - at);
+    return X_ERROR_SUCCESS;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   const uint8_t* cmd = data.data();
   size_t size = data.size();
@@ -397,6 +416,25 @@ X_STATUS VirtualPortal::WriteInternal(std::span<uint8_t> data) {
 }
 
 X_STATUS VirtualPortal::ReadInternal(std::span<uint8_t> data, int32_t& read_count) {
+  if (infinity_on_) {
+    std::array<uint8_t, InfinityBase::kMessageSize> message{};
+    if (!infinity_.NextMessage(message)) {
+      read_count = 0;  // nothing new
+      return X_ERROR_SUCCESS;
+    }
+    Reply packet{};
+    packet[0] = kHeader0;
+    packet[1] = kInfinityHeader1;
+    std::memcpy(packet.data() + 2, message.data(), message.size());
+    const size_t size = std::min(data.size(), packet.size());
+    std::memcpy(data.data(), packet.data(), size);
+    read_count = int32_t(size);
+    if (infinity_logged_ < 400) {
+      ++infinity_logged_;
+      Note(fmt::format("reply {}", Hex(packet.data(), size)));
+    }
+    return X_ERROR_SUCCESS;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   Reply r{};
   bool status = false;

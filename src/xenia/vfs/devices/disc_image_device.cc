@@ -14,6 +14,9 @@
 
 #include "xenia/vfs/devices/disc_image_device.h"
 
+#include <mutex>
+#include <unordered_map>
+
 #include "xenia/base/gv_perf.h"
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
@@ -32,6 +35,37 @@ DiscImageDevice::DiscImageDevice(const std::string_view mount_path,
     : Device(mount_path), name_("GDFX"), host_path_(host_path) {}
 
 DiscImageDevice::~DiscImageDevice() = default;
+
+bool DiscImageDevice::ReadFolder(size_t offset, std::vector<uint8_t>& buffer) {
+  static std::mutex mutex;
+  static std::filesystem::path path;
+  static size_t size = 0;
+  static std::unordered_map<size_t, std::vector<uint8_t>> folders;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (path != host_path_ || size != image_size_) {
+    folders.clear();
+    path = host_path_;
+    size = image_size_;
+  }
+  auto it = folders.find(offset);
+  if (it != folders.end() && it->second.size() == buffer.size()) {
+    buffer = it->second;
+    return true;
+  }
+  size_t bytes_read = 0;
+#if XE_PLATFORM_WINRT
+  auto net = on_network_ ? filesystem::GetNetFile(host_path_) : nullptr;
+  if (net && buffer.size() <= 65536 && offset <= image_size_ && buffer.size() <= image_size_ - offset &&
+      net->ReadShort(offset, buffer.data(), buffer.size())) {
+    bytes_read = buffer.size();
+  } else
+#endif
+  if (!ReadImageData(offset, buffer.data(), buffer.size(), &bytes_read) || bytes_read != buffer.size()) {
+    return false;
+  }
+  folders[offset] = buffer;
+  return true;
+}
 
 bool DiscImageDevice::Initialize() {
 #if XE_PLATFORM_WINRT
@@ -262,11 +296,7 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
       }
 #if XE_PLATFORM_WINRT
       std::vector<uint8_t> folder_buffer(length);
-      size_t folder_bytes_read = 0;
-      if (!ReadImageData(state->game_offset + (sector * kXESectorSize),
-                         folder_buffer.data(), folder_buffer.size(),
-                         &folder_bytes_read) ||
-          folder_bytes_read != folder_buffer.size()) {
+      if (!ReadFolder(state->game_offset + (sector * kXESectorSize), folder_buffer)) {
         return false;
       }
       if (!ReadEntry(state, folder_buffer.data(), 0, entry.get())) {

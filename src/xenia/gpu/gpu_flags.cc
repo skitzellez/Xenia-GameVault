@@ -18,6 +18,10 @@ DEFINE_path(
     "For shader debugging, path to dump GPU shaders to as they are compiled.",
     "GPU.Debug");
 
+DEFINE_int32(gv_wait_poll_us, 500,
+             "Game Vault: how long the GPU thread sleeps between looks while it waits for the game to write a "
+             "value (WAIT_REG_MEM), in microseconds. 0: whole milliseconds as asked for (Sleep(1) = 2 ms on the Xbox).",
+             "GPU");
 DEFINE_bool(vsync, true, "Enable VSYNC.", "GPU");
 
 DEFINE_uint64(framerate_limit, 0,

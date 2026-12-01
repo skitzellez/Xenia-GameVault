@@ -8,6 +8,8 @@
  */
 
 #include "xenia/gpu/command_processor.h"
+
+#include "xenia/base/gv_display.h"
 #include <optional>
 #include "xenia/base/spartan_trace.h"
 

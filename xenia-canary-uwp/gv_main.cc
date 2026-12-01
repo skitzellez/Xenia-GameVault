@@ -1221,6 +1221,37 @@ static const std::vector<GvFigureEntry>& GvFigureList() {
   return list;
 }
 
+// The figures "Make a new figure" offers for a Disney Infinity game: Assets\infinity-figures.txt, lines of
+// "<number> TAB <series> TAB <name>".
+struct GvInfinityEntry {
+  uint32_t id;
+  int series;
+  std::string name;
+};
+static const std::vector<GvInfinityEntry>& GvInfinityList() {
+  static const std::vector<GvInfinityEntry> list = []() {
+    std::vector<GvInfinityEntry> out;
+    std::ifstream file(xe::to_path(UWP::GetInstallFolder()) / "Assets" / "infinity-figures.txt");
+    std::string line;
+    while (std::getline(file, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      const size_t a = line.find('\t');
+      const size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
+      if (b == std::string::npos) continue;
+      GvInfinityEntry e;
+      e.id = uint32_t(std::strtoul(line.substr(0, a).c_str(), nullptr, 10));
+      e.series = std::atoi(line.substr(a + 1, b - a - 1).c_str());
+      e.name = line.substr(b + 1);
+      while (!e.name.empty() && (e.name.back() == '\r' || e.name.back() == ' ')) e.name.pop_back();
+      out.push_back(std::move(e));
+    }
+    std::sort(out.begin(), out.end(), [](const auto& x, const auto& y) { return x.name < y.name; });
+    XELOGI("Game Vault portal: {} Infinity figures in the new-figure list", out.size());
+    return out;
+  }();
+  return list;
+}
+
 struct GameMenuActions {
   std::function<void()> fps_changed;    // the counter was turned on or off
   std::function<void()> restart;        // the game starts again
@@ -1274,7 +1305,8 @@ class GameMenu final : public ui::ImGuiDialog {
   }
 
  protected:
-  enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate };
+  enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
+                    kBase, kBasePlace, kBaseKind, kBaseCreate };
 
   void OnDraw(ImGuiIO& io) override {
     ++frames_;
@@ -1322,6 +1354,18 @@ class GameMenu final : public ui::ImGuiDialog {
       case Page::kPortalCreate:
         DrawPortalCreate(scale);
         break;
+      case Page::kBase:
+        DrawBase(scale);
+        break;
+      case Page::kBasePlace:
+        DrawBasePlace(scale);
+        break;
+      case Page::kBaseKind:
+        DrawBaseKind(scale);
+        break;
+      case Page::kBaseCreate:
+        DrawBaseCreate(scale);
+        break;
     }
     ImGui::End();
     ImGui::PopStyleColor(5);
@@ -1334,6 +1378,10 @@ class GameMenu final : public ui::ImGuiDialog {
         done_ = true;
       } else if (page_ == Page::kPortalPlace || page_ == Page::kPortalCreate) {
         Show(Page::kPortal);
+      } else if (page_ == Page::kBasePlace || page_ == Page::kBaseKind) {
+        Show(Page::kBase);
+      } else if (page_ == Page::kBaseCreate) {
+        Show(Page::kBaseKind);
       } else {
         Show(Page::kMain);
       }
@@ -1401,6 +1449,15 @@ class GameMenu final : public ui::ImGuiDialog {
       if (ImGui::Button(label.c_str(), button_)) {
         portal_message_.clear();
         Show(Page::kPortal);
+      }
+    }
+    if (hid::VirtualPortal* portal = GvPortal(emulator_); portal && portal->infinity()) {
+      int on = 0;
+      for (int i = 0; i < hid::InfinityBase::kSlots; ++i) on += portal->infinity_base().GetSlot(i).present ? 1 : 0;
+      const std::string label = on ? fmt::format("Infinity Base  ({} on it)", on) : std::string("Infinity Base");
+      if (ImGui::Button(label.c_str(), button_)) {
+        portal_message_.clear();
+        Show(Page::kBase);
       }
     }
     const bool fps = UWP::GetShowFps();
@@ -1645,6 +1702,144 @@ class GameMenu final : public ui::ImGuiDialog {
     Hint("A new figure starts at level 1, like a new toy.  LB / RB: page.  B: back.", scale);
   }
 
+  // Game Vault: the Disney Infinity Base without the toy. Characters and power discs go on the player picked here,
+  // play sets and hexagonal discs on the hexagon.
+  void DrawBase(float scale) {
+    Title("Infinity Base", scale);
+    hid::VirtualPortal* portal = GvPortal(emulator_);
+    if (!portal) {
+      Show(Page::kMain);
+      return;
+    }
+    auto& base = portal->infinity_base();
+    bool any = false;
+    for (int i = 0; i < hid::InfinityBase::kSlots; ++i) {
+      const auto slot = base.GetSlot(i);
+      if (!slot.present) continue;
+      any = true;
+      const std::string label = fmt::format("{}:  take off {}###gv_base_slot{}", hid::InfinityBase::PadName(slot.pad),
+                                            slot.name, i);
+      if (ImGui::Button(label.c_str(), button_)) {
+        base.Remove(i);
+        portal_message_ = fmt::format("{} is off the base.", slot.name);
+      }
+    }
+    if (!any) {
+      ImGui::TextDisabled("Nothing on the base.");
+    }
+    ImGui::Spacing();
+    const std::string player = fmt::format("Place for: Player {}###gv_base_player", base_player_ + 1);
+    if (ImGui::Button(player.c_str(), button_)) {
+      base_player_ ^= 1;
+    }
+    if (ImGui::Button("Put a figure on the base", button_)) {
+      portal_files_ = base.ListFigureFiles();
+      list_page_ = 0;
+      portal_message_.clear();
+      Show(Page::kBasePlace);
+    }
+    if (ImGui::Button("Make a new figure", button_)) {
+      list_page_ = 0;
+      portal_message_.clear();
+      Show(Page::kBaseKind);
+    }
+    if (ImGui::Button("Back", button_)) {
+      Show(Page::kMain);
+    }
+    if (!portal_message_.empty()) {
+      ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", portal_message_.c_str());
+    }
+    Hint("Play sets go on the hexagon by themselves. B: back.", scale);
+  }
+
+  void DrawBasePlace(float scale) {
+    Title("Put a figure on", scale);
+    hid::VirtualPortal* portal = GvPortal(emulator_);
+    if (!portal) {
+      Show(Page::kMain);
+      return;
+    }
+    auto& base = portal->infinity_base();
+    constexpr size_t kPerPage = 10;
+    if (portal_files_.empty()) {
+      ImGui::TextWrapped("No figure files yet. Use \"Make a new figure\" first.");
+    } else {
+      const size_t first = ListPage(portal_files_.size(), kPerPage);
+      for (size_t i = first; i < std::min(first + kPerPage, portal_files_.size()); ++i) {
+        const auto& file = portal_files_[i];
+        const bool placed = base.IsPlaced(file);
+        const std::string label = fmt::format("{}{}###gv_base_file{}", xe::path_to_utf8(file.stem()),
+                                              placed ? "   (on the base)" : "", i);
+        if (ImGui::Button(label.c_str(), button_) && !placed) {
+          std::string error;
+          portal_message_ = base.Place(file, base_player_, error) >= 0
+                                ? fmt::format("{} is on the base.", xe::path_to_utf8(file.stem()))
+                                : error;
+          Show(Page::kBase);
+        }
+      }
+      if (portal_files_.size() > kPerPage) {
+        ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1),
+                            int((portal_files_.size() + kPerPage - 1) / kPerPage));
+      }
+    }
+    Hint("LB / RB: page.  B: back.", scale);
+  }
+
+  void DrawBaseKind(float scale) {
+    Title("Make a new figure", scale);
+    static constexpr struct {
+      const char* name;
+      hid::InfinityBase::Kind kind;
+    } kKinds[] = {{"Characters", hid::InfinityBase::Kind::kCharacter},
+                  {"Play sets", hid::InfinityBase::Kind::kPlaySet},
+                  {"Power discs", hid::InfinityBase::Kind::kPowerDisc},
+                  {"Hexagonal discs", hid::InfinityBase::Kind::kHexDisc}};
+    for (const auto& k : kKinds) {
+      if (ImGui::Button(k.name, button_)) {
+        base_list_.clear();
+        for (const auto& e : GvInfinityList()) {
+          if (hid::InfinityBase::KindOf(e.id) == k.kind) base_list_.push_back(e);
+        }
+        list_page_ = 0;
+        Show(Page::kBaseCreate);
+      }
+    }
+    Hint("B: back.", scale);
+  }
+
+  void DrawBaseCreate(float scale) {
+    Title("Make a new figure", scale);
+    hid::VirtualPortal* portal = GvPortal(emulator_);
+    const auto& list = base_list_;
+    if (!portal || list.empty()) {
+      ImGui::TextDisabled("The list of figures is missing.");
+      Hint("B: back.", scale);
+      return;
+    }
+    auto& base = portal->infinity_base();
+    constexpr size_t kPerPage = 10;
+    const size_t first = ListPage(list.size(), kPerPage);
+    for (size_t i = first; i < std::min(first + kPerPage, list.size()); ++i) {
+      const auto& entry = list[i];
+      const std::string label = fmt::format("{}###gv_base_new{}", entry.name, i);
+      if (ImGui::Button(label.c_str(), button_)) {
+        std::string error;
+        const auto file = base.CreateFigure(entry.id, entry.series, entry.name, error);
+        if (file.empty()) {
+          portal_message_ = error;
+        } else if (base.Place(file, base_player_, error) >= 0) {
+          portal_message_ = fmt::format("{} is made and on the base.", xe::path_to_utf8(file.stem()));
+        } else {
+          portal_message_ = fmt::format("{} is made. {}", xe::path_to_utf8(file.stem()), error);
+        }
+        Show(Page::kBase);
+      }
+    }
+    ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1), int((list.size() + kPerPage - 1) / kPerPage));
+    Hint("A new figure starts at level 1, like a new toy.  LB / RB: page.  B: back.", scale);
+  }
+
   Emulator* emulator_;
   GameMenuActions actions_;
   GameMenu** open_menu_;
@@ -1653,6 +1848,8 @@ class GameMenu final : public ui::ImGuiDialog {
   int scale_pick_ = 1;
   std::vector<std::filesystem::path> portal_files_;
   std::string portal_message_;
+  int base_player_ = 0;
+  std::vector<GvInfinityEntry> base_list_;
   size_t list_page_ = 0;
   uint64_t frames_ = 0;
   uint64_t page_frame_ = 1;
@@ -2108,6 +2305,7 @@ void GvApplyGameScale() {
   } kMaxScale[] = {
       {0x545408B2, 2},   // WWE 2K14
       {0x4D53084D, 2},   // Forza Motorsport 3: 4.8 GB and locked up at 3x (2026-11-09)
+      {0x42560832, 1},   // Disney Infinity 3.0: 5.1 of 5.1 GB at 2x when the 3D starts, black picture (2026-11-30)
   };
   for (const auto& m : kMaxScale) {
     if (gv_requested_title == m.title && int(cvars::draw_resolution_scale_x) > m.max_scale) {
@@ -2179,6 +2377,8 @@ void GameVaultXeniaApp::EmulatorThread() {
     const std::string shared = UWP::GetPublisherGames();
     portal->SetFigureFolder(!shared.empty() ? xe::to_path(shared) / "skylanders"
                                             : xe::to_path(UWP::GetLocalState()) / "skylanders");
+    portal->infinity_base().SetFigureFolder(!shared.empty() ? xe::to_path(shared) / "infinity"
+                                                            : xe::to_path(UWP::GetLocalState()) / "infinity");
     portal->SetLogFile(xe::to_path(UWP::GetLocalState()) / "gv_portal.log");
   }
   emulator_->on_launch.AddListener([this](auto, const std::string_view title_name) {
@@ -2188,6 +2388,9 @@ void GameVaultXeniaApp::EmulatorThread() {
       const bool skylanders = name.find("skylander") != std::string::npos;
       if (!skylanders) portal->RemoveAll();
       portal->SetEnabled(skylanders);
+      const bool infinity = name.find("disney infinity") != std::string::npos;
+      if (!infinity) portal->infinity_base().RemoveAll();
+      portal->SetInfinity(infinity);
     }
     app_context().CallInUIThread([this]() { SetupPresenter(); });
     emulator_->input_system()->NotifyDevicesChanged();

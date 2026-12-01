@@ -114,6 +114,8 @@ class NetFile {
   virtual uint64_t size() const = 0;
   // the whole range or false
   virtual bool Read(uint64_t offset, void* buffer, size_t length) = 0;
+  // a short piece on its own, without fetching what is around it
+  virtual bool ReadShort(uint64_t offset, void* buffer, size_t length) { return Read(offset, buffer, length); }
 };
 void SetNetFile(const std::filesystem::path& path, std::shared_ptr<NetFile> file);
 // the reader when path names the network game (or a file in the network folder), else nullptr

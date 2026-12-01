@@ -11,6 +11,7 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/gv_display.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -48,6 +49,16 @@ DEFINE_uint32(internal_display_resolution, 8,
               "   16=1920x1080\n"
               "   17=internal_display_resolution_x/y",
               "Console");
+DEFINE_bool(gv_vblank_steady, true,
+            "Game Vault: the emulated vertical blank runs on a steady clock (a late one doesn't push the next ones "
+            "back) and its thread runs before the pipeline builders. It runs the game's own interrupt code; at the "
+            "lowest priority, next to builders taking every core, it came up to 100 ms late (Spec Ops - The Line "
+            "~20 fps with constant hitches while its shaders were built; 29 fps and smooth with this).",
+            "GPU");
+DECLARE_bool(gv_vblank_display_lock);
+DEFINE_int32(gv_vblank_phase_us, 1500,
+             "Game Vault: with gv_vblank_display_lock, how long after a refresh of the TV the emulated one comes.",
+             "GPU");
 DEFINE_bool(use_50Hz_mode, false, "Enables usage of PAL-50 mode.", "Console");
 
 DEFINE_uint32(custom_internal_display_resolution_x, 0,
@@ -189,6 +200,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                                                     normalized_framerate_limit))
                     : 1.0;
             uint64_t last_frame_time = Clock::QueryGuestTickCount();
+            bool gv_raised = false;
     // Sleep for 90% of the vblank duration on Windows, spin for 10%
     // Linux uses full sleep duration due to scheduler quantum issues
 #if XE_PLATFORM_WIN32
@@ -217,6 +229,49 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 const double elapsed_d =
                     static_cast<double>(time_delta) /
                     (static_cast<double>(tick_freq) / 1000.0);
+                if (cvars::gv_vblank_steady) {
+                  if (!gv_raised) {
+                    gv_raised = true;
+                    if (auto* self = threading::Thread::GetCurrentThread()) {
+                      self->set_priority(threading::ThreadPriority::kHighest);
+                    }
+                  }
+                  double wait_for_ms = vsync_duration_d;
+                  if (cvars::gv_vblank_display_lock && normalized_framerate_limit == 60 &&
+                      Clock::guest_time_scalar() == 1.0) {
+                    // The next one goes to the TV refresh nearest to when it is due, at most 0.3 ms a time.
+                    const double tv_period = gv_display::period.load(std::memory_order_relaxed);
+                    const int64_t now_qpc = gv_display::Qpc();
+                    const double to_ms = 1000.0 / double(gv_display::QpcFrequency());
+                    if (tv_period > 0.0 &&
+                        double(now_qpc - gv_display::seen.load(std::memory_order_acquire)) * to_ms < 1000.0) {
+                      const double due_qpc = double(now_qpc) + (vsync_duration_d - elapsed_d) / to_ms;
+                      const double base =
+                          double(gv_display::sync_time.load(std::memory_order_relaxed)) +
+                          double(cvars::gv_vblank_phase_us) / 1000.0 / to_ms;
+                      const double at = (due_qpc - base) / tv_period;
+                      const double off_ms = (std::floor(at + 0.5) - at) * tv_period * to_ms;
+                      wait_for_ms += std::clamp(off_ms, -0.3, 0.3);
+                    }
+                  }
+                  if (elapsed_d < wait_for_ms) {
+                    const double left_ms = wait_for_ms - elapsed_d;
+                    if (left_ms > 1.0) {
+                      gv_display::WaitUs(int64_t((left_ms - 0.7) * 1000.0));
+                    } else {
+                      threading::MaybeYield();
+                    }
+                    continue;
+                  }
+                  // On the steady clock; after more than two missed ones, start over from now.
+                  const uint64_t step = uint64_t(
+                      wait_for_ms * static_cast<double>(tick_freq) / 1000.0);
+                  last_frame_time = elapsed_d > vsync_duration_d * 3.0
+                                        ? current_time
+                                        : last_frame_time + step;
+                  MarkVblank();
+                  continue;
+                }
                 if (elapsed_d >= vsync_duration_d) {
                   last_frame_time = current_time;
 

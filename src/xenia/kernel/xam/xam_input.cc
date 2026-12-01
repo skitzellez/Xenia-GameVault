@@ -337,7 +337,12 @@ X_HRESULT_result_t XamInputNonControllerGetRawEx_entry(
 
   if (XSUCCEEDED(result)) {
     *buffer_length_ptr = bytes_read;
-    *state_ptr = state;
+    if (portal->ReportsNoNews()) {
+      // Game Vault: the game's variable is 32 bits; all of it, so that 0 reads as 0.
+      xe::store_and_swap<uint32_t>(kernel_memory()->TranslateVirtual(state_ptr.guest_address()), state);
+    } else {
+      *state_ptr = state;
+    }
   }
   return result;
 }

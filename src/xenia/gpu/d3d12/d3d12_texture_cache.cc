@@ -42,6 +42,11 @@ DEFINE_int32(gv_texture_pool_mb, 0,
              "same size and format (games that stream textures make and drop them all the time). 0 = off (the default: no gain measured yet).",
              "D3D12");
 
+DEFINE_bool(gv_decompress_cubes, false,
+            "Game Vault: compressed cube maps are unpacked when they are loaded. On the Xbox Series X a small mip of one "
+            "face of a compressed cube can stay black (Disney Infinity 3.0: the floors' reflections).",
+            "D3D12");
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -1637,11 +1642,15 @@ void D3D12TextureCache::GvPoolGive(uint64_t pool_key, GvPooledResource&& resourc
 
 bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format,
                                               uint32_t width,
-                                              uint32_t height) const {
+                                              uint32_t height,
+                                              bool is_cube) const {
   DXGI_FORMAT dxgi_format_uncompressed =
       host_formats_[uint32_t(format)].dxgi_format_uncompressed;
   if (dxgi_format_uncompressed == DXGI_FORMAT_UNKNOWN) {
     return false;
+  }
+  if (is_cube && cvars::gv_decompress_cubes) {
+    return true;
   }
   const FormatInfo* format_info = FormatInfo::Get(format);
   if (!(width & (format_info->block_width - 1)) &&
@@ -1664,7 +1673,8 @@ TextureCache::LoadShaderIndex D3D12TextureCache::GetLoadShaderIndex(
   if (key.signed_separate) {
     return host_format.load_shader_signed;
   }
-  if (IsDecompressionNeeded(key.format, key.GetWidth(), key.GetHeight())) {
+  if (IsDecompressionNeeded(key.format, key.GetWidth(), key.GetHeight(),
+                            key.dimension == xenos::DataDimension::kCube)) {
     return host_format.load_shader_decompress;
   }
   return host_format.load_shader;
@@ -1856,7 +1866,8 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   // Get the host layout and the buffer.
   bool host_block_compressed =
       host_formats_[uint32_t(guest_format)].is_block_compressed &&
-      !IsDecompressionNeeded(guest_format, width, height);
+      !IsDecompressionNeeded(guest_format, width, height,
+                             dimension == xenos::DataDimension::kCube);
   uint32_t host_block_width = host_block_compressed ? block_width : 1;
   uint32_t host_block_height = host_block_compressed ? block_height : 1;
   uint32_t host_x_blocks_per_thread =
@@ -1881,7 +1892,8 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   // properly padded to the number of blocks copied in an invocation without
   // implicit assumptions about D3D12_TEXTURE_DATA_PITCH_ALIGNMENT.
   DXGI_FORMAT host_copy_format =
-      GetDXGIResourceFormat(guest_format, width, height);
+      GetDXGIResourceFormat(guest_format, width, height,
+                            dimension == xenos::DataDimension::kCube);
   for (uint32_t loop_level = loop_level_first; loop_level <= loop_level_last;
        ++loop_level) {
     bool is_base = loop_level == 0;

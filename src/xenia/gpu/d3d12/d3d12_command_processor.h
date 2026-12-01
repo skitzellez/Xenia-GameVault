@@ -310,6 +310,8 @@ class D3D12CommandProcessor final : public CommandProcessor {
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
 
+  void GvBeforeGuestFence() override;
+
   void OnPrimaryBufferEnd() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
@@ -776,6 +778,8 @@ class D3D12CommandProcessor final : public CommandProcessor {
     uint32_t length;
     uint32_t address;
     uint64_t submission;
+    // Memory export: the space holds the ranges (address, size) before the draw, then after it, |length| bytes each.
+    std::vector<std::pair<uint32_t, uint32_t>> exports;
   };
   bool GvReadbackRingAllocate(uint32_t length, uint64_t* start_out);
   void GvPumpReadbacks();
@@ -785,6 +789,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   bool gv_readback_ring_failed_ = false;
   uint64_t gv_readback_ring_head_ = 0;
   std::deque<GvPendingReadback> gv_readback_pending_;
+  uint32_t gv_exports_pending_ = 0;
+  uint64_t gv_last_export_submission_ = 0;
+  uint64_t gv_fenced_export_submission_ = 0;
   // Game Vault: full (waiting) read-backs in the current second, logged once a second
   struct GvFullStats {
     uint32_t count = 0, max_bytes = 0, big = 0;

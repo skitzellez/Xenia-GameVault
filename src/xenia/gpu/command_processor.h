@@ -312,6 +312,9 @@ class CommandProcessor {
   // genuinely stuck report.
   virtual uint64_t GetCompletedSubmission() const { return 0; }
 
+  // Game Vault: the game is about to see a "the GPU got here" mark.
+  virtual void GvBeforeGuestFence() {}
+
   virtual void OnPrimaryBufferEnd() {}
 
   // TODO(boma): Add tracking for EVENT_WRITE_EXT reports.

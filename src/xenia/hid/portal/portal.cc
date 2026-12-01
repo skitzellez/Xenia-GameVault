@@ -34,7 +34,7 @@ X_STATUS Portal::Read(std::span<uint8_t> data, uint32_t& bytes_read,
     // According to XAM decompilation logic here is reversed. Difference in
     // status should return 1, but these values are taken from internal parts of
     // xinput raw implementation, so it might be completely opposite.
-    state = previous_status_ == status;
+    state = ReportsNoNews() ? read_count != 0 : previous_status_ == status;
     bytes_read = read_count;
   }
 

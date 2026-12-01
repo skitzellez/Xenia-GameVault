@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "xenia/hid/portal/infinity_base.h"
 #include "xenia/hid/portal/portal.h"
 
 namespace xe {
@@ -43,6 +44,10 @@ class VirtualPortal final : public Portal {
   // On only while a Skylanders game runs (set at title launch); off, the game sees no portal as before.
   void SetEnabled(bool enabled);
   bool enabled() const { return enabled_; }
+  // On instead while a Disney Infinity game runs: its base answers the same calls.
+  void SetInfinity(bool on);
+  bool infinity() const { return infinity_on_; }
+  InfinityBase& infinity_base() { return infinity_; }
   void SetFigureFolder(const std::filesystem::path& folder);
   // The portal's messages also go to this file (readable over Device Portal while a game runs).
   void SetLogFile(const std::filesystem::path& file);
@@ -59,7 +64,8 @@ class VirtualPortal final : public Portal {
   // A new blank figure file (character |id|, |variant|) named |name|.sky in the folder; empty path on failure.
   std::filesystem::path CreateFigure(uint16_t id, uint16_t variant, const std::string& name, std::string& error);
 
-  bool IsConnected() override { return enabled_; }
+  bool IsConnected() override { return enabled_ || infinity_on_; }
+  bool ReportsNoNews() const override { return infinity_on_; }
   void OnDeviceArrival() override {}
   void OnDeviceRemoval() override {}
 
@@ -87,6 +93,9 @@ class VirtualPortal final : public Portal {
   void Note(const std::string& line);
 
   std::atomic<bool> enabled_{false};
+  std::atomic<bool> infinity_on_{false};
+  InfinityBase infinity_;
+  uint32_t infinity_logged_ = 0;
   std::filesystem::path folder_;
   std::mutex log_mutex_;
   FILE* log_ = nullptr;
