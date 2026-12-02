@@ -74,6 +74,12 @@ DEFINE_bool(gv_lazy_physical_commit, true,
             "Commit physical guest memory when it is allocated or first "
             "touched, not all 496 MB at start.",
             "Memory");
+// Game Vault: see GameVaultCommitHostRange. Only used when the console
+// refuses the commit, so consoles with enough memory (Series X) never use it.
+DEFINE_bool(gv_defer_big_commits, true,
+            "When the console refuses memory for a big allocation, give it "
+            "to the game as it is used instead of failing.",
+            "Memory");
 DEFINE_bool(protect_on_release, false,
             "Protect released memory to prevent accesses.", "Memory");
 DEFINE_bool(scribble_heap, false,
@@ -169,12 +175,16 @@ void CrashDump() {
 namespace cpu {
 void GameVaultSetLazyPhysicalCommit(bool on);
 uint64_t GameVaultLazyCommittedBytes();
+void GameVaultSetMappingBase(uint64_t base);
+void GameVaultMarkDeferred(uint64_t host_start, uint64_t host_end);
+bool GameVaultIsDeferred(uint64_t host);
 }  // namespace cpu
 #endif
 
 static void* GameVaultCommitHostRange(void* base, size_t length,
                                       xe::memory::PageAccess access,
-                                      const char* heap_name) {
+                                      const char* heap_name,
+                                      bool can_defer = false) {
   void* result = xe::memory::AllocFixed(
       base, length, xe::memory::AllocationType::kCommit, access);
 #if XE_PLATFORM_WIN32
@@ -260,6 +270,44 @@ static void* GameVaultCommitHostRange(void* base, size_t length,
                             first_error == ERROR_WORKING_SET_QUOTA ||
                             first_error == ERROR_PAGEFILE_QUOTA ||
                             first_error == ERROR_NOT_ENOUGH_QUOTA;
+  // A big read-write allocation: commit nothing more now. The reserved parts
+  // get memory 64 KB at a time when the game touches them (the fault handler,
+  // GameVaultMarkDeferred). Taking the part that fits used up the console's
+  // spare commit, so the next allocation failed (Series S, Skate 2/3).
+  if (memory_error && can_defer) {
+    uint8_t* p = static_cast<uint8_t*>(base);
+    uint8_t* end = p + length;
+    bool all_ok = true;
+    size_t deferred = 0;
+    while (p < end && all_ok) {
+      MEMORY_BASIC_INFORMATION info = {};
+      if (!VirtualQuery(p, &info, sizeof(info)) || !info.RegionSize) {
+        all_ok = false;
+        break;
+      }
+      const size_t part =
+          std::min<size_t>(info.RegionSize, static_cast<size_t>(end - p));
+      if (info.State == MEM_COMMIT) {
+        all_ok = xe::memory::Protect(p, part, access, nullptr);
+      } else if (info.State == MEM_RESERVE) {
+        cpu::GameVaultMarkDeferred(uint64_t(p), uint64_t(p + part));
+        deferred += part;
+      } else {
+        all_ok = false;
+      }
+      p += part;
+    }
+    if (all_ok) {
+      static std::atomic<uint32_t> defer_logs{0};
+      if (defer_logs.fetch_add(1) < 16) {
+        XELOGW("Game Vault: host commit #{}: {} KB of the {} heap get memory "
+               "when the game first uses them (the console had too little "
+               "spare memory to give it all now)",
+               failure_number, deferred >> 10, heap_name);
+      }
+      return base;
+    }
+  }
   if (memory_error) {
     for (int attempt = 1; attempt <= 20; ++attempt) {
       Sleep(25);
@@ -589,6 +637,7 @@ bool Memory::Initialize() {
 #if XE_PLATFORM_WIN32
   // After the handler is in: it commits a physical page at its first touch.
   cpu::GameVaultSetLazyPhysicalCommit(gv_lazy);
+  cpu::GameVaultSetMappingBase(uint64_t(virtual_membase_));
 #endif
 
   ReserveKernelPageTable();
@@ -3031,6 +3080,34 @@ bool BaseHeap::ApplyHostProtect(uint32_t start_page_number,
             TranslateRelative(start_page_number << page_size_shift_),
             page_count << page_size_shift_, ToPageAccess(protect),
             old_protect ? &old_protect_access : nullptr)) {
+#if XE_PLATFORM_WIN32
+      // Parts not committed yet (gv_defer_big_commits) cannot take a
+      // protection; they get read-write memory at first touch.
+      uint8_t* p = TranslateRelative(start_page_number << page_size_shift_);
+      uint8_t* end = p + (size_t(page_count) << page_size_shift_);
+      bool ok = cpu::GameVaultIsDeferred(uint64_t(p));
+      while (ok && p < end) {
+        MEMORY_BASIC_INFORMATION info = {};
+        if (!VirtualQuery(p, &info, sizeof(info)) || !info.RegionSize) {
+          ok = false;
+          break;
+        }
+        const size_t part =
+            std::min<size_t>(info.RegionSize, static_cast<size_t>(end - p));
+        if (info.State == MEM_COMMIT) {
+          ok = xe::memory::Protect(p, part, ToPageAccess(protect), nullptr);
+        } else {
+          ok = info.State == MEM_RESERVE && cpu::GameVaultIsDeferred(uint64_t(p));
+        }
+        p += part;
+      }
+      if (ok) {
+        if (old_protect) {
+          *old_protect = page_table_[start_page_number].current_protect;
+        }
+        return true;
+      }
+#endif
       XELOGE("BaseHeap::Protect failed due to host VirtualProtect failure");
       return false;
     }
@@ -3125,7 +3202,15 @@ bool BaseHeap::CommitHostPages(uint32_t start_page_number, uint32_t page_count,
         size_t(page_count) * page_size_, ToPageAccess(protect),
         heap_type_ == HeapType::kGuestPhysical
             ? "physical"
-            : heap_type_ == HeapType::kGuestXex ? "xex" : "virtual");
+            : heap_type_ == HeapType::kGuestXex ? "xex" : "virtual",
+#if XE_PLATFORM_WIN32
+        cvars::gv_defer_big_commits && heap_type_ != HeapType::kGuestXex &&
+            size_t(page_count) * page_size_ >= (4u << 20) &&
+            ToPageAccess(protect) == xe::memory::PageAccess::kReadWrite
+#else
+        false
+#endif
+    );
     if (!result) {
       return false;
     }

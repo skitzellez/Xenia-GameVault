@@ -442,6 +442,26 @@ class Win32FileHandle : public FileHandle {
     if (!read && GetLastError() == ERROR_IO_PENDING) {
       read = GetOverlappedResult(handle_, &overlapped, &bytes_read, TRUE);
     }
+    if (!read && GetLastError() == ERROR_NOACCESS && buffer_length) {
+      // Game Vault: guest memory that gets its memory at first touch
+      // (physical memory, big allocations on a Series S) is refused by
+      // Windows here instead of faulting. Touch each page, then read again.
+      volatile uint8_t* p = static_cast<volatile uint8_t*>(buffer);
+      for (size_t i = 0; i < buffer_length; i += 4096) {
+        (void)p[i];
+      }
+      (void)p[buffer_length - 1];
+      ResetEvent(read_event);
+      overlapped = {};
+      overlapped.Pointer = (PVOID)file_offset;
+      overlapped.hEvent = read_event;
+      bytes_read = 0;
+      read = ReadFile(handle_, buffer, (DWORD)buffer_length, &bytes_read,
+                      &overlapped);
+      if (!read && GetLastError() == ERROR_IO_PENDING) {
+        read = GetOverlappedResult(handle_, &overlapped, &bytes_read, TRUE);
+      }
+    }
     if (read) {
       *out_bytes_read = bytes_read;
       return true;

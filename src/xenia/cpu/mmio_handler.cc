@@ -410,6 +410,35 @@ static std::atomic<uint32_t> gv_lazy_failures_{0};
 void GameVaultSetLazyPhysicalCommit(bool on) { gv_lazy_physical_commit_ = on; }
 uint64_t GameVaultLazyCommittedBytes() { return gv_lazy_committed_bytes_; }
 
+// Game Vault: big guest allocations the console refused to commit at once
+// (Series S: little spare shared commit, Windows error 1455). They stay
+// reserved and are committed 64 KB at a time at first touch, in any heap.
+// One bit per 64 KB of the guest mapping (4 GB virtual + 512 MB physical).
+static constexpr uint64_t kGvDeferSpan = 0x120000000ull;
+static std::atomic<uint64_t> gv_deferred_[(kGvDeferSpan >> 16) / 64];
+static uint64_t gv_mapping_base_ = 0;
+void GameVaultSetMappingBase(uint64_t base) { gv_mapping_base_ = base; }
+void GameVaultMarkDeferred(uint64_t host_start, uint64_t host_end) {
+  if (!gv_mapping_base_ || host_start < gv_mapping_base_) {
+    return;
+  }
+  for (uint64_t a = (host_start - gv_mapping_base_) & ~uint64_t(0xFFFF);
+       a < host_end - gv_mapping_base_ && a < kGvDeferSpan; a += 0x10000) {
+    const uint64_t unit = a >> 16;
+    gv_deferred_[unit >> 6].fetch_or(uint64_t(1) << (unit & 63),
+                                     std::memory_order_relaxed);
+  }
+}
+bool GameVaultIsDeferred(uint64_t host) {
+  if (!gv_mapping_base_ || host < gv_mapping_base_ ||
+      host - gv_mapping_base_ >= kGvDeferSpan) {
+    return false;
+  }
+  const uint64_t unit = (host - gv_mapping_base_) >> 16;
+  return (gv_deferred_[unit >> 6].load(std::memory_order_relaxed) >>
+          (unit & 63)) & 1;
+}
+
 DEFINE_bool(gv_fault_skip_query, true,
             "Game Vault: do not ask Windows about a page at every write watch fault when the page is known to have "
             "memory (Disney Infinity 3.0: 1,000 faults a second, ~0.5 ms each under the lock everything waits for).",
@@ -436,10 +465,11 @@ static void GvNotePagesWithMemory(uint64_t start, uint64_t end, uint64_t virtual
 // yet and now has: the access runs again.
 static bool GameVaultCommitOnTouch(uint64_t fault, uint64_t virtual_membase,
                                    uint64_t physical_membase) {
-  if (!gv_lazy_physical_commit_.load(std::memory_order_relaxed)) {
+  const bool deferred = GameVaultIsDeferred(fault);
+  if (!deferred && !gv_lazy_physical_commit_.load(std::memory_order_relaxed)) {
     return false;
   }
-  if (fault < physical_membase) {
+  if (!deferred && fault < physical_membase) {
     // Only the views of physical memory (0x7F..., 0xA0000000 and up).
     const uint64_t guest = fault - virtual_membase;
     if (guest < 0x7F000000ull ||
