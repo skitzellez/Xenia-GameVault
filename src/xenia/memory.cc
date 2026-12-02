@@ -87,10 +87,27 @@ DEFINE_bool(gv_defer_big_commits, true,
 // far less of that than a Series X: big games (Skate 3) get error 1455 and
 // stop at a black screen with most of the app's own memory still free. Backed
 // by a temporary file it is not charged there. -1 = only on a Series S.
-DEFINE_int32(gv_file_backed_memory, -1,
+DEFINE_int32(gv_file_backed_memory, 0,
              "Guest memory backed by a temporary file instead of the page "
-             "file: -1 only on a Xbox Series S, 0 never, 1 always.",
+             "file: -1 only on a Xbox Series S, 0 never, 1 always (the Xbox "
+             "refuses views of it: error 8).",
              "Memory");
+// Game Vault: the 2 GB of 360 virtual memory (0x00000000-0x7EFFFFFF) is never
+// mirrored by another view, so it does not need the shared section: as private
+// memory it is not held to the Xbox's shared-commit limit, which a Series S
+// hits long before its real memory runs out (Skate 3: error 1455 at start
+// with 3.8 GB commit free). -1 = only on a Series S.
+DEFINE_int32(gv_private_virtual_memory, -1,
+             "360 virtual memory as private memory instead of the shared "
+             "section: -1 only on a Xbox Series S, 0 never, 1 always.",
+             "Memory");
+namespace {
+// Set once in Memory::Initialize.
+bool gv_private_virtual = false;
+// Views 0 and 1 of map_info: 0x00000000-0x7EFFFFFF.
+constexpr size_t kGvPrivateViews = 2;
+constexpr uint64_t kGvPrivateEnd = 0x7F000000ull;
+}  // namespace
 DEFINE_bool(protect_on_release, false,
             "Protect released memory to prevent accesses.", "Memory");
 DEFINE_bool(scribble_heap, false,
@@ -525,6 +542,27 @@ bool Memory::Initialize() {
       gv_file_backed = gv_budget_mb && gv_budget_mb < 4000;
     }
   }
+  bool gv_series_s = gv_budget_mb && gv_budget_mb < 4000;
+  if (!gv_budget_mb) {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapters1(0, &adapter)) &&
+        SUCCEEDED(adapter.As(&adapter3)) &&
+        SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+            0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+      gv_budget_mb = info.Budget >> 20;
+      gv_series_s = gv_budget_mb && gv_budget_mb < 4000;
+    }
+  }
+  gv_private_virtual = cvars::gv_private_virtual_memory < 0
+                           ? gv_series_s
+                           : cvars::gv_private_virtual_memory > 0;
+  XELOGI("Game Vault: 360 virtual memory is {} (GPU budget {} MB, setting {})",
+         gv_private_virtual ? "private memory" : "in the shared section",
+         gv_budget_mb, cvars::gv_private_virtual_memory);
 #endif
 
   // Create main page file-backed mapping. This is all reserved but
@@ -575,6 +613,27 @@ bool Memory::Initialize() {
       break;
     }
   }
+#if XE_PLATFORM_WIN32
+  // Game Vault: never let the file-backed memory stop a game from starting.
+  if (!mapping_base_ && gv_file_backed) {
+    XELOGW("Game Vault: file-backed guest memory could not be mapped, using "
+           "the page file");
+    xe::memory::CloseFileMappingHandle(mapping_, file_name_);
+    mapping_ = xe::memory::CreateFileMappingHandle(
+        file_name_, mapping_size, xe::memory::PageAccess::kReadWrite, false);
+    if (mapping_ == xe::memory::kFileMappingHandleInvalid) {
+      XELOGE("Unable to reserve the 4gb guest address space.");
+      return false;
+    }
+    for (size_t n = 32; n < 64; n++) {
+      auto mapping_base = reinterpret_cast<uint8_t*>(1ull << n);
+      if (!MapViews(mapping_base)) {
+        mapping_base_ = mapping_base;
+        break;
+      }
+    }
+  }
+#endif
 #if XE_PLATFORM_MAC
   // Last resort, with x86_64's shrunk __PAGEZERO an OS-chosen base can take
   // the sub-2GB range PlaceConstData needs.
@@ -840,12 +899,32 @@ int Memory::MapViews(uint8_t* mapping_base) {
   // side if system allocation granularity is bigger than 4 KB.
   uint64_t granularity_mask = ~uint64_t(system_allocation_granularity_ - 1);
   for (size_t n = 0; n < xe::countof(map_info); n++) {
+#if XE_PLATFORM_WIN32
+    if (gv_private_virtual && n < kGvPrivateViews) {
+      // Reserved only, like the SEC_RESERVE section: committed on allocation.
+      views_.all_views[n] = reinterpret_cast<uint8_t*>(xe::memory::AllocFixed(
+          mapping_base + map_info[n].virtual_address_start,
+          map_info[n].virtual_address_end - map_info[n].virtual_address_start +
+              1,
+          xe::memory::AllocationType::kReserve,
+          xe::memory::PageAccess::kNoAccess));
+    } else
+#endif
     views_.all_views[n] = reinterpret_cast<uint8_t*>(xe::memory::MapFileView(
         mapping_, mapping_base + map_info[n].virtual_address_start,
         map_info[n].virtual_address_end - map_info[n].virtual_address_start + 1,
         xe::memory::PageAccess::kReadWrite,
         map_info[n].target_address & granularity_mask));
     if (!views_.all_views[n]) {
+#if XE_PLATFORM_WIN32
+      static int gv_view_fail_logs = 0;
+      if (gv_view_fail_logs < 3) {
+        ++gv_view_fail_logs;
+        XELOGW("Game Vault: guest memory view {} at {} failed: Windows error {}",
+               n, (void*)(mapping_base + map_info[n].virtual_address_start),
+               GetLastError());
+      }
+#endif
       // Failed, so bail and try again.
       UnmapViews();
       return 1;
@@ -859,6 +938,14 @@ void Memory::UnmapViews() {
     if (views_.all_views[n]) {
       size_t length = map_info[n].virtual_address_end -
                       map_info[n].virtual_address_start + 1;
+#if XE_PLATFORM_WIN32
+      if (gv_private_virtual && n < kGvPrivateViews) {
+        xe::memory::DeallocFixed(views_.all_views[n], 0,
+                                 xe::memory::DeallocationType::kRelease);
+        views_.all_views[n] = nullptr;
+        continue;
+      }
+#endif
       xe::memory::UnmapFileView(mapping_, views_.all_views[n], length);
     }
   }
@@ -869,7 +956,19 @@ uint64_t Memory::UserViewFileOffset(uint32_t user_address) const {
   if (user_address - kUserAliasBase < kUserAliasSize) {
     return 0x100000000ull + (user_address - kUserAliasBase);
   }
-  return KernelViewFileOffset(user_address);
+  uint64_t offset = KernelViewFileOffset(user_address);
+  if (gv_private_virtual && offset < kGvPrivateEnd) {
+    // Private memory has no section to show in another view.
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      XELOGW("Game Vault: a user mode page wants 360 virtual memory, which is "
+             "private memory on this console (gv_private_virtual_memory=0 "
+             "for this game)");
+    }
+    return UINT64_MAX;
+  }
+  return offset;
 }
 
 uint64_t Memory::KernelViewFileOffset(uint32_t kernel_address) const {

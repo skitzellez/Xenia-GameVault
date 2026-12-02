@@ -10,6 +10,7 @@
 #include "xenia/base/memory.h"
 
 #include "xenia/base/platform_win.h"
+#include <winioctl.h>
 
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | \
                             WINAPI_PARTITION_SYSTEM | WINAPI_PARTITION_GAMES)
@@ -263,6 +264,11 @@ FileMappingHandle GvCreateFileBackedMapping(size_t length) {
   if (f == INVALID_HANDLE_VALUE) {
     return kFileMappingHandleInvalid;
   }
+  // Sparse: disk space only for pages the game really writes (Dev storage can
+  // be nearly full). Fine if the file system says no.
+  DWORD gv_bytes = 0;
+  DeviceIoControl(f, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &gv_bytes,
+                  nullptr);
   LARGE_INTEGER size;
   size.QuadPart = LONGLONG(length);
   HANDLE mapping = nullptr;
