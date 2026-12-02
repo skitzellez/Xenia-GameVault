@@ -27,6 +27,9 @@ XE_NTDLL_IMPORT(NtQueryVirtualMemory, cls_NtQueryVirtualMemory,
 namespace xe {
 namespace memory {
 
+// Game Vault: set once the guest memory is file-backed (see AllocFixed).
+static bool gv_file_backed_mapping_made = false;
+
 size_t page_size() {
 #if XE_ARCH_AMD64 == 1
   return 4096;
@@ -124,11 +127,22 @@ void* AllocFixed(void* base_address, size_t length,
   }
   DWORD protect = ToWin32ProtectFlags(access);
 #ifdef XE_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
-  return VirtualAlloc(base_address, length, alloc_type, protect);
+  void* result = VirtualAlloc(base_address, length, alloc_type, protect);
 #else
-  return VirtualAllocFromApp(base_address, length, ULONG(alloc_type),
-                             ULONG(protect));
+  void* result = VirtualAllocFromApp(base_address, length, ULONG(alloc_type),
+                                     ULONG(protect));
 #endif
+  // Game Vault: views of a file-backed mapping (GvCreateFileBackedMapping)
+  // have their pages already: a commit there only needs the protection.
+  if (!result && alloc_type == MEM_COMMIT && gv_file_backed_mapping_made) {
+    MEMORY_BASIC_INFORMATION info = {};
+    if (VirtualQuery(base_address, &info, sizeof(info)) &&
+        info.Type == MEM_MAPPED && info.State == MEM_COMMIT &&
+        Protect(base_address, length, access, nullptr)) {
+      result = base_address;
+    }
+  }
+  return result;
 }
 
 bool DeallocFixed(void* base_address, size_t length,
@@ -229,6 +243,44 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
 void CloseFileMappingHandle(FileMappingHandle handle,
                             const std::filesystem::path& path) {
   CloseHandle(handle);
+}
+
+FileMappingHandle GvCreateFileBackedMapping(size_t length) {
+  wchar_t dir[MAX_PATH + 1] = {};
+  DWORD n = GetTempPathW(MAX_PATH, dir);
+  if (!n || n > MAX_PATH) {
+    return kFileMappingHandleInvalid;
+  }
+  std::wstring file = std::wstring(dir) + L"gv_guest_memory_" +
+                      std::to_wstring(GetCurrentProcessId()) + L".bin";
+  CREATEFILE2_EXTENDED_PARAMETERS params = {sizeof(params)};
+  // Temporary: kept in memory while there is room. Delete on close: gone when
+  // Xenia exits, also after a crash.
+  params.dwFileAttributes = FILE_ATTRIBUTE_TEMPORARY;
+  params.dwFileFlags = FILE_FLAG_DELETE_ON_CLOSE;
+  HANDLE f = CreateFile2(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                         CREATE_ALWAYS, &params);
+  if (f == INVALID_HANDLE_VALUE) {
+    return kFileMappingHandleInvalid;
+  }
+  LARGE_INTEGER size;
+  size.QuadPart = LONGLONG(length);
+  HANDLE mapping = nullptr;
+  if (SetFilePointerEx(f, size, nullptr, FILE_BEGIN) && SetEndOfFile(f)) {
+#ifdef XE_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
+    mapping = CreateFileMappingW(f, nullptr, PAGE_READWRITE,
+                                 DWORD(length >> 32), DWORD(length), nullptr);
+#else
+    mapping = CreateFileMappingFromApp(f, nullptr, PAGE_READWRITE,
+                                       ULONG64(length), nullptr);
+#endif
+  }
+  // The mapping keeps the file open; the file goes when the mapping closes.
+  CloseHandle(f);
+  if (mapping) {
+    gv_file_backed_mapping_made = true;
+  }
+  return mapping ? mapping : kFileMappingHandleInvalid;
 }
 
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length,

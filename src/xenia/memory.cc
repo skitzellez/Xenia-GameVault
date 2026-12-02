@@ -25,6 +25,8 @@
 // the state of the range (GameVaultCommitHostRange below).
 #include "xenia/base/platform_win.h"
 #include <psapi.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
 #endif
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -80,6 +82,15 @@ DEFINE_bool(gv_defer_big_commits, true,
             "When the console refuses memory for a big allocation, give it "
             "to the game as it is used instead of failing.",
             "Memory");
+// Game Vault: the guest memory (4.5 GB section) is normally backed by the page
+// file, which the Xbox charges to the console's shared commit. A Series S has
+// far less of that than a Series X: big games (Skate 3) get error 1455 and
+// stop at a black screen with most of the app's own memory still free. Backed
+// by a temporary file it is not charged there. -1 = only on a Series S.
+DEFINE_int32(gv_file_backed_memory, -1,
+             "Guest memory backed by a temporary file instead of the page "
+             "file: -1 only on a Xbox Series S, 0 never, 1 always.",
+             "Memory");
 DEFINE_bool(protect_on_release, false,
             "Protect released memory to prevent accesses.", "Memory");
 DEFINE_bool(scribble_heap, false,
@@ -495,6 +506,27 @@ bool Memory::Initialize() {
 #endif
   file_name_ = fmt::format("xenia_memory_{}", Clock::QueryHostTickCount());
 
+#if XE_PLATFORM_WIN32
+  // Game Vault: Series S = the GPU's local memory budget is under 4000 MB
+  // (Series X 4147 MB, Series S 3801 MB in player logs).
+  bool gv_file_backed = cvars::gv_file_backed_memory > 0;
+  uint64_t gv_budget_mb = 0;
+  if (cvars::gv_file_backed_memory < 0) {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapters1(0, &adapter)) &&
+        SUCCEEDED(adapter.As(&adapter3)) &&
+        SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+            0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+      gv_budget_mb = info.Budget >> 20;
+      gv_file_backed = gv_budget_mb && gv_budget_mb < 4000;
+    }
+  }
+#endif
+
   // Create main page file-backed mapping. This is all reserved but
   // uncommitted (so it shouldn't expand page file).
   // Entire 4gb space + 512mb physical, plus alignment slack for 4K offset
@@ -502,6 +534,25 @@ bool Memory::Initialize() {
   const size_t mapping_size =
       xe::round_up(0x120000000ull + system_allocation_granularity_,
                    system_allocation_granularity_);
+#if XE_PLATFORM_WIN32
+  if (gv_file_backed) {
+    mapping_ = xe::memory::GvCreateFileBackedMapping(mapping_size);
+    XELOGI("Game Vault: guest memory backed by a temporary file: {} (GPU "
+           "budget {} MB, setting {})",
+           mapping_ != xe::memory::kFileMappingHandleInvalid
+               ? "yes"
+               : "FAILED, page file used",
+           gv_budget_mb, cvars::gv_file_backed_memory);
+    if (mapping_ == xe::memory::kFileMappingHandleInvalid) {
+      gv_file_backed = false;
+    }
+  } else {
+    XELOGI("Game Vault: guest memory backed by the page file (GPU budget {} "
+           "MB, setting {})",
+           gv_budget_mb, cvars::gv_file_backed_memory);
+  }
+  if (!gv_file_backed)
+#endif
   mapping_ = xe::memory::CreateFileMappingHandle(
       file_name_, mapping_size, xe::memory::PageAccess::kReadWrite, false);
   if (mapping_ == xe::memory::kFileMappingHandleInvalid) {

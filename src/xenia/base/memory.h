@@ -152,6 +152,13 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
                                           bool commit);
 void CloseFileMappingHandle(FileMappingHandle handle,
                             const std::filesystem::path& path);
+#if XE_PLATFORM_WIN32
+// Game Vault: a read-write mapping backed by a temporary file (deleted when
+// closed) instead of the page file. Its pages are not charged to the console's
+// shared commit (Xbox Series S: too little of it for big games, error 1455).
+// Returns kFileMappingHandleInvalid on any failure.
+FileMappingHandle GvCreateFileBackedMapping(size_t length);
+#endif
 // A view inside a ReserveFileViewPages range replaces the reservation there,
 // which comes back when the view is unmapped.
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length,
