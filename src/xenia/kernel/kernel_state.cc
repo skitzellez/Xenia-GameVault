@@ -684,6 +684,17 @@ object_ref<UserModule> KernelState::LoadUserModule(
       path = xe::utf8::join_guest_paths(
           xe::utf8::find_base_guest_path(executable_module_->path()), name);
     }
+  } else if (path.size() > 1 && (path[0] == '\\' || path[0] == '/') &&
+             path.find(':') == std::string::npos && file_system() &&
+             !file_system()->ResolvePath(path)) {
+    // Game Vault: a path from the root with no device ("\bin\tier0_360.dll", The Orange Box's launcher) is on the
+    // title's own device on a 360. Here nothing was mounted at "\", so it failed (reports 12-01: 7 starts on one
+    // console, "File not found: \bin\tier0_360.dll", the game closed at once). Tried on game: when it isn't found.
+    const std::string on_game = "game:" + path;
+    if (file_system()->ResolvePath(on_game)) {
+      XELOGI("LoadUserModule: {} found on the title's device ({})", raw_name, on_game);
+      path = on_game;
+    }
   }
 
   object_ref<UserModule> module;
