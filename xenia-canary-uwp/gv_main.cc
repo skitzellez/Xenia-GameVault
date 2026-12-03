@@ -49,6 +49,7 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
 #include "xenia/gv_savestate.h"
+#include "gv_lang.h"
 #include "xenia/memory.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/shader_storage.h"
@@ -565,9 +566,9 @@ class GraphicsReadyOverlay final : public ui::ImGuiDialog {
     }
     char line1[64], line2[64];
     const bool ready = built >= total;
-    snprintf(line1, sizeof(line1), ready ? "Graphics Ready" : "Getting Graphics Ready");
-    snprintf(line2, sizeof(line2), "%llu / %llu  -  wait in the menu for the smoothest game",
-             (unsigned long long)built, (unsigned long long)total);
+    snprintf(line1, sizeof(line1), "%s", GvT(ready ? "Graphics Ready" : "Getting Graphics Ready"));
+    snprintf(line2, sizeof(line2), "%llu / %llu  -  %s",
+             (unsigned long long)built, (unsigned long long)total, GvT("wait in the menu for the smoothest game"));
     ImDrawList* list = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     const float big = ImGui::GetFontSize() * 1.6f, sub_size = ImGui::GetFontSize() * 1.15f;
@@ -660,9 +661,9 @@ class AddOnProgress final : public ui::ImGuiDialog {
     }
     const std::string lines[] = {
         !title.empty() ? title
-                       : fmt::format("Installing Xbox 360 updates and DLC: {} of {}", std::min(done + 1, total), total),
+                       : fmt::format(fmt::runtime(GvT("Installing Xbox 360 updates and DLC: {} of {}")), std::min(done + 1, total), total),
         name,
-        "Only this once. The game starts when they are in: please don't close it."};
+        GvT("Only this once. The game starts when they are in: please don't close it.")};
     ImDrawList* list = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     float y = io.DisplaySize.y * 0.42f;
@@ -773,7 +774,7 @@ static void GvUseDrivePackages(Emulator* emulator) {
     const uint64_t mb = 1 << 20;
     {
       std::lock_guard<std::mutex> lock(gv_addons_name_lock);
-      gv_addons_title = "Moving Xbox 360 updates and DLC to your games drive";
+      gv_addons_title = GvT("Moving Xbox 360 updates and DLC to your games drive");
     }
     gv_addons_total = int(bytes / mb) + 1;
     gv_addons_done = 0;
@@ -1066,8 +1067,8 @@ class NoGameMessage final : public ui::ImGuiDialog {
       Close();  // (deletes this dialog)
       return;
     }
-    const char* lines[] = {"Start an Xbox 360 game from Game Vault.",
-                           "Xenia opens with it."};
+    const char* lines[] = {GvT("Start an Xbox 360 game from Game Vault."),
+                           GvT("Xenia opens with it.")};
     ImDrawList* list = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     float y = io.DisplaySize.y * 0.45f;
@@ -1092,7 +1093,7 @@ static std::string gv_state_note;
 static std::chrono::steady_clock::time_point gv_state_note_until;
 static void GvStateNote(const std::string& text, int seconds = 4) {
   std::lock_guard<std::mutex> lock(gv_state_note_lock);
-  gv_state_note = text;
+  gv_state_note = GvT(text);
   gv_state_note_until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 }
 
@@ -1398,7 +1399,7 @@ class GameMenu final : public ui::ImGuiDialog {
   }
   void Title(const char* text, float scale) {
     ImGui::SetWindowFontScale(1.6f * scale);
-    ImGui::TextUnformatted(text);
+    ImGui::TextUnformatted(GvT(text));
     ImGui::SetWindowFontScale(1.2f * scale);
     ImGui::Spacing();
     if (frames_ == page_frame_) {
@@ -1407,7 +1408,7 @@ class GameMenu final : public ui::ImGuiDialog {
   }
   void Hint(const char* text, float scale) {
     ImGui::SetWindowFontScale(0.95f * scale);
-    ImGui::TextDisabled("%s", text);
+    ImGui::TextDisabled("%s", GvT(text));
   }
   // Closes the menu (the game goes on) and then runs |action|.
   void CloseThen(std::function<void()> action) {
@@ -1417,35 +1418,35 @@ class GameMenu final : public ui::ImGuiDialog {
 
   void DrawMain(float scale) {
     Title("Paused", scale);
-    if (ImGui::Button("Resume", button_)) {
+    if (ImGui::Button(GvT("Resume"), button_)) {
       done_ = true;
     }
     DrawSharpness(scale);
-    if (ImGui::Button("Restart game", button_)) {
+    if (ImGui::Button(GvT("Restart game"), button_)) {
       CloseThen(actions_.restart);
     }
     if ((cvars::gv_save_states_beta || cvars::gv_savestate_test) && actions_.save_state) {   // TEST BUILD
-      if (ImGui::Button("Save state  (beta)", button_)) {
+      if (ImGui::Button(GvT("Save state  (beta)"), button_)) {
         CloseThen([this]() { actions_.save_state(true); });
       }
-      if (ImGui::Button("Load state  (beta)", button_)) {
+      if (ImGui::Button(GvT("Load state  (beta)"), button_)) {
         CloseThen([this]() { actions_.save_state(false); });
       }
     }
     const int chosen = std::max(1, int(cvars::draw_resolution_scale_x));
     const std::string scale_label =
-        chosen == GvDrawingScale() ? fmt::format("Resolution scale: {}x", chosen)
-                                   : fmt::format("Resolution scale: {}x  ({}x next start)", GvDrawingScale(), chosen);
+        chosen == GvDrawingScale() ? fmt::format(fmt::runtime(GvT("Resolution scale: {}x")), chosen)
+                                   : fmt::format(fmt::runtime(GvT("Resolution scale: {}x  ({}x next start)")), GvDrawingScale(), chosen);
     if (ImGui::Button(scale_label.c_str(), button_)) {
       Show(Page::kScale);
     }
-    if (ImGui::Button("Controllers", button_)) {
+    if (ImGui::Button(GvT("Controllers"), button_)) {
       Show(Page::kControllers);
     }
     if (hid::VirtualPortal* portal = GvPortal(emulator_); portal && portal->enabled()) {
       int on = 0;
       for (int i = 0; i < hid::VirtualPortal::kSlots; ++i) on += portal->GetSlot(i).present ? 1 : 0;
-      const std::string label = on ? fmt::format("Portal of Power  ({} on it)", on) : std::string("Portal of Power");
+      const std::string label = on ? fmt::format(fmt::runtime(GvT("Portal of Power  ({} on it)")), on) : std::string(GvT("Portal of Power"));
       if (ImGui::Button(label.c_str(), button_)) {
         portal_message_.clear();
         Show(Page::kPortal);
@@ -1454,22 +1455,22 @@ class GameMenu final : public ui::ImGuiDialog {
     if (hid::VirtualPortal* portal = GvPortal(emulator_); portal && portal->infinity()) {
       int on = 0;
       for (int i = 0; i < hid::InfinityBase::kSlots; ++i) on += portal->infinity_base().GetSlot(i).present ? 1 : 0;
-      const std::string label = on ? fmt::format("Infinity Base  ({} on it)", on) : std::string("Infinity Base");
+      const std::string label = on ? fmt::format(fmt::runtime(GvT("Infinity Base  ({} on it)")), on) : std::string(GvT("Infinity Base"));
       if (ImGui::Button(label.c_str(), button_)) {
         portal_message_.clear();
         Show(Page::kBase);
       }
     }
     const bool fps = UWP::GetShowFps();
-    if (ImGui::Button(fps ? "Show frame rate: On" : "Show frame rate: Off",
+    if (ImGui::Button(GvT(fps ? "Show frame rate: On" : "Show frame rate: Off"),
                       button_)) {
       UWP::SetShowFps(!fps);
       if (actions_.fps_changed) actions_.fps_changed();
     }
-    if (ImGui::Button("Clear shader cache", button_)) {
+    if (ImGui::Button(GvT("Clear shader cache"), button_)) {
       CloseThen(actions_.clear_shaders);
     }
-    if (ImGui::Button("Back to Game Vault", button_)) {
+    if (ImGui::Button(GvT("Back to Game Vault"), button_)) {
       CloseThen(actions_.leave);
     }
     Hint("B: resume.  Clearing the shader cache restarts the game.", scale);
@@ -1486,7 +1487,7 @@ class GameMenu final : public ui::ImGuiDialog {
     if (paint.GetEffect() != ui::Presenter::GuestOutputPaintConfig::Effect::kFsr) return;
     int pct = int(std::lround(100.0f - paint.GetFsrSharpnessReduction() * 50.0f));
     pct = std::min(100, std::max(0, pct));
-    const std::string label = fmt::format("Sharpness (FSR):  {}%     <  >###gv_sharpness", pct);
+    const std::string label = fmt::format(fmt::runtime(GvT("Sharpness (FSR):  {}%     <  >###gv_sharpness")), pct);
     ImGui::Button(label.c_str(), button_);
     if (ImGui::IsItemFocused() && frames_ > 10) {
       // left/right belong to this row while it is selected (ImGui's own navigation would move away)
@@ -1515,7 +1516,7 @@ class GameMenu final : public ui::ImGuiDialog {
                                    "3x  (4K, sharpest)"};
     for (int i = 1; i <= 3; ++i) {
       const char* note = i == drawing ? "   (now)" : i == chosen ? "   (next start)" : "";
-      const std::string label = fmt::format("{}{}", kNames[i - 1], note);
+      const std::string label = fmt::format("{}{}", GvT(kNames[i - 1]), GvT(note));
       if (ImGui::Button(label.c_str(), button_)) {
         if (i == drawing) {
           // Back to what is on screen: nothing to start again for.
@@ -1530,12 +1531,12 @@ class GameMenu final : public ui::ImGuiDialog {
   }
 
   void DrawScaleApply(float scale) {
-    Title(fmt::format("Change to {}x", scale_pick_).c_str(), scale);
+    Title(fmt::format(fmt::runtime(GvT("Change to {}x")), scale_pick_).c_str(), scale);
     const int pick = scale_pick_;
-    if (ImGui::Button("Next time the game starts", button_)) {
+    if (ImGui::Button(GvT("Next time the game starts"), button_)) {
       CloseThen([this, pick]() { actions_.set_scale(pick, false); });
     }
-    if (ImGui::Button("Restart the game now", button_)) {
+    if (ImGui::Button(GvT("Restart the game now"), button_)) {
       CloseThen([this, pick]() { actions_.set_scale(pick, true); });
     }
     Hint("Restarting loses anything not saved in the game. B: back.", scale);
@@ -1555,10 +1556,10 @@ class GameMenu final : public ui::ImGuiDialog {
           (state.gamepad.buttons || state.gamepad.left_trigger > 30 ||
            state.gamepad.right_trigger > 30);
       const std::string line =
-          fmt::format("Player {}:  {}", slot + 1,
+          fmt::format(fmt::runtime(GvT("Player {}:  {}")), slot + 1,
                       !connected ? "-"
-                      : pressed  ? "connected  (pressing)"
-                                 : "connected");
+                      : pressed  ? GvT("connected  (pressing)")
+                                 : GvT("connected"));
       if (pressed) {
         ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s",
                            line.c_str());
@@ -1569,7 +1570,7 @@ class GameMenu final : public ui::ImGuiDialog {
       }
     }
     ImGui::Spacing();
-    if (ImGui::Button("Back", button_)) {
+    if (ImGui::Button(GvT("Back"), button_)) {
       Show(Page::kMain);
     }
     Hint("Hold a button on a controller to see which player it is.", scale);
@@ -1589,28 +1590,28 @@ class GameMenu final : public ui::ImGuiDialog {
       const auto slot = portal->GetSlot(i);
       if (!slot.present) continue;
       any = true;
-      const std::string label = fmt::format("Take off:  {}###gv_portal_slot{}", slot.name, i);
+      const std::string label = fmt::format(fmt::runtime(GvT("Take off:  {}###gv_portal_slot{}")), slot.name, i);
       if (ImGui::Button(label.c_str(), button_)) {
         portal->Remove(i);
-        portal_message_ = fmt::format("{} is off the portal.", slot.name);
+        portal_message_ = fmt::format(fmt::runtime(GvT("{} is off the portal.")), slot.name);
       }
     }
     if (!any) {
-      ImGui::TextDisabled("No figures on the portal.");
+      ImGui::TextDisabled("%s", GvT("No figures on the portal."));
     }
     ImGui::Spacing();
-    if (ImGui::Button("Put a figure on the portal", button_)) {
+    if (ImGui::Button(GvT("Put a figure on the portal"), button_)) {
       portal_files_ = portal->ListFigureFiles();
       list_page_ = 0;
       portal_message_.clear();
       Show(Page::kPortalPlace);
     }
-    if (ImGui::Button("Make a new figure", button_)) {
+    if (ImGui::Button(GvT("Make a new figure"), button_)) {
       list_page_ = 0;
       portal_message_.clear();
       Show(Page::kPortalCreate);
     }
-    if (ImGui::Button("Back", button_)) {
+    if (ImGui::Button(GvT("Back"), button_)) {
       Show(Page::kMain);
     }
     if (!portal_message_.empty()) {
@@ -1644,19 +1645,19 @@ class GameMenu final : public ui::ImGuiDialog {
     }
     constexpr size_t kPerPage = 10;
     if (portal_files_.empty()) {
-      ImGui::TextWrapped("No figure files yet. Use \"Make a new figure\", or copy your figure files "
-                         "(.sky, .bin or .dmp) into the Skylanders folder.");
+      ImGui::TextWrapped("%s", GvT("No figure files yet. Use \"Make a new figure\", or copy your figure files "
+                         "(.sky, .bin or .dmp) into the Skylanders folder."));
     } else {
       const size_t first = ListPage(portal_files_.size(), kPerPage);
       for (size_t i = first; i < std::min(first + kPerPage, portal_files_.size()); ++i) {
         const auto& file = portal_files_[i];
         const bool placed = portal->IsPlaced(file);
         const std::string label = fmt::format("{}{}###gv_portal_file{}", xe::path_to_utf8(file.stem()),
-                                              placed ? "   (on the portal)" : "", i);
+                                              placed ? GvT("   (on the portal)") : "", i);
         if (ImGui::Button(label.c_str(), button_) && !placed) {
           std::string error;
           if (portal->Place(file, error) >= 0) {
-            portal_message_ = fmt::format("{} is on the portal.", xe::path_to_utf8(file.stem()));
+            portal_message_ = fmt::format(fmt::runtime(GvT("{} is on the portal.")), xe::path_to_utf8(file.stem()));
           } else {
             portal_message_ = error;
           }
@@ -1664,7 +1665,7 @@ class GameMenu final : public ui::ImGuiDialog {
         }
       }
       if (portal_files_.size() > kPerPage) {
-        ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1),
+        ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1),
                             int((portal_files_.size() + kPerPage - 1) / kPerPage));
       }
     }
@@ -1676,7 +1677,7 @@ class GameMenu final : public ui::ImGuiDialog {
     hid::VirtualPortal* portal = GvPortal(emulator_);
     const auto& list = GvFigureList();
     if (!portal || list.empty()) {
-      ImGui::TextDisabled("The list of figures is missing.");
+      ImGui::TextDisabled("%s", GvT("The list of figures is missing."));
       Hint("B: back.", scale);
       return;
     }
@@ -1691,14 +1692,14 @@ class GameMenu final : public ui::ImGuiDialog {
         if (file.empty()) {
           portal_message_ = error;
         } else if (portal->Place(file, error) >= 0) {
-          portal_message_ = fmt::format("{} is made and on the portal.", xe::path_to_utf8(file.stem()));
+          portal_message_ = fmt::format(fmt::runtime(GvT("{} is made and on the portal.")), xe::path_to_utf8(file.stem()));
         } else {
-          portal_message_ = fmt::format("{} is made. {}", xe::path_to_utf8(file.stem()), error);
+          portal_message_ = fmt::format(fmt::runtime(GvT("{} is made. {}")), xe::path_to_utf8(file.stem()), error);
         }
         Show(Page::kPortal);
       }
     }
-    ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1), int((list.size() + kPerPage - 1) / kPerPage));
+    ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int((list.size() + kPerPage - 1) / kPerPage));
     Hint("A new figure starts at level 1, like a new toy.  LB / RB: page.  B: back.", scale);
   }
 
@@ -1717,33 +1718,33 @@ class GameMenu final : public ui::ImGuiDialog {
       const auto slot = base.GetSlot(i);
       if (!slot.present) continue;
       any = true;
-      const std::string label = fmt::format("{}:  take off {}###gv_base_slot{}", hid::InfinityBase::PadName(slot.pad),
+      const std::string label = fmt::format(fmt::runtime(GvT("{}:  take off {}###gv_base_slot{}")), GvT(hid::InfinityBase::PadName(slot.pad)),
                                             slot.name, i);
       if (ImGui::Button(label.c_str(), button_)) {
         base.Remove(i);
-        portal_message_ = fmt::format("{} is off the base.", slot.name);
+        portal_message_ = fmt::format(fmt::runtime(GvT("{} is off the base.")), slot.name);
       }
     }
     if (!any) {
-      ImGui::TextDisabled("Nothing on the base.");
+      ImGui::TextDisabled("%s", GvT("Nothing on the base."));
     }
     ImGui::Spacing();
-    const std::string player = fmt::format("Place for: Player {}###gv_base_player", base_player_ + 1);
+    const std::string player = fmt::format(fmt::runtime(GvT("Place for: Player {}###gv_base_player")), base_player_ + 1);
     if (ImGui::Button(player.c_str(), button_)) {
       base_player_ ^= 1;
     }
-    if (ImGui::Button("Put a figure on the base", button_)) {
+    if (ImGui::Button(GvT("Put a figure on the base"), button_)) {
       portal_files_ = base.ListFigureFiles();
       list_page_ = 0;
       portal_message_.clear();
       Show(Page::kBasePlace);
     }
-    if (ImGui::Button("Make a new figure", button_)) {
+    if (ImGui::Button(GvT("Make a new figure"), button_)) {
       list_page_ = 0;
       portal_message_.clear();
       Show(Page::kBaseKind);
     }
-    if (ImGui::Button("Back", button_)) {
+    if (ImGui::Button(GvT("Back"), button_)) {
       Show(Page::kMain);
     }
     if (!portal_message_.empty()) {
@@ -1762,7 +1763,7 @@ class GameMenu final : public ui::ImGuiDialog {
     auto& base = portal->infinity_base();
     constexpr size_t kPerPage = 10;
     if (portal_files_.empty()) {
-      ImGui::TextWrapped("No figure files yet. Use \"Make a new figure\" first.");
+      ImGui::TextWrapped("%s", GvT("No figure files yet. Use \"Make a new figure\" first."));
     } else {
       const size_t first = ListPage(portal_files_.size(), kPerPage);
       for (size_t i = first; i < std::min(first + kPerPage, portal_files_.size()); ++i) {
@@ -1773,13 +1774,13 @@ class GameMenu final : public ui::ImGuiDialog {
         if (ImGui::Button(label.c_str(), button_) && !placed) {
           std::string error;
           portal_message_ = base.Place(file, base_player_, error) >= 0
-                                ? fmt::format("{} is on the base.", xe::path_to_utf8(file.stem()))
+                                ? fmt::format(fmt::runtime(GvT("{} is on the base.")), xe::path_to_utf8(file.stem()))
                                 : error;
           Show(Page::kBase);
         }
       }
       if (portal_files_.size() > kPerPage) {
-        ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1),
+        ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1),
                             int((portal_files_.size() + kPerPage - 1) / kPerPage));
       }
     }
@@ -1796,7 +1797,7 @@ class GameMenu final : public ui::ImGuiDialog {
                   {"Power discs", hid::InfinityBase::Kind::kPowerDisc},
                   {"Hexagonal discs", hid::InfinityBase::Kind::kHexDisc}};
     for (const auto& k : kKinds) {
-      if (ImGui::Button(k.name, button_)) {
+      if (ImGui::Button(GvT(k.name), button_)) {
         base_list_.clear();
         for (const auto& e : GvInfinityList()) {
           if (hid::InfinityBase::KindOf(e.id) == k.kind) base_list_.push_back(e);
@@ -1813,7 +1814,7 @@ class GameMenu final : public ui::ImGuiDialog {
     hid::VirtualPortal* portal = GvPortal(emulator_);
     const auto& list = base_list_;
     if (!portal || list.empty()) {
-      ImGui::TextDisabled("The list of figures is missing.");
+      ImGui::TextDisabled("%s", GvT("The list of figures is missing."));
       Hint("B: back.", scale);
       return;
     }
@@ -1829,14 +1830,14 @@ class GameMenu final : public ui::ImGuiDialog {
         if (file.empty()) {
           portal_message_ = error;
         } else if (base.Place(file, base_player_, error) >= 0) {
-          portal_message_ = fmt::format("{} is made and on the base.", xe::path_to_utf8(file.stem()));
+          portal_message_ = fmt::format(fmt::runtime(GvT("{} is made and on the base.")), xe::path_to_utf8(file.stem()));
         } else {
-          portal_message_ = fmt::format("{} is made. {}", xe::path_to_utf8(file.stem()), error);
+          portal_message_ = fmt::format(fmt::runtime(GvT("{} is made. {}")), xe::path_to_utf8(file.stem()), error);
         }
         Show(Page::kBase);
       }
     }
-    ImGui::TextDisabled("Page %d of %d", int(list_page_ + 1), int((list.size() + kPerPage - 1) / kPerPage));
+    ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int((list.size() + kPerPage - 1) / kPerPage));
     Hint("A new figure starts at level 1, like a new toy.  LB / RB: page.  B: back.", scale);
   }
 
@@ -1988,7 +1989,7 @@ static bool InstallDiscPackages(Emulator* emulator, std::filesystem::path& start
     }
     {
       std::lock_guard<std::mutex> lock(gv_addons_name_lock);
-      gv_addons_title = "Installing this game's data from its disc";
+      gv_addons_title = GvT("Installing this game's data from its disc");
     }
     const uint64_t mb = 1 << 20;
     gv_addons_total = int(needed / mb) + 1;
@@ -2080,6 +2081,11 @@ bool GameVaultXeniaApp::OnInitialize() {
   // the 360 game settings Game Vault writes for a game the player changed (read at title load, config.cc)
   if (const std::string games = UWP::GetPublisherGames(); !games.empty()) {
     config::gamevault_settings_folder = std::filesystem::path(xe::to_path(games)) / "xenia-config";
+    // the in-game menu in Game Vault's language (vault\language.txt: en, pt, es, fr, de, it)
+    std::ifstream lang_file(std::filesystem::path(xe::to_path(games)) / "vault" / "language.txt");
+    std::string lang;
+    if (lang_file >> lang) GvLangSetCode(lang);
+    XELOGI("Game Vault: menu language {}", lang.empty() ? "en (Game Vault has not set one)" : lang);
   }
 
   std::filesystem::path content_root = cvars::content_root;

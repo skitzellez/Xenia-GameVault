@@ -9,6 +9,8 @@
 #include <winrt/Windows.UI.Core.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 
 #include "surface_uwp.h"
 #include "window_uwp.h"
@@ -198,6 +200,18 @@ void UWP::ExecutePendingFunctionsFromUIThread() {
       tick();
     }
     PollHostGuideShortcut();
+    // Game Vault test hook: gv_menu.txt in LocalState (put there over Device Portal) is deleted and opens the
+    // in-game menu, as View + Menu does, so the menu can be checked with nobody at the console.
+    static auto menu_checked = std::chrono::steady_clock::time_point();
+    if (host_guide_action && std::chrono::steady_clock::now() - menu_checked > std::chrono::seconds(1)) {
+      menu_checked = std::chrono::steady_clock::now();
+      std::error_code ec;
+      const auto file = std::filesystem::u8path(UWP::GetLocalState()) / "gv_menu.txt";
+      if (std::filesystem::remove(file, ec)) {
+        XELOGI("Game Vault: gv_menu.txt: in-game menu opened");
+        host_guide_action();
+      }
+    }
     s_window->RequestPaint();
     static_cast<ui::UWPWindow*>(s_window)->PaintIfRequestedFromUIThread();
   }

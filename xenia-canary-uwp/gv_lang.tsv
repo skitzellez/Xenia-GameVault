@@ -1,0 +1,90 @@
+# Xenia for Game Vault (Xbox app): menu lines in the player's Game Vault language. English	pt (Brazil)	es	fr	de	it
+# {} = a number or name filled in (keep the same count). Edit here, then: python xenia-canary-uwp/make_gv_lang.py
+Paused	Pausado	En Pausa	En Pause	Pausiert	In Pausa
+Resume	Continuar	Reanudar	Reprendre	Fortsetzen	Riprendi
+Restart game	Reiniciar o jogo	Reiniciar el juego	Redémarrer le jeu	Spiel neu starten	Riavvia il gioco
+Save state  (beta)	Salvar estado  (beta)	Guardar estado  (beta)	Sauvegarder l'état  (bêta)	Zustand speichern  (Beta)	Salva stato  (beta)
+Load state  (beta)	Carregar estado  (beta)	Cargar estado  (beta)	Charger l'état  (bêta)	Zustand laden  (Beta)	Carica stato  (beta)
+Resolution scale: {}x	Escala de resolução: {}x	Escala de resolución: {}x	Échelle de résolution : {}x	Auflösungsskalierung: {}x	Scala di risoluzione: {}x
+Resolution scale: {}x  ({}x next start)	Escala de resolução: {}x  ({}x no próximo início)	Escala de resolución: {}x  ({}x al próximo inicio)	Échelle de résolution : {}x  ({}x au prochain lancement)	Auflösungsskalierung: {}x  ({}x beim nächsten Start)	Scala di risoluzione: {}x  ({}x al prossimo avvio)
+Controllers	Controles	Mandos	Manettes	Controller	Controller
+Portal of Power	Portal of Power	Portal of Power	Portal of Power	Portal of Power	Portal of Power
+Portal of Power  ({} on it)	Portal of Power  ({} nele)	Portal of Power  ({} encima)	Portal of Power  ({} dessus)	Portal of Power  ({} darauf)	Portal of Power  ({} sopra)
+Infinity Base	Infinity Base	Infinity Base	Infinity Base	Infinity Base	Infinity Base
+Infinity Base  ({} on it)	Infinity Base  ({} nela)	Infinity Base  ({} encima)	Infinity Base  ({} dessus)	Infinity Base  ({} darauf)	Infinity Base  ({} sopra)
+Show frame rate: On	Mostrar FPS: Ligado	Mostrar FPS: Activado	Afficher les FPS : Activé	FPS anzeigen: An	Mostra FPS: Attivo
+Show frame rate: Off	Mostrar FPS: Desligado	Mostrar FPS: Desactivado	Afficher les FPS : Désactivé	FPS anzeigen: Aus	Mostra FPS: Disattivo
+Clear shader cache	Limpar cache de shaders	Borrar caché de shaders	Vider le cache des shaders	Shader-Cache leeren	Svuota la cache degli shader
+Back to Game Vault	Voltar ao Game Vault	Volver a Game Vault	Retour à Game Vault	Zurück zu Game Vault	Torna a Game Vault
+B: resume.  Clearing the shader cache restarts the game.	B: continuar.  Limpar o cache de shaders reinicia o jogo.	B: reanudar.  Borrar la caché de shaders reinicia el juego.	B : reprendre.  Vider le cache des shaders redémarre le jeu.	B: fortsetzen.  Shader-Cache leeren startet das Spiel neu.	B: riprendi.  Svuotare la cache degli shader riavvia il gioco.
+Sharpness (FSR):  {}%     <  >	Nitidez (FSR):  {}%     <  >	Nitidez (FSR):  {}%     <  >	Netteté (FSR) :  {}%     <  >	Schärfe (FSR):  {}%     <  >	Nitidezza (FSR):  {}%     <  >
+Left / right: change it and watch the game around the menu.	Esquerda / direita: mude e veja o jogo em volta do menu.	Izquierda / derecha: cámbialo y mira el juego alrededor del menú.	Gauche / droite : changez-la et regardez le jeu autour du menu.	Links / rechts: ändern und das Spiel um das Menü herum ansehen.	Sinistra / destra: cambiala e guarda il gioco intorno al menu.
+Resolution scale	Escala de resolução	Escala de resolución	Échelle de résolution	Auflösungsskalierung	Scala di risoluzione
+For every Xbox 360 game. B: back.	Para todos os jogos de Xbox 360. B: voltar.	Para todos los juegos de Xbox 360. B: atrás.	Pour tous les jeux Xbox 360. B : retour.	Für alle Xbox 360-Spiele. B: zurück.	Per tutti i giochi Xbox 360. B: indietro.
+Change to {}x	Mudar para {}x	Cambiar a {}x	Passer à {}x	Auf {}x ändern	Passa a {}x
+Next time the game starts	Na próxima vez que o jogo iniciar	La próxima vez que se inicie el juego	Au prochain lancement du jeu	Beim nächsten Spielstart	Al prossimo avvio del gioco
+Restart the game now	Reiniciar o jogo agora	Reiniciar el juego ahora	Redémarrer le jeu maintenant	Spiel jetzt neu starten	Riavvia il gioco ora
+Restarting loses anything not saved in the game. B: back.	Reiniciar perde tudo que não foi salvo no jogo. B: voltar.	Reiniciar pierde todo lo no guardado en el juego. B: atrás.	Redémarrer perd tout ce qui n'est pas sauvegardé dans le jeu. B : retour.	Beim Neustart geht alles nicht im Spiel Gespeicherte verloren. B: zurück.	Il riavvio perde tutto ciò che non è salvato nel gioco. B: indietro.
+Player {}:  {}	Jogador {}:  {}	Jugador {}:  {}	Joueur {} :  {}	Spieler {}:  {}	Giocatore {}:  {}
+connected  (pressing)	conectado  (apertando)	conectado  (pulsando)	connectée  (appui)	verbunden  (gedrückt)	connesso  (premuto)
+connected	conectado	conectado	connectée	verbunden	connesso
+Back	Voltar	Atrás	Retour	Zurück	Indietro
+Hold a button on a controller to see which player it is.	Segure um botão de um controle para ver qual jogador ele é.	Mantén un botón de un mando para ver qué jugador es.	Maintenez un bouton d'une manette pour voir quel joueur c'est.	Halte eine Taste am Controller, um zu sehen, welcher Spieler es ist.	Tieni premuto un tasto di un controller per vedere quale giocatore è.
+Take off:  {}	Tirar:  {}	Quitar:  {}	Retirer :  {}	Abnehmen:  {}	Togli:  {}
+No figures on the portal.	Nenhuma figura no portal.	No hay figuras en el portal.	Aucune figurine sur le portail.	Keine Figuren auf dem Portal.	Nessuna statuina sul portale.
+Put a figure on the portal	Colocar uma figura no portal	Poner una figura en el portal	Poser une figurine sur le portail	Eine Figur aufs Portal stellen	Metti una statuina sul portale
+Make a new figure	Criar uma figura nova	Crear una figura nueva	Créer une nouvelle figurine	Neue Figur erstellen	Crea una nuova statuina
+Up to 8 figures at once. B: back.	Até 8 figuras de uma vez. B: voltar.	Hasta 8 figuras a la vez. B: atrás.	Jusqu'à 8 figurines à la fois. B : retour.	Bis zu 8 Figuren gleichzeitig. B: zurück.	Fino a 8 statuine alla volta. B: indietro.
+Put a figure on	Colocar uma figura	Poner una figura	Poser une figurine	Eine Figur aufstellen	Metti una statuina
+No figure files yet. Use "Make a new figure", or copy your figure files (.sky, .bin or .dmp) into the Skylanders folder.	Ainda não há arquivos de figura. Use "Criar uma figura nova" ou copie seus arquivos (.sky, .bin ou .dmp) para a pasta Skylanders.	Aún no hay archivos de figuras. Usa "Crear una figura nueva" o copia tus archivos (.sky, .bin o .dmp) a la carpeta Skylanders.	Pas encore de fichiers de figurine. Utilisez "Créer une nouvelle figurine" ou copiez vos fichiers (.sky, .bin ou .dmp) dans le dossier Skylanders.	Noch keine Figurdateien. Nutze "Neue Figur erstellen" oder kopiere deine Dateien (.sky, .bin oder .dmp) in den Ordner Skylanders.	Ancora nessun file di statuina. Usa "Crea una nuova statuina" o copia i tuoi file (.sky, .bin o .dmp) nella cartella Skylanders.
+   (on the portal)	   (no portal)	   (en el portal)	   (sur le portail)	   (auf dem Portal)	   (sul portale)
+{} is on the portal.	{} está no portal.	{} está en el portal.	{} est sur le portail.	{} ist auf dem Portal.	{} è sul portale.
+{} is made and on the portal.	{} foi criada e está no portal.	{} se creó y está en el portal.	{} est créée et sur le portail.	{} ist erstellt und auf dem Portal.	{} è stata creata ed è sul portale.
+{} is made. {}	{} foi criada. {}	{} se creó. {}	{} est créée. {}	{} ist erstellt. {}	{} è stata creata. {}
+Page %d of %d	Página %d de %d	Página %d de %d	Page %d sur %d	Seite %d von %d	Pagina %d di %d
+LB / RB: page.  B: back.	LB / RB: página.  B: voltar.	LB / RB: página.  B: atrás.	LB / RB : page.  B : retour.	LB / RB: Seite.  B: zurück.	LB / RB: pagina.  B: indietro.
+The list of figures is missing.	A lista de figuras está faltando.	Falta la lista de figuras.	La liste des figurines est absente.	Die Figurenliste fehlt.	Manca l'elenco delle statuine.
+B: back.	B: voltar.	B: atrás.	B : retour.	B: zurück.	B: indietro.
+A new figure starts at level 1, like a new toy.  LB / RB: page.  B: back.	Uma figura nova começa no nível 1, como um brinquedo novo.  LB / RB: página.  B: voltar.	Una figura nueva empieza en el nivel 1, como un juguete nuevo.  LB / RB: página.  B: atrás.	Une nouvelle figurine commence au niveau 1, comme un jouet neuf.  LB / RB : page.  B : retour.	Eine neue Figur beginnt auf Stufe 1, wie ein neues Spielzeug.  LB / RB: Seite.  B: zurück.	Una nuova statuina parte dal livello 1, come un giocattolo nuovo.  LB / RB: pagina.  B: indietro.
+Nothing on the base.	Nada na base.	No hay nada en la base.	Rien sur la base.	Nichts auf der Basis.	Niente sulla base.
+Place for: Player {}	Lugar para: Jogador {}	Sitio para: Jugador {}	Place pour : Joueur {}	Platz für: Spieler {}	Posto per: Giocatore {}
+Put a figure on the base	Colocar uma figura na base	Poner una figura en la base	Poser une figurine sur la base	Eine Figur auf die Basis stellen	Metti una statuina sulla base
+Play sets go on the hexagon by themselves. B: back.	Play sets vão no hexágono sozinhos. B: voltar.	Los play sets van solos en el hexágono. B: atrás.	Les play sets vont seuls sur l'hexagone. B : retour.	Play Sets kommen von selbst auf das Sechseck. B: zurück.	I play set vanno da soli sull'esagono. B: indietro.
+No figure files yet. Use "Make a new figure" first.	Ainda não há arquivos de figura. Use "Criar uma figura nova" primeiro.	Aún no hay archivos de figuras. Usa primero "Crear una figura nueva".	Pas encore de fichiers de figurine. Utilisez d'abord "Créer une nouvelle figurine".	Noch keine Figurdateien. Nutze zuerst "Neue Figur erstellen".	Ancora nessun file di statuina. Usa prima "Crea una nuova statuina".
+Characters	Personagens	Personajes	Personnages	Charaktere	Personaggi
+Play sets	Play sets	Play sets	Play sets	Play Sets	Play set
+Power discs	Power discs	Power discs	Power discs	Power Discs	Power disc
+Hexagonal discs	Discos hexagonais	Discos hexagonales	Disques hexagonaux	Sechseckige Discs	Dischi esagonali
+# save states and other notes over the game
+Saving state...	Salvando estado...	Guardando estado...	Sauvegarde de l'état...	Zustand wird gespeichert...	Salvataggio dello stato...
+State saved	Estado salvo	Estado guardado	État sauvegardé	Zustand gespeichert	Stato salvato
+State loaded	Estado carregado	Estado cargado	État chargé	Zustand geladen	Stato caricato
+No saved state for this game	Nenhum estado salvo para este jogo	No hay estado guardado para este juego	Aucun état sauvegardé pour ce jeu	Kein gespeicherter Zustand für dieses Spiel	Nessuno stato salvato per questo gioco
+No game is running	Nenhum jogo rodando	No hay ningún juego en marcha	Aucun jeu en cours	Es läuft kein Spiel	Nessun gioco in esecuzione
+Can't load in this game yet	Ainda não dá para carregar neste jogo	Aún no se puede cargar en este juego	Impossible de charger dans ce jeu pour l'instant	In diesem Spiel noch nicht ladbar	Non si può ancora caricare in questo gioco
+This state is from another version of Xenia	Este estado é de outra versão do Xenia	Este estado es de otra versión de Xenia	Cet état vient d'une autre version de Xenia	Dieser Zustand ist von einer anderen Xenia-Version	Questo stato è di un'altra versione di Xenia
+Not enough free storage for a state	Sem espaço livre para um estado	No hay espacio libre para un estado	Pas assez d'espace libre pour un état	Nicht genug freier Speicher für einen Zustand	Spazio libero insufficiente per uno stato
+Can't save right now	Não dá para salvar agora	No se puede guardar ahora	Impossible de sauvegarder maintenant	Speichern gerade nicht möglich	Impossibile salvare ora
+The saved state is damaged. Closing the game...	O estado salvo está danificado. Fechando o jogo...	El estado guardado está dañado. Cerrando el juego...	L'état sauvegardé est endommagé. Fermeture du jeu...	Der gespeicherte Zustand ist beschädigt. Spiel wird beendet...	Lo stato salvato è danneggiato. Chiusura del gioco...
+Getting Graphics Ready	Preparando os Gráficos	Preparando los Gráficos	Préparation des Graphismes	Grafik Wird Vorbereitet	Preparazione della Grafica
+Graphics Ready	Gráficos Prontos	Gráficos Listos	Graphismes Prêts	Grafik Bereit	Grafica Pronta
+wait in the menu for the smoothest game	espere no menu para o jogo rodar mais liso	espera en el menú para que el juego vaya más fluido	attendez dans le menu pour un jeu plus fluide	warte im Menü, damit das Spiel flüssiger läuft	aspetta nel menu per un gioco più fluido
+Installing Xbox 360 updates and DLC: {} of {}	Instalando atualizações e DLC do Xbox 360: {} de {}	Instalando actualizaciones y DLC de Xbox 360: {} de {}	Installation des mises à jour et DLC Xbox 360 : {} sur {}	Xbox 360-Updates und DLC werden installiert: {} von {}	Installazione di aggiornamenti e DLC Xbox 360: {} di {}
+Only this once. The game starts when they are in: please don't close it.	Só desta vez. O jogo começa quando terminar: não feche, por favor.	Solo esta vez. El juego empieza cuando terminen: no lo cierres, por favor.	Seulement cette fois. Le jeu démarre ensuite : ne le fermez pas, s'il vous plaît.	Nur dieses eine Mal. Das Spiel startet danach: bitte nicht schließen.	Solo questa volta. Il gioco parte quando hanno finito: non chiuderlo, per favore.
+Moving Xbox 360 updates and DLC to your games drive	Movendo atualizações e DLC do Xbox 360 para o seu disco de jogos	Moviendo actualizaciones y DLC de Xbox 360 a tu disco de juegos	Déplacement des mises à jour et DLC Xbox 360 vers votre disque de jeux	Xbox 360-Updates und DLC werden auf dein Spielelaufwerk verschoben	Spostamento di aggiornamenti e DLC Xbox 360 sul tuo disco dei giochi
+Installing this game's data from its disc	Instalando os dados do jogo a partir do disco	Instalando los datos del juego desde su disco	Installation des données du jeu depuis son disque	Spieldaten werden von der Disc installiert	Installazione dei dati del gioco dal disco
+Start an Xbox 360 game from Game Vault.	Inicie um jogo de Xbox 360 pelo Game Vault.	Inicia un juego de Xbox 360 desde Game Vault.	Lancez un jeu Xbox 360 depuis Game Vault.	Starte ein Xbox 360-Spiel aus Game Vault.	Avvia un gioco Xbox 360 da Game Vault.
+Xenia opens with it.	O Xenia abre junto com ele.	Xenia se abre con él.	Xenia s'ouvre avec lui.	Xenia öffnet sich damit.	Xenia si apre con esso.
+{} is off the portal.	{} saiu do portal.	{} ya no está en el portal.	{} n'est plus sur le portail.	{} ist vom Portal genommen.	{} è stata tolta dal portale.
+{} is off the base.	{} saiu da base.	{} ya no está en la base.	{} n'est plus sur la base.	{} ist von der Basis genommen.	{} è stata tolta dalla base.
+{} is on the base.	{} está na base.	{} está en la base.	{} est sur la base.	{} ist auf der Basis.	{} è sulla base.
+{} is made and on the base.	{} foi criada e está na base.	{} se creó y está en la base.	{} est créée et sur la base.	{} ist erstellt und auf der Basis.	{} è stata creata ed è sulla base.
+1x  (720p, fastest)	1x  (720p, mais rápido)	1x  (720p, más rápido)	1x  (720p, le plus rapide)	1x  (720p, am schnellsten)	1x  (720p, il più veloce)
+2x  (1440p)	2x  (1440p)	2x  (1440p)	2x  (1440p)	2x  (1440p)	2x  (1440p)
+3x  (4K, sharpest)	3x  (4K, mais nítido)	3x  (4K, más nítido)	3x  (4K, le plus net)	3x  (4K, am schärfsten)	3x  (4K, il più nitido)
+   (now)	   (agora)	   (ahora)	   (maintenant)	   (jetzt)	   (ora)
+   (next start)	   (próximo início)	   (próximo inicio)	   (prochain lancement)	   (nächster Start)	   (prossimo avvio)
+{}:  take off {}	{}:  tirar {}	{}:  quitar {}	{} :  retirer {}	{}:  {} abnehmen	{}:  togli {}
+Hexagon	Hexágono	Hexágono	Hexagone	Sechseck	Esagono
+Player 1	Jogador 1	Jugador 1	Joueur 1	Spieler 1	Giocatore 1
+Player 2	Jogador 2	Jugador 2	Joueur 2	Spieler 2	Giocatore 2
