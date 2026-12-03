@@ -15,7 +15,10 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/mbedtls/include/mbedtls/aes.h"
 #include "third_party/mbedtls/include/mbedtls/sha1.h"
+#include <chrono>
+
 #include "xenia/base/filesystem.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 
 namespace xe {
@@ -454,7 +457,49 @@ void InfinityBase::Command(const uint8_t* p, size_t size) {
   Queue(m, 3);
 }
 
+// Game Vault test hook: gv_figure.txt in the app's LocalState (put there over Device Portal) is read, deleted and
+// places a figure, so a test gets past "place a figure" with nobody at the console. Text: a file name from the figure
+// folder (empty = the first one), then optionally " 2" for Player 2.
+static void GvFigureFileCheck(InfinityBase& base) {
+  static auto checked = std::chrono::steady_clock::time_point();
+  auto now = std::chrono::steady_clock::now();
+  if (now - checked < std::chrono::seconds(1)) return;
+  checked = now;
+  std::error_code ec;
+  auto file = xe::filesystem::GetUserFolder() / "gv_figure.txt";
+  if (!std::filesystem::exists(file, ec)) return;
+  std::string text;
+  {
+    std::ifstream in(file, std::ios::binary);
+    std::getline(in, text);
+  }
+  std::filesystem::remove(file, ec);
+  while (!text.empty() && (text.back() == '' || text.back() == ' ')) text.pop_back();
+  int player = 1;
+  if (text.size() >= 2 && text[text.size() - 2] == ' ' && (text.back() == '1' || text.back() == '2')) {
+    player = text.back() - '0';
+    text.resize(text.size() - 2);
+  }
+  auto files = base.ListFigureFiles();
+  std::filesystem::path pick;
+  for (const auto& f : files) {
+    if (text.empty() || xe::path_to_utf8(f.filename()) == text) {
+      pick = f;
+      break;
+    }
+  }
+  if (pick.empty()) {
+    XELOGW("Game Vault: gv_figure.txt: no figure file '{}' ({} in the folder)", text, files.size());
+    return;
+  }
+  std::string error;
+  int slot = base.Place(pick, player - 1, error);
+  XELOGI("Game Vault: gv_figure.txt: {} on Player {}: {}", xe::path_to_utf8(pick.filename()), player,
+         slot < 0 ? error : std::string("placed"));
+}
+
 bool InfinityBase::NextMessage(Message& out) {
+  GvFigureFileCheck(*this);
   std::lock_guard<std::mutex> lock(mutex_);
   auto& from = replies_.empty() ? news_ : replies_;
   if (from.empty()) return false;

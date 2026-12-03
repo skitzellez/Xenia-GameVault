@@ -101,6 +101,14 @@ DEFINE_int32(gv_private_virtual_memory, -1,
              "360 virtual memory as private memory instead of the shared "
              "section: -1 only on a Xbox Series S, 0 never, 1 always.",
              "Memory");
+// Game Vault: compiling all of a game's code at start (enable_early_precompilation)
+// takes hundreds of MB at once; on a Series S that empties the console's spare
+// memory (Disney Infinity 3.0: 290 -> 14 MB in 20 s, the console froze).
+DEFINE_bool(gv_series_s_precompile, false,
+            "Allow enable_early_precompilation on a Xbox Series S (off: code "
+            "is compiled as the game runs, like on a Series X without it).",
+            "Memory");
+DECLARE_bool(enable_early_precompilation);
 namespace {
 // Set once in Memory::Initialize.
 bool gv_private_virtual = false;
@@ -560,6 +568,12 @@ bool Memory::Initialize() {
   gv_private_virtual = cvars::gv_private_virtual_memory < 0
                            ? gv_series_s
                            : cvars::gv_private_virtual_memory > 0;
+  if (gv_series_s && cvars::enable_early_precompilation &&
+      !cvars::gv_series_s_precompile) {
+    cvars::enable_early_precompilation = false;
+    XELOGI("Game Vault: Series S: early precompilation off (not enough spare "
+           "memory for it; gv_series_s_precompile=true to allow)");
+  }
   XELOGI("Game Vault: 360 virtual memory is {} (GPU budget {} MB, setting {})",
          gv_private_virtual ? "private memory" : "in the shared section",
          gv_budget_mb, cvars::gv_private_virtual_memory);
