@@ -3769,6 +3769,11 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
              create_result, extra);
   }
   if (FAILED(create_result)) {
+    // Game Vault: a lost device counts as out of GPU memory (spartan_trace.h);
+    // a pipeline that only fails (GTA IV's 3, at any scale) does not
+    if (FAILED(device->GetDeviceRemovedReason())) {
+      xe::spartan::gpu_memory_short = true;
+    }
     // Game Vault: why (GTA IV on the Xbox failed the same 3 pipelines on every
     // console, then lost the device): the result, whether the device was
     // already removed, and what kind of pipeline it was

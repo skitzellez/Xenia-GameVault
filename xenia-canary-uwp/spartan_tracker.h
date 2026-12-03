@@ -3,6 +3,8 @@
 #ifndef XENIA_UWP_SPARTAN_TRACKER_H_
 #define XENIA_UWP_SPARTAN_TRACKER_H_
 
+#include <cstdint>
+
 namespace xe {
 class Emulator;
 }
@@ -15,6 +17,8 @@ void StartTrackers(xe::Emulator* emulator);
 
 // A game that restarts itself replaces the graphics device: DropAdapter before the old one shuts down
 // (on_before_shutdown), TakeAdapter once the new game is set up (on_launch).
+// The game and scale this start draws at, for the out-of-GPU-memory cap (spartan_trace.h gpu_memory_short).
+void SetDrawingScale(uint32_t title, int scale);
 void DropAdapter();
 void TakeAdapter(xe::Emulator* emulator);
 

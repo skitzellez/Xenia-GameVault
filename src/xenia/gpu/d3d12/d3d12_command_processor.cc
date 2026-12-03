@@ -4567,6 +4567,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       rb.buffers[write_index] = buffer;
       rb.sizes[write_index] = size;
     } else {
+      xe::spartan::gpu_memory_short = true;  // Game Vault (spartan_trace.h)
       XELOGE("Failed to create a {} MB readback buffer", size >> 20);
       return true;
     }
@@ -7064,6 +7065,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
             &ui::d3d12::util::kHeapPropertiesReadback,
             provider.GetHeapFlagCreateNotZeroed(), &buffer_desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
+      xe::spartan::gpu_memory_short = true;  // Game Vault (spartan_trace.h)
       XELOGE("Failed to create a {} MB readback buffer", size >> 20);
       return nullptr;
     }

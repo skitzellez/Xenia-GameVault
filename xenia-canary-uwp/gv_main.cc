@@ -2288,6 +2288,21 @@ static void GvRememberMenuScale(uint32_t title, int link_scale, int pick) {
   for (const auto& l : lines) {
     file << fmt::format("{:08X} {} {}\n", l[0], l[1], l[2]);
   }
+  // The player chose: an out-of-memory cap for this game (gv_scale_cap.txt) no longer applies
+  const auto caps_path = std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_scale_cap.txt";
+  std::vector<std::pair<uint32_t, int>> caps;
+  {
+    std::ifstream caps_in(caps_path);
+    uint32_t t;
+    int cap;
+    while (caps_in >> std::hex >> t >> std::dec >> cap) {
+      if (t != title) caps.push_back({t, cap});
+    }
+  }
+  std::ofstream caps_out(caps_path, std::ios::trunc);
+  for (const auto& c : caps) {
+    caps_out << fmt::format("{:08X} {}\n", c.first, c.second);
+  }
 }
 void GvApplyGameScale() {
   int& base_x = gv_base_scale_x;
@@ -2321,7 +2336,24 @@ void GvApplyGameScale() {
       cvars::draw_resolution_scale_y = std::min(int(cvars::draw_resolution_scale_y), m.max_scale);
     }
   }
+  // Game Vault: a game that crashed out of GPU memory above 1x before (spartan_trace.h, gv_scale_cap.txt)
+  if (gv_requested_title && int(cvars::draw_resolution_scale_x) > 1) {
+    std::ifstream caps(std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_scale_cap.txt");
+    uint32_t t;
+    int cap, lowest = 0;
+    while (caps >> std::hex >> t >> std::dec >> cap) {
+      if (t == gv_requested_title && cap >= 1 && cap <= 3 && (!lowest || cap < lowest)) lowest = cap;
+    }
+    if (lowest && int(cvars::draw_resolution_scale_x) > lowest) {
+      XELOGI("Game Vault: this game ran out of graphics memory at a higher scale before, {}x instead of {}x "
+             "(gv_scale_cap.txt; picking a scale in the in-game menu clears it)",
+             lowest, cvars::draw_resolution_scale_x);
+      cvars::draw_resolution_scale_x = std::min(int(cvars::draw_resolution_scale_x), lowest);
+      cvars::draw_resolution_scale_y = std::min(int(cvars::draw_resolution_scale_y), lowest);
+    }
+  }
   gv_drawing_scale = std::max(1, int(cvars::draw_resolution_scale_x));
+  spartan::SetDrawingScale(gv_requested_title, gv_drawing_scale);
   XELOGI("Game Vault: resolution scale {}x{}{}", cvars::draw_resolution_scale_x, cvars::draw_resolution_scale_y,
          menu ? " (picked in the in-game menu)" : want ? " (the game's setting in Game Vault)" : "");
 }

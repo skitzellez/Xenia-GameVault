@@ -130,6 +130,14 @@ inline std::string ThreadName(uint32_t thread_id) {
 // Set by the freeze report; the trackers' thread (spartan_tracker.cc) flushes the log, so the watchdog never waits.
 inline std::atomic<bool> flush_log_requested{false};
 
+// Game Vault: the GPU ran out of memory this session (a render target or readback buffer could not be made, or the
+// device was lost making a pipeline). If Xenia then crashes while drawing above 1x, the crash handler writes a lower
+// scale for the game into LocalState\gv_scale_cap.txt, so its next start does not run out again (reports 11-26 to
+// 12-03: FIFA 14, GTA IV and V, Forza crashed this way in 16% of 2x and 57% of 3x sessions, 3% at 1x).
+inline std::atomic<bool> gpu_memory_short{false};
+inline std::atomic<uint32_t> scale_title{0};
+inline std::atomic<int> scale_now{1};
+
 // Sound output (XAudio2 driver), taken every 10 s by the audio line: frames handed to XAudio2, of those how many found
 // its queue empty (the sound had already run dry: an audible gap) or down to one frame, and the fewest frames queued.
 inline std::atomic<uint64_t> audio_frames{0}, audio_dry{0}, audio_one_left{0};

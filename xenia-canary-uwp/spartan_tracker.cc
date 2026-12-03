@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <iterator>
@@ -68,6 +69,8 @@ namespace {
 // The crash path runs on a thread that has just faulted, maybe inside the heap or a lock: it formats into stack
 // buffers, writes LocalState\spartan_crash.txt with plain file calls first, and only then tries Xenia's log.
 wchar_t g_crash_path[1024] = {};
+wchar_t g_scale_cap_path[1024] = {};  // LocalState\gv_scale_cap.txt (spartan_trace.h, gpu_memory_short)
+
 // Declared here: the app SDK's headers leave the top-level filter type out with the call.
 using TopLevelFilter = LONG(WINAPI*)(EXCEPTION_POINTERS*);
 TopLevelFilter g_previous_filter = nullptr;
@@ -123,6 +126,25 @@ void Report(const char* text, size_t length) {
   }
 }
 
+// After a crash that followed running out of GPU memory above 1x: one step lower for this game from its next start.
+// Lines of "<title hex> <highest scale>", read by GvApplyGameScale (gv_main.cc). Plain calls only: in the crash filter.
+void CapScaleAfterCrash(char* text, size_t size, size_t& used) {
+  const uint32_t title = xe::spartan::scale_title.load();
+  const int now = xe::spartan::scale_now.load();
+  if (!xe::spartan::gpu_memory_short.load() || !title || now <= 1 || !g_scale_cap_path[0]) return;
+  char line[32];
+  const int n = snprintf(line, sizeof(line), "%08X %d\r\n", title, now - 1);
+  HANDLE file = CreateFileFromAppW(g_scale_cap_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE || n <= 0) return;
+  DWORD written = 0;
+  WriteFile(file, line, DWORD(n), &written, nullptr);
+  FlushFileBuffers(file);
+  CloseHandle(file);
+  used = Append(text, size, used, "; the GPU ran out of memory at {}x, this game starts at {}x from now on", now,
+                now - 1);
+}
+
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
   static std::atomic<bool> once{false};
   if (info && info->ExceptionRecord && !once.exchange(true)) {
@@ -137,6 +159,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
     }
     used = Append(text, sizeof(text), used, "; host thread {}; ", GetCurrentThreadId());
     used = GuestThreadText(text, sizeof(text), used);
+    CapScaleAfterCrash(text, sizeof(text), used);
     Report(text, used);
   }
   return g_previous_filter ? g_previous_filter(info) : EXCEPTION_CONTINUE_SEARCH;
@@ -163,6 +186,8 @@ void InstallCrashHandlers() {
   if (!local.empty()) {
     const std::wstring path = xe::to_path(local).wstring() + L"\\spartan_crash.txt";
     if (path.size() < std::size(g_crash_path)) wcscpy_s(g_crash_path, path.c_str());
+    const std::wstring cap = xe::to_path(local).wstring() + L"\\gv_scale_cap.txt";
+    if (cap.size() < std::size(g_scale_cap_path)) wcscpy_s(g_scale_cap_path, cap.c_str());
   }
   // The app SDK leaves SetUnhandledExceptionFilter out (as it does the vectored handler calls Xenia binds from
   // ntdll); kernelbase exports it.
@@ -535,6 +560,12 @@ void StartTrackers(xe::Emulator* emulator) {
     g_adapter = adapter;
   }
   std::thread(Watch, emulator).detach();
+}
+
+void SetDrawingScale(uint32_t title, int scale) {
+  xe::spartan::scale_title = title;
+  xe::spartan::scale_now = scale;
+  xe::spartan::gpu_memory_short = false;
 }
 
 void DropAdapter() {

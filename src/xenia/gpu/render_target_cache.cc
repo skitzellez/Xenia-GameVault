@@ -15,6 +15,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/spartan_trace.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/register_file.h"
@@ -1692,6 +1693,7 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
           key.is_depth ? "depth" : "color", key.resource_format,
           key.base_tiles);
     } else {
+      xe::spartan::gpu_memory_short = true;  // Game Vault (spartan_trace.h)
       XELOGE(
           "Failed to create a {}x{} {}xMSAA {} render target with guest format "
           "{} at EDRAM base {}",
