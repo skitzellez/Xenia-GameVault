@@ -1054,6 +1054,63 @@ static void InstallGameVaultAddOns(Emulator* emulator) {
   if (installed || failed) XELOGI("Game Vault: add-ons: {} installed, {} failed", installed, failed);
 }
 
+// Game Vault 0.16.1.2036+ (rivitril, The Primadonna, GypsyCrusaderV2): DLC and title updates can be switched off per
+// game (Game Settings). Game Vault lists the switched-off ones in "xbox 360 add-ons off.txt" in the shared folder,
+// "<title ID>\t<dlc|update>" per line. When that game starts, its installed folder of that kind (and its Headers) is
+// renamed "<type>.gvoff", where no game looks; switched on again, it gets its name back. Nothing is ever deleted.
+static void GvApplyAddOnSwitches(Emulator* emulator) {
+  if (!gv_requested_title) return;
+  bool off_dlc = false, off_update = false;
+  const std::string games = UWP::GetPublisherGames();
+  if (!games.empty()) {
+    std::ifstream in(std::filesystem::path(xe::to_path(games)) / "xbox 360 add-ons off.txt");
+    for (std::string l; in && std::getline(in, l);) {
+      while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+      const size_t t = l.find('\t');
+      if (t == std::string::npos || uint32_t(std::strtoul(l.substr(0, t).c_str(), nullptr, 16)) != gv_requested_title)
+        continue;
+      if (l.substr(t + 1) == "dlc") off_dlc = true;
+      if (l.substr(t + 1) == "update") off_update = true;
+    }
+  }
+  const std::string title = fmt::format("{:08X}", gv_requested_title);
+  std::vector<std::filesystem::path> roots = {emulator->content_root()};
+  for (auto type : {XContentType::kMarketplaceContent, XContentType::kInstaller})
+    if (std::find(roots.begin(), roots.end(), emulator->content_root_for(type)) == roots.end())
+      roots.push_back(emulator->content_root_for(type));
+  std::error_code ec;
+  for (const auto& root : roots) {
+    for (const auto& profile : std::filesystem::directory_iterator(root, ec)) {
+      if (!profile.is_directory(ec)) continue;
+      const auto game = profile.path() / title;
+      if (!std::filesystem::is_directory(game, ec)) continue;
+      for (const auto& [type, off] : {std::pair<const char*, bool>{"00000002", off_dlc}, {"000B0000", off_update}}) {
+        for (const auto& on_path : {game / type, game / "Headers" / type}) {
+          auto off_path = on_path;
+          off_path += ".gvoff";
+          const auto& from = off ? on_path : off_path;
+          const auto& to = off ? off_path : on_path;
+          if (!std::filesystem::is_directory(from, ec)) continue;
+          if (!std::filesystem::exists(to, ec)) {
+            std::filesystem::rename(from, to, ec);
+          } else {   // both there (an add-on installed while switched off): its packages join the others
+            for (const auto& e : std::filesystem::directory_iterator(from, ec)) {
+              std::error_code ec2;
+              if (!std::filesystem::exists(to / e.path().filename(), ec2))
+                std::filesystem::rename(e.path(), to / e.path().filename(), ec2);
+            }
+            std::filesystem::remove_all(from, ec);
+          }
+          XELOGI("Game Vault: {} of {:08X} switched {}{}", type[3] == '0' ? "DLC" : "title update", gv_requested_title,
+                 off ? "off" : "on", ec ? fmt::format(" (could not: {})", ec.message()) : "");
+          ec.clear();
+        }
+      }
+    }
+    ec.clear();
+  }
+}
+
 // Xenia opened without a game (from the Xbox's app list): a line saying where
 // games are started, rather than a black screen. Gone once a game runs.
 class NoGameMessage final : public ui::ImGuiDialog {
@@ -2526,6 +2583,7 @@ void GameVaultXeniaApp::EmulatorThread() {
     game_vault_start = std::filesystem::u8path(UWP::ConsumeGamePath());
     disc_data_ok = InstallDiscPackages(emulator_.get(), game_vault_start);
   }
+  if (!cvars::target.empty() || UWP::HasGamePath() || !game_vault_start.empty()) GvApplyAddOnSwitches(emulator_.get());
   gv_addons_busy = false;
   emulator_ready_ = true;
 
