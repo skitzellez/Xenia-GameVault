@@ -868,6 +868,27 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     // whole (console check 2026-11-17). The far skyline is missing until the EQUAL / far-depth emulation is fixed.
     {"565507EF", "[GPU]\ndepth_float24_convert_in_pixel_shader = true\ndepth_float24_round = true\n"
                  "[D3D12]\nd3d12_skip_vertex_shader = \"8600CF524724E6AA,868447C81D52EDC2\"\n"},
+    // From upstream game-compatibility reports (issue numbers below, read 2026-12-01). Not tested here: we do not
+    // own these games. Only these title IDs are touched.
+    // Battle: Los Angeles #788: does not boot with protect_zero; brightness needs read-back.
+    {"58410B42", "[Memory]\nprotect_zero = false\n[GPU]\nreadback_resolve = \"fast\"\n"},
+    // Saints Row #20, Saints Row 2 #242, Saints Row: The Third #161: writes to address 0x40 / stops when loading.
+    {"545107D1", "[Memory]\nprotect_zero = false\n"},
+    {"545107FC", "[Memory]\nprotect_zero = false\n"},
+    {"5451086D", "[Memory]\nprotect_zero = false\n[GPU]\nreadback_resolve = \"fast\"\n"},
+    // Saints Row IV #757: black without read-back.
+    {"4B4D07F6", "[Memory]\nprotect_zero = false\n[GPU]\nreadback_resolve = \"fast\"\n"},
+    // Sacred 2 #868 (title screen), Blackwater #682, Civilization Revolution #569 (boot), Bass Pro Shops: The Strike
+    // #271, Project Sylpheed #928 (menu, with mount_cache, which is on by default).
+    {"4B4D07D1", "[Memory]\nprotect_zero = false\n"},
+    {"464F07F2", "[Memory]\nprotect_zero = false\n"},
+    {"545407E5", "[Memory]\nprotect_zero = false\n"},
+    {"474907D1", "[Memory]\nprotect_zero = false\n"},
+    {"535107D4", "[Memory]\nprotect_zero = false\n"},
+    // Dead or Alive Xtreme 2 #619, N3 #611, Devil May Cry HD #146: stale picture memory.
+    {"544307D2", "[GPU]\nclear_memory_page_state = true\n"},
+    {"4D5307DB", "[GPU]\nclear_memory_page_state = true\n"},
+    {"4343081E", "[GPU]\nclear_memory_page_state = true\n"},
 };
 
 void ApplyBuiltInGameConfig(const std::string_view title_id) {
