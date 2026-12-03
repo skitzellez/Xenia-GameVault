@@ -13,6 +13,11 @@ namespace spartan {
 // for the life of the app). Call once, after the emulator is set up.
 void StartTrackers(xe::Emulator* emulator);
 
+// A game that restarts itself replaces the graphics device: DropAdapter before the old one shuts down
+// (on_before_shutdown), TakeAdapter once the new game is set up (on_launch).
+void DropAdapter();
+void TakeAdapter(xe::Emulator* emulator);
+
 // The report card once more, when Xenia closes (before its last log flush). Nothing when no game showed a frame.
 void FinalReport();
 

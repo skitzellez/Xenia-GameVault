@@ -2398,10 +2398,12 @@ void GameVaultXeniaApp::EmulatorThread() {
       if (!infinity) portal->infinity_base().RemoveAll();
       portal->SetInfinity(infinity);
     }
+    spartan::TakeAdapter(emulator_.get());
     app_context().CallInUIThread([this]() { SetupPresenter(); });
     emulator_->input_system()->NotifyDevicesChanged();
   });
   emulator_->on_before_shutdown.AddListener([this]() {
+    spartan::DropAdapter();
     app_context().CallInUIThreadSynchronous([this]() { ShutdownPresenter(); });
   });
   // The game quit to the dashboard: back to Game Vault.

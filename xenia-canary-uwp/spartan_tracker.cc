@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iterator>
+#include <mutex>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -367,8 +368,14 @@ struct Levels {
   }
 };
 
-// The Xbox GPU's adapter, for its memory budget. Taken once on the thread that set the emulator up (a relaunch
-// replaces the graphics system, so the watch thread never reads it); the adapter outlives a new device.
+// The Xbox GPU's adapter, for its memory budget. Taken on the thread that sets the emulator up (the watch thread
+// never reads the graphics system). It does NOT outlive the device on an Xbox: its code goes with the device, so a
+// game that restarts itself (RelaunchTitle) ended Xenia when the watch asked it for the memory use between "graphics
+// freed" and the new device (players' reports 11-30 to 12-02: 52 of 91 self-restarts on .520/.555, Batman Arkham
+// Origins, Left 4 Dead, Deadpool, GTA IV/V..., "Spartan crash ... reading 7FF9xxxx1DE0" on the watch thread).
+// Now dropped before the graphics go (DropAdapter) and taken again once the new game is set up (TakeAdapter).
+std::mutex g_adapter_lock;
+IDXGIAdapter3* g_adapter = nullptr;
 IDXGIAdapter3* FindAdapter(xe::Emulator* emulator) {
   IDXGIAdapter3* adapter = nullptr;
   auto* graphics = emulator->graphics_system();
@@ -385,7 +392,7 @@ IDXGIAdapter3* FindAdapter(xe::Emulator* emulator) {
   return adapter;
 }
 
-void Watch(xe::Emulator* emulator, IDXGIAdapter3* adapter) {
+void Watch(xe::Emulator* emulator) {
   using namespace std::chrono;
   namespace sp = xe::spartan;
   Levels app_levels, gpu_levels;
@@ -450,7 +457,12 @@ void Watch(xe::Emulator* emulator, IDXGIAdapter3* adapter) {
     }
     uint64_t gpu = 0, budget = 0;
     DXGI_QUERY_VIDEO_MEMORY_INFO video = {};
-    if (adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &video))) {
+    bool have_video = false;
+    {
+      std::lock_guard<std::mutex> lock(g_adapter_lock);
+      have_video = g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &video));
+    }
+    if (have_video) {
       gpu = video.CurrentUsage;
       budget = video.Budget;
     }
@@ -518,7 +530,33 @@ void StartTrackers(xe::Emulator* emulator) {
   if (!adapter) {
     XELOGW("Spartan trackers: the GPU memory budget can't be read (no DXGI adapter), app memory only");
   }
-  std::thread(Watch, emulator, adapter).detach();
+  {
+    std::lock_guard<std::mutex> lock(g_adapter_lock);
+    g_adapter = adapter;
+  }
+  std::thread(Watch, emulator).detach();
+}
+
+void DropAdapter() {
+  std::lock_guard<std::mutex> lock(g_adapter_lock);
+  if (g_adapter) {
+    g_adapter->Release();
+    g_adapter = nullptr;
+    XELOGI("Spartan trackers: GPU adapter let go before the graphics shut down (the game restarts)");
+  }
+}
+
+void TakeAdapter(xe::Emulator* emulator) {
+  if (!emulator || !g_started.load()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_adapter_lock);
+  if (!g_adapter) {
+    g_adapter = FindAdapter(emulator);
+    if (g_adapter) {
+      XELOGI("Spartan trackers: GPU adapter taken again for the new graphics device");
+    }
+  }
 }
 
 void WatchAppLeaving() {
