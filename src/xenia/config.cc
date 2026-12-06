@@ -844,6 +844,13 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
      "[GPU]\nreadback_resolve = \"fast\"\nreadback_memexport = true\ngv_invalidate_pages = 8\ngpu_allow_invalid_upload_range = true\n"
      "[D3D12]\ngv_readback_memexport_mode = 2\ngv_readback_max_kb = 64\ngv_decompress_cubes = true\n"
      "[Storage]\nstorage_request_timing = false\n"},
+    // Disney Infinity 2.0 (Marvel Super Heroes), same engine: black after the title screen without the same read-backs.
+    // Unlike 3.0 it needs the big resolves read back too (with 3.0's 64 KB limit the 3D stayed at 1/255). Console
+    // check 2026-12-06 on the Series X: title, Toy Box intro and the desert at 30 fps, brightness right.
+    {"4256082C",
+     "[GPU]\nreadback_resolve = \"fast\"\nreadback_memexport = true\ngv_invalidate_pages = 8\ngpu_allow_invalid_upload_range = true\n"
+     "[D3D12]\ngv_readback_memexport_mode = 2\ngv_decompress_cubes = true\n"
+     "[Storage]\nstorage_request_timing = false\n"},
     // The Orange Box (Half-Life 2, Episodes One and Two, Portal, Team Fortress 2): every text garbled or dots. The
     // Source engine draws its letters, resolves them and reads them back at once; "fast" hands it the previous
     // frame's copy (xenia-canary game-compatibility issue 235). Console check 2026-11-02: all text readable, 30 fps.
