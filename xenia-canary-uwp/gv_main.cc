@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cfloat>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -855,6 +856,244 @@ static void GvUseDrivePackages(Emulator* emulator) {
   XELOGI("Game Vault: title updates and DLC kept in {}", xe::path_to_utf8(root));
 }
 
+// ---- Game Vault (player ask 11-18): saves, save states and stored shaders on the games drive too ----
+// Same rules as the add-ons: only when the drive answered and can be written (gv_drive_ok), everything is copied and
+// checked before the console's copy goes, and anything that fails keeps that kind on the console as before. When
+// the drive is missing at a start, Xenia works from the console; the next start with the drive moves what was made
+// meanwhile (a save the drive also has is never written over: the console's one goes to "xbox 360 saves set aside").
+
+// One file, with plain reads and writes (std::filesystem::copy_file cannot reach the drive from the app)
+static bool GvCopyFileToDrive(const std::filesystem::path& from, const std::filesystem::path& to) {
+  std::error_code ec;
+  const uint64_t size = std::filesystem::file_size(from, ec);
+  if (ec) return false;
+  if (xe::filesystem::CreateFolder(to.parent_path())) return false;
+  bool ok = false;
+  if (FILE* in = xe::filesystem::OpenFile(from, "rb")) {
+    if (FILE* out = xe::filesystem::OpenFile(to, "wb")) {
+      std::vector<uint8_t> buf(4 << 20);
+      ok = true;
+      for (size_t n; (n = fread(buf.data(), 1, buf.size(), in)) > 0;)
+        if (fwrite(buf.data(), 1, n, out) != n) {
+          ok = false;
+          break;
+        }
+      ok = fclose(out) == 0 && ok;
+    }
+    fclose(in);
+  }
+  ok = ok && std::filesystem::file_size(to, ec) == size && !ec;
+  if (!ok) XELOGE("Game Vault: could not copy {} to {}", xe::path_to_utf8(from), xe::path_to_utf8(to));
+  return ok;
+}
+
+// A folder's files (and the folders under it), by the part of the path under `from` (lexically: relative() reads the
+// folders above, which the app may not). `keep_drive(rel)`: true when the drive's file stays as it is.
+static bool GvCopyTreeToDrive(const std::filesystem::path& from, const std::filesystem::path& to,
+                              const std::function<bool(const std::filesystem::path&)>& keep_drive = {}) {
+  std::error_code ec;
+  if (xe::filesystem::CreateFolder(to)) return false;
+  for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
+       it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (ec) return false;
+    const auto rel = it->path().lexically_relative(from);
+    if (rel.empty()) return false;
+    if (it->is_directory(ec)) {
+      if (xe::filesystem::CreateFolder(to / rel)) return false;
+      continue;
+    }
+    if (keep_drive && keep_drive(rel)) continue;
+    if (!GvCopyFileToDrive(it->path(), to / rel)) return false;
+  }
+  return !ec;
+}
+
+// Newest change of any file in a folder (or of the file itself), 0 when there is none
+static std::filesystem::file_time_type::rep GvNewest(const std::filesystem::path& p) {
+  std::error_code ec;
+  std::filesystem::file_time_type::rep newest = 0;
+  if (std::filesystem::is_regular_file(p, ec))
+    return std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+  for (auto it = std::filesystem::recursive_directory_iterator(p, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    if (it->is_regular_file(ec)) newest = std::max(newest, it->last_write_time(ec).time_since_epoch().count());
+  return newest;
+}
+
+// Saved games: <content>\<profile>\<title>\00000001\<save> and its Headers\00000001\<save>.header. Profiles (the
+// FFFE07D1 folder and the profile's own files) stay on the console: they are small and Xenia reads them before any
+// game, also when the drive is missing.
+static bool GvMoveSavesToDrive(Emulator* emulator, const std::filesystem::path& root) {
+  const auto local = emulator->content_root();
+  auto is_hex = [](const std::string& s, size_t n) {
+    return s.size() == n && s.find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos;
+  };
+  const std::string stamp = [] {
+    const auto t = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    return fmt::format("{:04}-{:02}-{:02} {:02}.{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                       tm.tm_min);
+  }();
+  const auto aside = root.parent_path() / "xbox 360 saves set aside" / stamp;
+  int moved = 0, same = 0, set_aside = 0;
+  bool failed = false;
+  std::error_code ec;
+  for (const auto& profile : std::filesystem::directory_iterator(local, ec)) {
+    if (!profile.is_directory(ec) || !is_hex(xe::path_to_utf8(profile.path().filename()), 16)) continue;
+    for (const auto& title : std::filesystem::directory_iterator(profile.path(), ec)) {
+      if (!title.is_directory(ec) || !is_hex(xe::path_to_utf8(title.path().filename()), 8)) continue;
+      const auto rel_title = std::filesystem::path(profile.path().filename()) / title.path().filename();
+      const auto saves = title.path() / "00000001";
+      if (!std::filesystem::is_directory(saves, ec)) continue;
+      for (const auto& save : std::filesystem::directory_iterator(saves, ec)) {
+        const auto name = save.path().filename();
+        const auto header_rel = rel_title / "Headers" / "00000001" / std::filesystem::path(name).concat(".header");
+        const auto save_rel = rel_title / "00000001" / name;
+        const auto drive_save = root / save_rel;
+        bool ok;
+        if (!std::filesystem::exists(drive_save, ec)) {
+          ok = save.is_directory(ec) ? GvCopyTreeToDrive(save.path(), drive_save)
+                                     : GvCopyFileToDrive(save.path(), drive_save);
+          if (ok && std::filesystem::exists(local / header_rel, ec))
+            ok = GvCopyFileToDrive(local / header_rel, root / header_rel);
+          if (ok) moved++;
+        } else if (GvNewest(save.path()) <= GvNewest(drive_save)) {
+          ok = true;   // the drive's one is as new or newer: the console's is an old copy (a backup that came back)
+          same++;
+        } else {
+          // made on the console while the drive was away, and the drive has its own: both kept, the drive's in use
+          ok = save.is_directory(ec) ? GvCopyTreeToDrive(save.path(), aside / save_rel)
+                                     : GvCopyFileToDrive(save.path(), aside / save_rel);
+          if (ok && std::filesystem::exists(local / header_rel, ec))
+            ok = GvCopyFileToDrive(local / header_rel, aside / header_rel);
+          if (ok) {
+            set_aside++;
+            XELOGW("Game Vault: save {} of {} is on the console and the games drive; the drive's is used, the "
+                   "console's is kept in {}", xe::path_to_utf8(name), xe::path_to_utf8(title.path().filename()),
+                   xe::path_to_utf8(aside));
+          }
+        }
+        if (!ok) {
+          failed = true;
+          continue;   // this one stays on the console; the others still go
+        }
+        std::filesystem::remove_all(save.path(), ec);
+        std::filesystem::remove(local / header_rel, ec);
+      }
+    }
+  }
+  if (moved || same || set_aside || failed)
+    XELOGI("Game Vault: saves: {} moved to the games drive, {} old console copies removed, {} set aside{}", moved,
+           same, set_aside, failed ? "; some could not be moved and stay on the console" : "");
+  if (failed) return false;   // a save left on the console would not be seen with the drive's folder in use
+  emulator->set_save_root(root);
+  XELOGI("Game Vault: Xbox 360 saves kept in {}", xe::path_to_utf8(root));
+  return true;
+}
+
+// The in-game menu's save states (GvStateFile): "<home>\xenia-states" once the console's are moved there
+static std::filesystem::path gv_state_drive_folder;
+
+static void GvMoveStatesToDrive(const std::filesystem::path& home) {
+  if (config::gamevault_settings_folder.empty()) return;
+  const auto from = config::gamevault_settings_folder.parent_path() / "xenia-states";
+  const auto to = home / "xenia-states";
+  std::error_code ec;
+  if (std::filesystem::is_directory(from, ec)) {
+    // the drive's state stays when it is the newer one (it was saved there last)
+    if (!GvCopyTreeToDrive(from, to, [&](const std::filesystem::path& rel) {
+          std::error_code e;
+          return std::filesystem::exists(to / rel, e) && GvNewest(to / rel) >= GvNewest(from / rel);
+        })) {
+      XELOGW("Game Vault: save states could not all be copied to the games drive; they stay on the console");
+      return;
+    }
+    uint64_t freed = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+      if (it->is_regular_file(ec)) freed += it->file_size(ec);
+    std::filesystem::remove_all(from, ec);
+    if (freed) XELOGI("Game Vault: {} MB of save states moved to the games drive", freed >> 20);
+  } else if (xe::filesystem::CreateFolder(to)) {
+    return;
+  }
+  gv_state_drive_folder = to;
+  XELOGI("Game Vault: save states kept in {}", xe::path_to_utf8(to));
+}
+
+// Stored shaders and pipelines (<cache_host>\shaders, *.gvhot): "<home>\xenia cache". Storage files only grow, so
+// the bigger of two copies is the one with more in it.
+static void GvMoveShadersToDrive(Emulator* emulator, const std::filesystem::path& home) {
+  const auto cache = emulator->cache_root();
+  const auto to = home / "xenia cache";
+  std::error_code ec;
+  auto keep_bigger = [&](const std::filesystem::path& from_file, const std::filesystem::path& to_file) {
+    std::error_code e;
+    return std::filesystem::exists(to_file, e) &&
+           std::filesystem::file_size(to_file, e) >= std::filesystem::file_size(from_file, e);
+  };
+  bool ok = !xe::filesystem::CreateFolder(to);
+  if (ok && std::filesystem::is_directory(cache / "shaders", ec))
+    ok = GvCopyTreeToDrive(cache / "shaders", to / "shaders", [&](const std::filesystem::path& rel) {
+      return keep_bigger(cache / "shaders" / rel, to / "shaders" / rel);
+    });
+  std::vector<std::filesystem::path> hot;
+  for (const auto& f : std::filesystem::directory_iterator(cache, ec))
+    if (ok && f.is_regular_file(ec) && f.path().extension() == ".gvhot") {
+      hot.push_back(f.path());
+      if (!keep_bigger(f.path(), to / f.path().filename())) ok = GvCopyFileToDrive(f.path(), to / f.path().filename());
+    }
+  if (!ok) {
+    XELOGW("Game Vault: stored shaders could not all be copied to the games drive; they stay on the console");
+    return;
+  }
+  std::filesystem::remove_all(cache / "shaders", ec);
+  for (const auto& f : hot) std::filesystem::remove(f, ec);
+  emulator->set_shader_root(to);
+  XELOGI("Game Vault: stored shaders kept in {}", xe::path_to_utf8(to));
+}
+
+// The games' cache partitions and scratch (cache, cache0, cache1, scratch): only scratch data the games remake, so
+// the console's are removed, not copied, once the drive's folder is in use (12-06, player Pitfall3D: the 30 GB filled)
+static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path& home) {
+  const auto to = home / "xenia game cache";
+  if (xe::filesystem::CreateFolder(to)) {
+    XELOGW("Game Vault: no game cache folder on the games drive; the games' cache stays on the console");
+    return;
+  }
+  std::error_code ec;
+  uint64_t freed = 0;
+  for (const char* name : {"cache", "cache0", "cache1", "scratch"}) {
+    const auto from = emulator->storage_root() / name;
+    if (!std::filesystem::is_directory(from, ec)) continue;
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+      if (it->is_regular_file(ec)) freed += it->file_size(ec);
+    std::filesystem::remove_all(from, ec);
+  }
+  emulator->set_game_cache_root(to);
+  XELOGI("Game Vault: games' cache kept in {}{}", xe::path_to_utf8(to),
+         freed ? fmt::format(" ({} MB removed from the console)", freed >> 20) : std::string());
+}
+
+static void GvUseDriveForSavesAndShaders(Emulator* emulator) {
+  emulator->set_save_root({});
+  emulator->set_shader_root({});
+  emulator->set_game_cache_root({});
+  gv_state_drive_folder.clear();
+  if (!gv_drive_ok || gv_requested_home.empty()) {
+    if (!gv_requested_home.empty())
+      XELOGW("Game Vault: games drive not usable now: saves, save states and shaders stay on the console");
+    return;
+  }
+  const auto home = std::filesystem::u8path(gv_requested_home);
+  GvMoveSavesToDrive(emulator, home / "xbox 360 content");
+  GvMoveStatesToDrive(home);
+  GvMoveShadersToDrive(emulator, home);
+  GvUseDriveGameCache(emulator, home);
+}
+
 static void InstallGameVaultAddOns(Emulator* emulator) {
   // what happened, also in Xenia's own LocalState (Device Portal can read that one; the shared folder's log it cannot)
   std::ofstream trace(std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_addons.txt", std::ios::trunc);
@@ -1182,7 +1421,9 @@ class StateNote final : public ui::ImGuiDialog {
 // keeps it; Xenia's own LocalState when that folder is not known.
 static std::filesystem::path GvStateFile(uint32_t title_id) {
   std::filesystem::path folder;
-  if (!config::gamevault_settings_folder.empty()) {
+  if (!gv_state_drive_folder.empty()) {
+    folder = gv_state_drive_folder;   // on the games drive (GvMoveStatesToDrive)
+  } else if (!config::gamevault_settings_folder.empty()) {
     folder = config::gamevault_settings_folder.parent_path() / "xenia-states";
   } else {
     folder = std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "savestate";
@@ -2575,6 +2816,7 @@ void GameVaultXeniaApp::EmulatorThread() {
   // installed now, or the player waits for every game's add-ons on a screen meant to say "open it once".
   if (!cvars::target.empty() || UWP::HasGamePath()) {
     GvUseDrivePackages(emulator_.get());
+    GvUseDriveForSavesAndShaders(emulator_.get());
     InstallGameVaultAddOns(emulator_.get());
   }
   std::filesystem::path game_vault_start;

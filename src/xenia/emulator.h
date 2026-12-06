@@ -136,10 +136,26 @@ class Emulator {
   }
   const std::filesystem::path& package_root() const { return package_root_; }
   void set_package_root(const std::filesystem::path& root) { package_root_ = root; }
-  // Where content of this type is kept: the drive's folder for title updates and DLC when there is one.
+  // Game Vault: saved games (00000001) on the drive too, once they were moved there (set apart from package_root:
+  // a save move that failed keeps the saves on the console while the add-ons are already on the drive).
+  const std::filesystem::path& save_root() const { return save_root_; }
+  void set_save_root(const std::filesystem::path& root) { save_root_ = root; }
+  // Where content of this type is kept: the drive's folder for title updates, DLC and saves when there is one.
   const std::filesystem::path& content_root_for(XContentType type) const {
+    if (type == XContentType::kSavedGame) return save_root_.empty() ? content_root_ : save_root_;
     return !package_root_.empty() && IsDrivePackageType(type) ? package_root_ : content_root_;
   }
+  // Game Vault: the stored shaders and pipelines (<shader_root>\shaders): the drive's "xenia cache" when they were
+  // moved there, else cache_root.
+  const std::filesystem::path& shader_root() const { return shader_root_.empty() ? cache_root_ : shader_root_; }
+  void set_shader_root(const std::filesystem::path& root) { shader_root_ = root; }
+  // Game Vault: the games' own cache partitions and scratch (cache:, cache0:, cache1:, scratch:): the drive's
+  // "xenia game cache" when Game Vault's folder is there (they grew to 600 MB+ on the console's 30 GB, 12-06),
+  // else storage_root.
+  const std::filesystem::path& game_cache_base() const {
+    return game_cache_root_.empty() ? storage_root_ : game_cache_root_;
+  }
+  void set_game_cache_root(const std::filesystem::path& root) { game_cache_root_ = root; }
 
   // Folder files safe to remove without significant side effects are stored in.
   const std::filesystem::path& cache_root() const { return cache_root_; }
@@ -541,6 +557,9 @@ class Emulator {
   std::filesystem::path storage_root_;
   std::filesystem::path content_root_;
   std::filesystem::path package_root_;
+  std::filesystem::path save_root_;
+  std::filesystem::path shader_root_;
+  std::filesystem::path game_cache_root_;
   std::filesystem::path cache_root_;
 
   std::string title_name_;

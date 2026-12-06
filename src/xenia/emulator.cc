@@ -1726,7 +1726,7 @@ void Emulator::MountStandardDrives() {
 
   if (cvars::mount_scratch) {
     auto scratch_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\SCRATCH", storage_root_ / "scratch", false);
+        "\\SCRATCH", game_cache_base() / "scratch", false);
     if (!scratch_device->Initialize()) {
       XELOGE("Unable to scan scratch path");
     } else {
@@ -1740,7 +1740,7 @@ void Emulator::MountStandardDrives() {
 
   if (cvars::mount_cache) {
     auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE0", storage_root_ / "cache0", false);
+        "\\CACHE0", game_cache_base() / "cache0", false);
     if (!cache0_device->Initialize()) {
       XELOGE("Unable to scan cache0 path");
     } else {
@@ -1752,7 +1752,7 @@ void Emulator::MountStandardDrives() {
     }
 
     auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE1", storage_root_ / "cache1", false);
+        "\\CACHE1", game_cache_base() / "cache1", false);
     if (!cache1_device->Initialize()) {
       XELOGE("Unable to scan cache1 path");
     } else {
@@ -1765,7 +1765,7 @@ void Emulator::MountStandardDrives() {
 
     // Some (older?) games try accessing cache:\ too
     auto cache_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE", storage_root_ / "cache", false);
+        "\\CACHE", game_cache_base() / "cache", false);
     if (!cache_device->Initialize()) {
       XELOGE("Unable to scan cache path");
     } else {
@@ -2615,7 +2615,7 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     // one.
     const uint32_t storage_title_id = game_config_title_id();
     graphics_system_->InitializeShaderStorage(
-        cache_root_, storage_title_id ? storage_title_id : title_id_.value(),
+        shader_root(), storage_title_id ? storage_title_id : title_id_.value(),
         false, [this]() { on_shader_storage_initialization(true); },
         [this]() { on_shader_storage_initialization(false); });
   }

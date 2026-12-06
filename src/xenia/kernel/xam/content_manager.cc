@@ -1040,7 +1040,12 @@ void ContentManager::CloseOpenedFilesFromContent(
 
 uint64_t ContentManager::GetContentTotalSpace() const {
   std::error_code ec;
-  const auto drive_stats = std::filesystem::space(root_path_, ec);
+  // Game Vault: the drive the saves go to (the games drive once they were moved there)
+  const auto drive_stats = std::filesystem::space(
+      kernel_state_ && kernel_state_->emulator()
+          ? kernel_state_->emulator()->content_root_for(XContentType::kSavedGame)
+          : root_path_,
+      ec);
   if (ec) {
     XELOGW("{}: {} (:08X)", __func__, ec.message(), ec.value());
     return 0;
@@ -1051,7 +1056,12 @@ uint64_t ContentManager::GetContentTotalSpace() const {
 
 uint64_t ContentManager::GetContentFreeSpace() const {
   std::error_code ec;
-  const auto drive_stats = std::filesystem::space(root_path_, ec);
+  // Game Vault: the drive the saves go to (the games drive once they were moved there)
+  const auto drive_stats = std::filesystem::space(
+      kernel_state_ && kernel_state_->emulator()
+          ? kernel_state_->emulator()->content_root_for(XContentType::kSavedGame)
+          : root_path_,
+      ec);
   if (ec) {
     XELOGW("{}: {} (:08X)", __func__, ec.message(), ec.value());
     return 0;

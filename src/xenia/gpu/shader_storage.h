@@ -142,11 +142,26 @@ inline void SeedShaderStorageFile(const std::filesystem::path& file,
       xe::filesystem::GetExecutablePath().parent_path() / "shader_seed" /
       file.filename();   // (the package's folder: GetExecutableFolder is LocalState on Xbox)
   if (!std::filesystem::exists(seed, ec)) return;
-  std::filesystem::copy_file(seed, file,
-                             std::filesystem::copy_options::overwrite_existing,
-                             ec);
+  // plain reads and writes: std::filesystem::copy_file (CopyFile2) cannot reach the games drive from the app on the
+  // Xbox, where the storage is once Game Vault's folder is there (Emulator::shader_root)
+  bool taken = false;
+  if (FILE* in = xe::filesystem::OpenFile(seed, "rb")) {
+    if (FILE* out = xe::filesystem::OpenFile(file, "wb")) {
+      std::vector<uint8_t> buf(1 << 20);
+      taken = true;
+      for (size_t n; (n = fread(buf.data(), 1, buf.size(), in)) > 0;) {
+        if (fwrite(buf.data(), 1, n, out) != n) {
+          taken = false;
+          break;
+        }
+      }
+      taken = fclose(out) == 0 && taken;
+      if (!taken) std::filesystem::remove(file, ec);
+    }
+    fclose(in);
+  }
   XELOGI("Game Vault: shader storage {} {} from the package",
-         xe::path_to_utf8(file.filename()), ec ? "NOT taken" : "taken");
+         xe::path_to_utf8(file.filename()), taken ? "taken" : "NOT taken");
 }
 
 // Game Vault: shader sharing (cdn.gamevault.fyi). The Xbox app sets this hook. It runs at
