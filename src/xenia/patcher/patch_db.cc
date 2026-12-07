@@ -148,6 +148,34 @@ void PatchDB::LoadPatches() {
       }
     }
   }
+  // Game Vault 2026-12-07 (a player: "Are cheats supported for these games?
+  // Like Xbox 360 games"): the player's own patch files (cheats) that Game
+  // Vault copied from "<games drive>\Game Vault\xbox 360 cheats" into
+  // "<xenia-config>\cheats". The ones picked in Game Vault's 360 game settings
+  // are on (same patches.txt as above); a game with no pick there keeps each
+  // file's own is_enabled. They come after the built-in choice, so a game's
+  // fixes stay on next to its cheats.
+  if (!config::gamevault_settings_folder.empty()) {
+    size_t cheats = 0;
+    ForEachPatchFileInDir(
+        config::gamevault_settings_folder / "cheats",
+        [&](std::string filename, std::string contents) {
+          PatchFileEntry loaded = ReadPatchFromString(filename, contents);
+          if (loaded.title_id == static_cast<uint32_t>(-1)) return;
+          auto picked = std::find_if(
+              kGameVaultDefaultOn.cbegin(), kGameVaultDefaultOn.cend(),
+              [&](const DefaultOn& d) { return d.title_id == loaded.title_id; });
+          if (picked != kGameVaultDefaultOn.cend())
+            for (PatchInfoEntry& info : loaded.patch_info)
+              info.is_enabled =
+                  std::find(picked->names.cbegin(), picked->names.cend(),
+                            info.patch_name) != picked->names.cend();
+          loaded.filename = std::move(filename);
+          loaded_patches_.push_back(std::move(loaded));
+          cheats++;
+        });
+    if (cheats) XELOGI("PatchDB: {} cheat file(s) from Game Vault", cheats);
+  }
   XELOGI("PatchDB: Loaded patches for {} titles", loaded_patches_.size());
 }
 
