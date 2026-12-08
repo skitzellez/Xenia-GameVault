@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "xenia/kernel/util/xfiletime.h"
@@ -191,6 +192,11 @@ class AchievementBackendInterface {
   virtual bool SaveAchievementData(const uint64_t xuid, const uint32_t title_id,
                                    const Achievement* achievement) = 0;
 };
+
+// Game Vault: called (game thread) after an achievement unlocks, so the app can write the list Game Vault reads.
+extern std::function<void(uint64_t xuid, uint32_t title_id)> gv_on_achievement_unlocked;
+// Game Vault: the unlock popup's first line (empty: Xenia's own "Achievement unlocked").
+extern std::string gv_achievement_popup_title;
 
 class AchievementManager {
  public:

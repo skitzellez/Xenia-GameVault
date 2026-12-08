@@ -51,6 +51,8 @@
 #include "xenia/emulator.h"
 #include "xenia/gv_savestate.h"
 #include "gv_lang.h"
+#include "gv_achievements.h"
+#include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/memory.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/shader_storage.h"
@@ -1586,6 +1588,35 @@ class GameMenu final : public ui::ImGuiDialog {
       emulator_->Pause();
     }
     XELOGI("Game Vault: in-game menu open, game paused");
+    achievements_ = GvAchievementsList(emulator_);
+  }
+
+  // Straight to the Achievements page (test hook gv_ach_test.txt "menu").
+  void ShowAchievements() {
+    list_page_ = 0;
+    // The pictures, once per game: kept between menus. Like Xenia's own list (GameAchievementsUI) they are never
+    // freed while drawing may still use them, only let go of when another game runs.
+    auto& achievement_icons_ = AchievementIcons();
+    static uint32_t icons_title = 0;
+    if (icons_title != achievements_.title_id) {
+      for (auto& entry : achievement_icons_) entry.second.release();
+      achievement_icons_.clear();
+      icons_title = achievements_.title_id;
+    }
+    if (achievement_icons_.empty() && !achievements_.items.empty()) {
+      std::vector<std::vector<uint8_t>> pngs;
+      ui::IconsData data;
+      pngs.reserve(achievements_.items.size());
+      for (const auto& a : achievements_.items) {
+        if (!a.image_id || data.count(a.image_id)) continue;
+        pngs.push_back(GvAchievementIcon(emulator_, a.image_id));
+        if (!pngs.back().empty()) data.insert({a.image_id, std::span<const uint8_t>(pngs.back())});
+      }
+      achievement_icons_ = imgui_drawer()->LoadIcons(data);
+      XELOGI("Game Vault: in-game menu: achievements {} of {}, {} picture(s)", achievements_.unlocked,
+             achievements_.items.size(), achievement_icons_.size());
+    }
+    Show(Page::kAchievements);
   }
   ~GameMenu() override {
     if (scheduler_) {
@@ -1605,7 +1636,7 @@ class GameMenu final : public ui::ImGuiDialog {
 
  protected:
   enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
-                    kBase, kBasePlace, kBaseKind, kBaseCreate };
+                    kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements };
 
   void OnDraw(ImGuiIO& io) override {
     ++frames_;
@@ -1613,7 +1644,8 @@ class GameMenu final : public ui::ImGuiDialog {
     ImGui::SetNextWindowPos(
         ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
         ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(560.0f * scale, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2((page_ == Page::kAchievements ? 900.0f : 560.0f) * scale, 0.0f),
+                             ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                         ImVec2(28.0f * scale, 24.0f * scale));
@@ -1664,6 +1696,9 @@ class GameMenu final : public ui::ImGuiDialog {
         break;
       case Page::kBaseCreate:
         DrawBaseCreate(scale);
+        break;
+      case Page::kAchievements:
+        DrawAchievements(scale);
         break;
     }
     ImGui::End();
@@ -1741,6 +1776,13 @@ class GameMenu final : public ui::ImGuiDialog {
     if (ImGui::Button(GvT("Controllers"), button_)) {
       Show(Page::kControllers);
     }
+    if (!achievements_.items.empty()) {
+      const std::string label = fmt::format(fmt::runtime(GvT("Achievements  ({} of {})###gv_achievements")),
+                                            achievements_.unlocked, achievements_.items.size());
+      if (ImGui::Button(label.c_str(), button_)) {
+        ShowAchievements();
+      }
+    }
     if (hid::VirtualPortal* portal = GvPortal(emulator_); portal && portal->enabled()) {
       int on = 0;
       for (int i = 0; i < hid::VirtualPortal::kSlots; ++i) on += portal->GetSlot(i).present ? 1 : 0;
@@ -1804,6 +1846,127 @@ class GameMenu final : public ui::ImGuiDialog {
       }
       Hint("Left / right: change it and watch the game around the menu.", scale);
     }
+  }
+
+  static std::map<uint32_t, std::unique_ptr<ui::ImmediateTexture>>& AchievementIcons() {
+    static std::map<uint32_t, std::unique_ptr<ui::ImmediateTexture>> icons;
+    return icons;
+  }
+
+  // Game Vault: the running game's achievements, like the Xbox 360 guide's list. Locked secret ones stay hidden.
+  void DrawAchievements(float scale) {
+    Title("Achievements", scale);
+    const auto& list = achievements_;
+    ImGui::SetWindowFontScale(1.0f * scale);
+    const std::string summary =
+        fmt::format(fmt::runtime(GvT("{} of {} unlocked     {} of {} G")), list.unlocked, list.items.size(), list.score,
+                    list.max_score);
+    if (!list.gamertag.empty()) {
+      ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", list.gamertag.c_str());
+      ImGui::SameLine(0.0f, 24.0f * scale);
+    }
+    ImGui::TextUnformatted(summary.c_str());
+    // the bar: how much of the game's gamerscore is earned
+    const float bar_w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 bar_at = ImGui::GetCursorScreenPos();
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(bar_at, ImVec2(bar_at.x + bar_w, bar_at.y + 6.0f * scale), IM_COL32(40, 52, 80, 255),
+                        3.0f * scale);
+    const float done = list.max_score ? float(list.score) / float(list.max_score)
+                                      : (list.items.empty() ? 0.0f : float(list.unlocked) / float(list.items.size()));
+    if (done > 0.0f) {
+      draw->AddRectFilled(bar_at, ImVec2(bar_at.x + bar_w * done, bar_at.y + 6.0f * scale),
+                          IM_COL32(60, 140, 255, 255), 3.0f * scale);
+    }
+    ImGui::Dummy(ImVec2(bar_w, 14.0f * scale));
+
+    constexpr size_t kPerPage = 5;
+    const size_t pages = std::max<size_t>(1, (list.items.size() + kPerPage - 1) / kPerPage);
+    if (frames_ > page_frame_ + 5) {
+      // Left/right and LB/RB turn the pages (only the Back button takes focus here)
+      if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_GamepadR1) ||
+          ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight)) {
+        list_page_ = (list_page_ + 1) % pages;
+      }
+      if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_GamepadL1) ||
+          ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft)) {
+        list_page_ = (list_page_ + pages - 1) % pages;
+      }
+    }
+    list_page_ = std::min(list_page_, pages - 1);
+
+    const float icon = 64.0f * scale;
+    const float right = ImGui::GetContentRegionAvail().x;
+    auto& icons = AchievementIcons();
+    for (size_t i = list_page_ * kPerPage; i < std::min(list.items.size(), (list_page_ + 1) * kPerPage); ++i) {
+      const GvAchievement& a = list.items[i];
+      const bool hidden = !a.unlocked && a.secret;
+      const float row_y = ImGui::GetCursorPosY();
+      const float row_right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+      ui::ImmediateTexture* picture = nullptr;
+      if (!hidden) {
+        auto it = icons.find(a.image_id);
+        if (it != icons.end()) picture = it->second.get();
+      }
+      if (!picture) picture = imgui_drawer()->GetLockedAchievementIcon();
+      if (picture) {
+        // locked ones dimmed, as on the console
+        ImGui::ImageWithBg(reinterpret_cast<ImTextureID>(picture), ImVec2(icon, icon), ImVec2(0, 0), ImVec2(1, 1),
+                           ImVec4(0, 0, 0, 0),
+                           a.unlocked ? ImVec4(1, 1, 1, 1) : ImVec4(0.55f, 0.55f, 0.6f, 0.8f));
+      } else {
+        ImGui::Dummy(ImVec2(icon, icon));
+      }
+      ImGui::SameLine(0.0f, 16.0f * scale);
+      ImGui::BeginGroup();
+      ImGui::SetWindowFontScale(1.1f * scale);
+      const std::string name = hidden ? std::string(GvT("Secret achievement")) : a.name;
+      if (a.unlocked) {
+        ImGui::TextUnformatted(name.c_str());
+      } else {
+        ImGui::TextColored(ImVec4(0.72f, 0.75f, 0.82f, 1.0f), "%s", name.c_str());
+      }
+      ImGui::SetWindowFontScale(0.9f * scale);
+      const std::string& about = hidden ? std::string(GvT("Keep playing to unlock it."))
+                                        : (a.unlocked || a.locked_description.empty() ? a.description
+                                                                                      : a.locked_description);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + right - icon - 120.0f * scale);
+      ImGui::TextDisabled("%s", about.c_str());
+      ImGui::PopTextWrapPos();
+      if (a.unlocked) {
+        std::string when = GvT("Unlocked");
+        if (a.unlocked_at > 0) {
+          const std::time_t t = std::time_t(a.unlocked_at);
+          std::tm local = {};
+          localtime_s(&local, &t);
+          when = fmt::format(fmt::runtime(GvT("Unlocked {}")), fmt::format("{:%Y-%m-%d}", local));
+        }
+        ImGui::TextColored(ImVec4(0.40f, 0.85f, 0.45f, 1.0f), "%s", when.c_str());
+      }
+      ImGui::EndGroup();
+      // gamerscore on the right, level with the name
+      const float after_y = ImGui::GetCursorPosY();
+      ImGui::SetWindowFontScale(1.1f * scale);
+      const std::string g = fmt::format("{} G", a.gamerscore);
+      ImGui::SetCursorPos(ImVec2(row_right - ImGui::CalcTextSize(g.c_str()).x, row_y));
+      if (a.unlocked) {
+        ImGui::TextUnformatted(g.c_str());
+      } else {
+        ImGui::TextDisabled("%s", g.c_str());
+      }
+      ImGui::SetCursorPosY(std::max(after_y, row_y + icon) + 8.0f * scale);
+    }
+    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::Spacing();
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kMain);
+    }
+    if (pages > 1) {
+      ImGui::SetWindowFontScale(0.95f * scale);
+      ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int(pages));
+      ImGui::SameLine();
+    }
+    Hint("Left / right: more.  B: back.", scale);
   }
 
   void DrawScale(float scale) {
@@ -2149,6 +2312,7 @@ class GameMenu final : public ui::ImGuiDialog {
   std::string portal_message_;
   int base_player_ = 0;
   std::vector<GvInfinityEntry> base_list_;
+  GvAchievementList achievements_;   // the running game's, read when the menu opens
   size_t list_page_ = 0;
   uint64_t frames_ = 0;
   uint64_t page_frame_ = 1;
@@ -2187,6 +2351,11 @@ class GameVaultXeniaApp final : public ui::WindowedApp {
   void ShutdownPresenter();
   // UI thread, every pass: Game Vault sent another game while one runs.
   void CompanionTick();
+  // Game Vault: write the running game's achievements for Game Vault after |delay| (the window's thread does it).
+  void GvAchievementsExportIn(std::chrono::steady_clock::duration delay) {
+    ach_export_due_ = (std::chrono::steady_clock::now() + delay).time_since_epoch().count();
+  }
+  void GvAchievementsTick();
   void StartTitle(const std::filesystem::path& path);
   // The running game starts again (in-game menu), on its own thread.
   void RestartTitle(const char* why);
@@ -2201,6 +2370,7 @@ class GameVaultXeniaApp final : public ui::WindowedApp {
   GameMenu* game_menu_ = nullptr;      // owned by the ImGui drawer, when open
   std::atomic<bool> emulator_ready_{false};
   std::atomic<bool> switching_{false};
+  std::atomic<int64_t> ach_export_due_{0};   // steady clock count; 0: nothing to write
   std::filesystem::path current_path_;  // the game started last
   std::thread emulator_thread_;
 };
@@ -2385,6 +2555,8 @@ bool GameVaultXeniaApp::OnInitialize() {
     if (lang_file >> lang) GvLangSetCode(lang);
     XELOGI("Game Vault: menu language {}", lang.empty() ? "en (Game Vault has not set one)" : lang);
   }
+  // The unlock popup says where to see them all (the in-game menu, View + Menu)
+  kernel::xam::gv_achievement_popup_title = GvT("Achievement unlocked  -  View + Menu: see all");
 
   std::filesystem::path content_root = cvars::content_root;
   if (content_root.empty()) {
@@ -2729,9 +2901,15 @@ void GameVaultXeniaApp::EmulatorThread() {
       portal->SetInfinity(infinity);
     }
     spartan::TakeAdapter(emulator_.get());
+    // Game Vault's game page shows this game's achievements: the list is written once the profile has the game
+    GvAchievementsExportIn(std::chrono::seconds(20));
     app_context().CallInUIThread([this]() { SetupPresenter(); });
     emulator_->input_system()->NotifyDevicesChanged();
   });
+  // An unlock (game thread): the file is written a moment later on the window's thread
+  kernel::xam::gv_on_achievement_unlocked = [this](uint64_t, uint32_t) {
+    GvAchievementsExportIn(std::chrono::seconds(2));
+  };
   emulator_->on_before_shutdown.AddListener([this]() {
     spartan::DropAdapter();
     app_context().CallInUIThreadSynchronous([this]() { ShutdownPresenter(); });
@@ -3095,7 +3273,45 @@ void GameVaultXeniaApp::EmulatorThread() {
   emulator_->WaitUntilExit();
 }
 
+void GameVaultXeniaApp::GvAchievementsTick() {
+  if (!emulator_ready_ || switching_ || !emulator_->is_title_open()) return;
+  const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+  const int64_t due = ach_export_due_;
+  if (due && now >= due) {
+    ach_export_due_ = 0;
+    GvAchievementsExport(emulator_.get());
+  }
+  // Test hook: LocalState\gv_ach_test.txt (deleted when read) - "unlock": the first locked achievement unlocks;
+  // "menu": the in-game menu opens on Achievements; "export": the file for Game Vault is written now.
+  static int64_t checked = 0;
+  if (now - checked < std::chrono::steady_clock::duration(std::chrono::seconds(1)).count()) return;
+  checked = now;
+  const auto file = std::filesystem::u8path(UWP::GetLocalState()) / "gv_ach_test.txt";
+  std::error_code ec;
+  if (!std::filesystem::exists(file, ec)) return;
+  std::string what;
+  {
+    std::ifstream in(file);
+    in >> what;
+  }
+  std::filesystem::remove(file, ec);
+  XELOGI("Game Vault: gv_ach_test.txt: {}", what);
+  if (what == "unlock") {
+    std::thread([this]() { GvAchievementsUnlockOneForTest(emulator_.get()); }).detach();
+  } else if (what == "export") {
+    GvAchievementsExport(emulator_.get());
+  } else if (what == "menu") {
+    // the menu must be open already (gv_menu.txt opens it)
+    if (game_menu_) {
+      game_menu_->ShowAchievements();
+    } else {
+      XELOGW("Game Vault: gv_ach_test.txt menu: open the in-game menu first (gv_menu.txt)");
+    }
+  }
+}
+
 void GameVaultXeniaApp::CompanionTick() {
+  GvAchievementsTick();
   if (!emulator_ready_ || switching_ || !UWP::HasGamePath()) {
     return;
   }

@@ -6,6 +6,7 @@ add_executable(xenia-uwp WIN32
   spartan_tracker.cc
   gv_audio_helper.cc
   gv_shader_share.cc
+  gv_achievements.cc
   gv_import_stubs.cc
   WinRTKeyboard.cpp
   XeniaUWP.cpp

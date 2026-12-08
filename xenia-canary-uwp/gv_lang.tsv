@@ -88,3 +88,12 @@ Xenia opens with it.	O Xenia abre junto com ele.	Xenia se abre con él.	Xenia s'
 Hexagon	Hexágono	Hexágono	Hexagone	Sechseck	Esagono
 Player 1	Jogador 1	Jugador 1	Joueur 1	Spieler 1	Giocatore 1
 Player 2	Jogador 2	Jugador 2	Joueur 2	Spieler 2	Giocatore 2
+Achievements  ({} of {})###gv_achievements	Conquistas  ({} de {})###gv_achievements	Logros  ({} de {})###gv_achievements	Succès  ({} sur {})###gv_achievements	Erfolge  ({} von {})###gv_achievements	Obiettivi  ({} di {})###gv_achievements
+Achievements	Conquistas	Logros	Succès	Erfolge	Obiettivi
+{} of {} unlocked     {} of {} G	{} de {} desbloqueadas     {} de {} G	{} de {} desbloqueados     {} de {} G	{} sur {} débloqués     {} sur {} G	{} von {} freigeschaltet     {} von {} G	{} di {} sbloccati     {} di {} G
+Secret achievement	Conquista secreta	Logro secreto	Succès secret	Geheimer Erfolg	Obiettivo segreto
+Keep playing to unlock it.	Continue jogando para desbloquear.	Sigue jugando para desbloquearlo.	Continuez à jouer pour le débloquer.	Spiel weiter, um ihn freizuschalten.	Continua a giocare per sbloccarlo.
+Unlocked	Desbloqueada	Desbloqueado	Débloqué	Freigeschaltet	Sbloccato
+Unlocked {}	Desbloqueada em {}	Desbloqueado el {}	Débloqué le {}	Freigeschaltet am {}	Sbloccato il {}
+Left / right: more.  B: back.	Esquerda / direita: mais.  B: voltar.	Izquierda / derecha: más.  B: volver.	Gauche / droite : plus.  B : retour.	Links / rechts: mehr.  B: zurück.	Sinistra / destra: altri.  B: indietro.
+Achievement unlocked  -  View + Menu: see all	Conquista desbloqueada  -  View + Menu: ver todas	Logro desbloqueado  -  View + Menu: ver todos	Succès débloqué  -  View + Menu : tout voir	Erfolg freigeschaltet  -  View + Menu: alle ansehen	Obiettivo sbloccato  -  View + Menu: vedi tutti

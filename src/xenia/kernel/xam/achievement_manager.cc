@@ -37,6 +37,9 @@ namespace xe {
 namespace kernel {
 namespace xam {
 
+std::function<void(uint64_t, uint32_t)> gv_on_achievement_unlocked;
+std::string gv_achievement_popup_title;
+
 AchievementManager::AchievementManager() {
   default_achievements_backend_ = std::make_unique<GpdAchievementBackend>();
 
@@ -76,6 +79,9 @@ void AchievementManager::EarnAchievement(const uint64_t xuid,
 
   default_achievements_backend_->EarnAchievement(xuid, title_id,
                                                  achievement_id);
+  if (auto on_unlocked = gv_on_achievement_unlocked) {
+    on_unlocked(xuid, title_id);
+  }
 
   if (!cvars::show_achievement_notification) {
     return;
@@ -161,12 +167,15 @@ void AchievementManager::ShowAchievementEarnedNotification(
                                ? kernel_state()->notification_position_
                                : 2;
 
-  app_context.CallInUIThread([imgui_drawer, description, position]() {
+  // Game Vault: the popup also says where the list is (the app sets the text, in the player's language)
+  const std::string title = gv_achievement_popup_title.empty() ? std::string("Achievement unlocked")
+                                                                : gv_achievement_popup_title;
+  app_context.CallInUIThread([imgui_drawer, title, description, position]() {
     // Play achievement sound
     ui::AudioHelper::Instance().PlayAchievementSound();
 
     // Show notification
-    new ui::AchievementNotificationWindow(imgui_drawer, "Achievement unlocked",
+    new ui::AchievementNotificationWindow(imgui_drawer, title,
                                           description, 0, position);
   });
 }
