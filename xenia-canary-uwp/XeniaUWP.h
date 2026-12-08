@@ -36,6 +36,7 @@ void UpdateImGuiIO();
 bool ArePickerControlsReleased();
 // Registered and invoked on the UI thread; cleared before emulator teardown.
 void SetHostGuideAction(std::function<void()> action);
+void SetHostLeaveAction(std::function<void()> action);   // Menu + LB + RB held 2 s
 
 void RefreshPaths();
 std::vector<std::tuple<std::string, std::string>> GetGames();

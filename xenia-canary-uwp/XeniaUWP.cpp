@@ -52,6 +52,7 @@ static std::vector<std::tuple<std::string, std::string>> s_games;
 
 namespace {
 std::function<void()> host_guide_action;
+std::function<void()> host_leave_action;   // Game Vault: Menu + LB + RB held, back to Game Vault
 std::function<void()> companion_tick;
 UWP::HostGuideChord host_guide_chord;
 UWP::UIControllerSelector ui_controller_selector;
@@ -88,6 +89,23 @@ void PollHostGuideShortcut() {
   if (auto controller = host_guide_chord.Poll(buttons)) {
     ui_controller_selector.RequestSlot(static_cast<uint32_t>(*controller));
     host_guide_action();
+  }
+  // Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB held for
+  // 2 seconds on any controller, without View (View + Menu is the in-game menu)
+  static auto leave_since = std::chrono::steady_clock::time_point();
+  constexpr uint16_t kLeave = X_INPUT_GAMEPAD_START | X_INPUT_GAMEPAD_LEFT_SHOULDER | X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+  bool leave = false;
+  for (uint16_t b : buttons) {
+    leave |= (b & kLeave) == kLeave && !(b & X_INPUT_GAMEPAD_BACK);
+  }
+  if (!leave || !host_leave_action) {
+    leave_since = {};
+  } else if (leave_since == std::chrono::steady_clock::time_point()) {
+    leave_since = std::chrono::steady_clock::now();
+  } else if (std::chrono::steady_clock::now() - leave_since >= std::chrono::seconds(2)) {
+    leave_since = {};
+    XELOGI("Game Vault: Menu + LB + RB held, back to Game Vault");
+    host_leave_action();
   }
 }
 
@@ -211,11 +229,18 @@ void UWP::ExecutePendingFunctionsFromUIThread() {
         XELOGI("Game Vault: gv_menu.txt: in-game menu opened");
         host_guide_action();
       }
+      // test hook gv_leave.txt: as Menu + LB + RB held
+      if (host_leave_action && std::filesystem::remove(std::filesystem::u8path(UWP::GetLocalState()) / "gv_leave.txt", ec)) {
+        XELOGI("Game Vault: gv_leave.txt: as Menu + LB + RB held, back to Game Vault");
+        host_leave_action();
+      }
     }
     s_window->RequestPaint();
     static_cast<ui::UWPWindow*>(s_window)->PaintIfRequestedFromUIThread();
   }
 }
+
+void UWP::SetHostLeaveAction(std::function<void()> action) { host_leave_action = std::move(action); }
 
 void UWP::SetHostGuideAction(std::function<void()> action) {
   host_guide_action = std::move(action);

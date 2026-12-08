@@ -2749,6 +2749,8 @@ void GameVaultXeniaApp::EmulatorThread() {
     UWP::SetCompanionTick([this]() { CompanionTick(); });
     // ImGui reads the controller for the in-game menu
     imgui_drawer_->LoadInputSystem(emulator_->input_system());
+    // Menu + LB + RB held 2 s: back to Game Vault, as the in-game menu's Back to Game Vault
+    UWP::SetHostLeaveAction([this]() { UWP::ReturnToFrontend(imgui_drawer_.get()); });
     // View + Menu held: the in-game menu (Game Vault when no game runs).
     UWP::SetHostGuideAction([this]() {
       if (game_menu_) {
@@ -3136,6 +3138,7 @@ void GameVaultXeniaApp::RestartTitle(const char* why) {
 void GameVaultXeniaApp::OnDestroy() {
   UWP::SetCompanionTick({});
   UWP::SetHostGuideAction({});
+  UWP::SetHostLeaveAction({});
   UWP::RegisterInputSystem(nullptr);
   config::SaveConfig();
   spartan::FinalReport();
