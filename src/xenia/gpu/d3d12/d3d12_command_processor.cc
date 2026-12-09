@@ -156,6 +156,10 @@ DEFINE_bool(gv_fixed16_dual_source_alpha, true,
             "scenes fade to black).",
             "GPU");
 
+#if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
+extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
+#endif
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -191,6 +195,7 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/d3d12_5_1/fxaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/d3d12_5_1/fxaa_extreme_cs.h"
 #include "xenia/gpu/shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h"
+
 }  // namespace shaders
 
 // Game Vault testing (gv_gpu_timing): a GPU timestamp before and after every
@@ -402,7 +407,7 @@ void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
         "Game Vault: resolve read-backs {:.0f}/s, {:.0f}/s waited for the GPU",
         readbacks / secs, readback_waits / secs));
   }
-  const uintptr_t base = uintptr_t(GetModuleHandleW(nullptr));
+  const uintptr_t base = uintptr_t(&__ImageBase);
   for (auto& [caller, n] : gv_timing::wait_callers) {
     lines->push_back(fmt::format(
         "Game Vault profile: GPU thread waits for the GPU {:.0f}/s, from "

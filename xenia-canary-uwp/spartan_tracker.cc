@@ -63,6 +63,8 @@ DECLARE_bool(log_safepoint_pc);
 DECLARE_bool(use_dedicated_xma_thread);
 DECLARE_string(xma_decoder);
 
+void GvUseCrashFilter(LONG(WINAPI* filter)(EXCEPTION_POINTERS*));  // App.cpp
+
 namespace spartan {
 namespace {
 
@@ -201,6 +203,7 @@ void InstallCrashHandlers() {
   }
   if (set_filter) {
     g_previous_filter = set_filter(CrashFilter);
+    ::GvUseCrashFilter(CrashFilter);
   } else {
     XELOGW("Spartan trackers: no crash handler on this system (SetUnhandledExceptionFilter not found)");
   }

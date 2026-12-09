@@ -39,6 +39,10 @@
 
 #include <winrt/Windows.Storage.h>
 
+#if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
+extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
+#endif
+
 namespace {
 
 // "\\?\F:\..." (the long-path form) is refused by the broker; the plain path
@@ -364,7 +368,7 @@ unsigned UwpRedirectFileApis() {
       L"msvcp140d_app.dll", L"msvcp140.dll",   L"msvcp140d.dll",
       L"msvcrt.dll",       nullptr,
   };
-  unsigned n = RedirectModule(GetModuleHandleW(nullptr));
+  unsigned n = RedirectModule(reinterpret_cast<HMODULE>(&__ImageBase));
   for (int i = 0; kModules[i]; i++) {
     if (HMODULE m = GetModuleHandleW(kModules[i])) {
       n += RedirectModule(m);

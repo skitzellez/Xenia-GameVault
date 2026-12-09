@@ -47,6 +47,49 @@ std::string gv_requested_home;
 #include "xenia/config.h"
 #include "xenia/ui/imgui_dialog.h"
 
+// A launcher in the package may start Xenia from this module (XeniaTopMain, beside wWinMain) and pass this table.
+struct XeniaBaseApi {
+  uint32_t size, version;
+  void (*log)(const wchar_t* line);
+  const char* (*av_version_info)();
+  const wchar_t* local_folder;
+  uint8_t* top_base;
+  uint64_t top_size;
+  const wchar_t* top_version;
+  const wchar_t* top_from;
+  void (*mark_good)();
+  void (*set_crash_filter)(long (*filter)(void* exception_pointers));
+};
+static const XeniaBaseApi* g_gv_base = nullptr;
+
+// how the last run ended (LocalState\run_state.txt): running, closed, suspended or crashed
+static void GvRunState(const char* state) {
+  try {
+    std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path()) +
+                        L"\\run_state.txt";
+    HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+      DWORD w = 0;
+      WriteFile(f, state, (DWORD)strlen(state), &w, nullptr);
+      FlushFileBuffers(f);
+      CloseHandle(f);
+    }
+  } catch (...) {
+  }
+}
+
+// the crash filter Xenia installs (spartan_tracker.cc): Windows skips a filter in this module when the launcher
+// loaded it, so the launcher's own filter calls it
+static LONG(WINAPI* g_gv_crash_filter)(EXCEPTION_POINTERS*) = nullptr;
+void GvUseCrashFilter(LONG(WINAPI* filter)(EXCEPTION_POINTERS*)) {
+  g_gv_crash_filter = filter;
+  if (g_gv_base && g_gv_base->version >= 2 && g_gv_base->set_crash_filter)
+    g_gv_base->set_crash_filter([](void* p) -> long {
+      GvRunState("crashed");
+      return g_gv_crash_filter ? g_gv_crash_filter(static_cast<EXCEPTION_POINTERS*>(p)) : EXCEPTION_CONTINUE_SEARCH;
+    });
+}
+
 using namespace winrt;
 
 using namespace winrt::Windows;
@@ -218,6 +261,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // versions, which honour broadFileSystemAccess (uwp_file_redirect.cc)
     UwpRedirectFileApis();
     v.Activated({this, &App::OnActivate});
+    CoreApplication::Suspending([](auto const&, auto const&) { GvRunState("suspended"); });
+    CoreApplication::Resuming([](auto const&, auto const&) { GvRunState("running"); });
   }
 
   void Load(hstring const&) {}
@@ -285,6 +330,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // The upstream application teardown ends the process, so complete any
     // requested frontend handoff before invoking it.
     UWP::ShutdownXenia();
+    GvRunState("closed");
     CoreApplication::Exit();
   }
 
@@ -374,7 +420,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
           (low_test || winrt::Windows::System::MemoryManager::AppMemoryUsageLimit() < (2048ull << 20))) {
         winrt::Windows::System::Launcher::LaunchUriAsync(
             winrt::Windows::Foundation::Uri(L"gamevault:?from=lowmem-xenia"))
-            .Completed([](auto const&, auto) { CoreApplication::Exit(); });
+            .Completed([](auto const&, auto) { GvRunState("closed"); CoreApplication::Exit(); });
         return;
       }
       if (!game_path.empty()) {
@@ -451,6 +497,18 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   winrt::init_apartment();
+  GvRunState("running");
+  if (g_gv_base && g_gv_base->version >= 2 && g_gv_base->mark_good)
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(45));
+      g_gv_base->mark_good();
+    }).detach();
   CoreApplication::Run(make<App>());
   winrt::uninit_apartment();
+  return 0;
+}
+
+extern "C" __declspec(dllexport) int XeniaTopMain(const XeniaBaseApi* api) {
+  g_gv_base = api;
+  return wWinMain(nullptr, nullptr, nullptr, 0);
 }

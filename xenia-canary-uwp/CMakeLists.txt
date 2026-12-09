@@ -8,6 +8,7 @@ add_executable(xenia-uwp WIN32
   gv_shader_share.cc
   gv_achievements.cc
   gv_import_stubs.cc
+  gv_module_throw.cc
   WinRTKeyboard.cpp
   XeniaUWP.cpp
   surface_uwp.cpp

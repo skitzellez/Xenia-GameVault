@@ -80,6 +80,10 @@
 #include "UWPUtil.h"
 #include "XeniaUWP.h"
 
+#if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
+extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
+#endif
+
 DEFINE_string(apu, "any", "Audio system. Use: [any, nop, xaudio2]", "APU");
 DEFINE_string(gpu, "any", "Graphics system. Use: [any, d3d12]", "GPU");
 DEFINE_string(hid, "any", "Input system. Use: [any, nop, xinput]", "HID");
@@ -313,7 +317,7 @@ class CpuSampler {
  public:
   explicit CpuSampler(Emulator* emulator) : emulator_(emulator) {
     for (auto& samples : samples_) samples.reserve(kMaxSamples);
-    HMODULE exe = GetModuleHandleW(nullptr);
+    HMODULE exe = reinterpret_cast<HMODULE>(&__ImageBase);
     MODULEINFO info = {};
     if (exe && K32GetModuleInformation(GetCurrentProcess(), exe, &info,
                                        sizeof(info))) {

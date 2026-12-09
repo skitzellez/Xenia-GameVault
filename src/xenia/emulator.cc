@@ -75,6 +75,7 @@
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #elif XE_ARCH_ARM64
 #include "xenia/cpu/backend/a64/a64_backend.h"
+
 #endif  // XE_ARCH
 
 DEFINE_double(time_scalar, 1.0,
@@ -182,6 +183,10 @@ DEFINE_int32(priority_class, 0,
              "General");
 
 DECLARE_int32(console_type);
+
+#if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
+extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
+#endif
 
 namespace xe {
 using namespace xe::literals;
@@ -2011,7 +2016,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       {
         uint64_t gv_base = 0;
 #if XE_PLATFORM_WIN32 == 1
-        gv_base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+        gv_base = reinterpret_cast<uint64_t>(&__ImageBase);
 #endif
         XELOGE("Game Vault: host fault on game thread {:08X} '{}' at xenia+{:X}, address {:016X}, game lr {:08X}",
                fiber_self->thread_id(), fiber_self->thread_name(),
@@ -2024,7 +2029,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       // resolves against the pdb with "ln xenia_edge+<offset>".
       uint64_t module_base = 0;
 #if XE_PLATFORM_WIN32 == 1
-      module_base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+      module_base = reinterpret_cast<uint64_t>(&__ImageBase);
 #endif
       uint64_t module_offset =
           (module_base && ex->pc() >= module_base) ? ex->pc() - module_base : 0;
