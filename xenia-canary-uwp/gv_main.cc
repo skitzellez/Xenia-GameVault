@@ -63,6 +63,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/vfs/device.h"
+#include "xenia/vfs/devices/host_path_device.h"
 #include "xenia/vfs/entry.h"
 #include "xenia/vfs/file.h"
 #include "xenia/kernel/xam/content_manager.h"
@@ -1068,6 +1069,21 @@ static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path&
     XELOGW("Game Vault: no game cache folder on the games drive; the games' cache stays on the console");
     return;
   }
+  emulator->set_game_cache_root(to);
+  // The drives were mounted on the console's folders at start (MountStandardDrives): mount them on the drive's
+  // folder now, BEFORE the console's are removed. Before 1.1.8.580 they stayed on the removed folders, so every new
+  // file a game made there was refused (player VINI 12-09: Forza Horizon 1 + 2 crashed making their race replay
+  // file; same refusal in GTA IV, FIFA, Forza Motorsport 4, Halo 3, SHIFT, WWE logs since 1.1.8.572).
+  auto* fs = emulator->file_system();
+  for (const auto& [device, name] : {std::pair<const char*, const char*>{"\\SCRATCH", "scratch"},
+                                     {"\\CACHE0", "cache0"},
+                                     {"\\CACHE1", "cache1"},
+                                     {"\\CACHE", "cache"}}) {
+    if (!fs->RetireDevice(device)) continue;   // not mounted (mount_cache / mount_scratch off)
+    auto moved = std::make_unique<xe::vfs::HostPathDevice>(device, to / name, false);
+    if (!moved->Initialize() || !fs->RegisterDevice(std::move(moved)))
+      XELOGE("Game Vault: {} could not be mounted on the games drive", device);
+  }
   std::error_code ec;
   uint64_t freed = 0;
   for (const char* name : {"cache", "cache0", "cache1", "scratch"}) {
@@ -1078,7 +1094,6 @@ static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path&
       if (it->is_regular_file(ec)) freed += it->file_size(ec);
     std::filesystem::remove_all(from, ec);
   }
-  emulator->set_game_cache_root(to);
   XELOGI("Game Vault: games' cache kept in {}{}", xe::path_to_utf8(to),
          freed ? fmt::format(" ({} MB removed from the console)", freed >> 20) : std::string());
 }
