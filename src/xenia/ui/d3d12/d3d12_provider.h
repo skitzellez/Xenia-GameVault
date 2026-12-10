@@ -19,6 +19,9 @@ namespace xe {
 namespace ui {
 namespace d3d12 {
 
+// Game Vault: called once when the graphics device is lost (gv_gpu_crumbs sets it)
+extern void (*gv_device_lost_hook)(const char* why);
+
 enum {
   UPLOAD_RESULT_CREATE_FAILED = 0,
   UPLOAD_RESULT_CREATE_SUCCESS = 1,

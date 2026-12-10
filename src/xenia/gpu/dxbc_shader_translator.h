@@ -954,6 +954,9 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // be done when the operand is not needed anymore.
   dxbc::Src LoadOperand(const InstructionOperand& operand,
                         uint32_t needed_components, bool& temp_pushed_out);
+  // Game Vault (gv_clamp_dynamic_index): turns an a0 / aL relative index into one in temp.x clamped to [0, last], so a
+  // shader can never read or write outside the float constants or the register array.
+  void GvClampRelativeIndex(dxbc::Index& index, uint32_t temp, uint32_t last);
   // Writes the specified source (src must be usable as a vector `mov` source,
   // including to x#) to an instruction storage target.
   // can_store_memexport_address is for safety, to allow only proper MADs with a

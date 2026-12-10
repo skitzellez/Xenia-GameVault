@@ -27,6 +27,11 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/graphics_provider.h"
 
+DEFINE_bool(gv_clamp_dynamic_index, true,
+            "Game Vault: keeps a0 / aL relative indices in shaders inside the float constants and the register array "
+            "(outside them the Xbox GPU can read unmapped memory and hang, Halo 3 campaign).",
+            "GPU");
+
 // The test case for AMD is 4D5307E6 (checked in 2018).
 DEFINE_bool(dxbc_switch, true,
             "Use switch rather than if for flow control. Turning this off or "
@@ -1599,6 +1604,16 @@ void DxbcShaderTranslator::EmitInstructionDisassembly() {
   dest[length] = '\0';
 }
 
+void DxbcShaderTranslator::GvClampRelativeIndex(dxbc::Index& index, uint32_t temp, uint32_t last) {
+  if (index.relative_to_temp_ == UINT32_MAX) return;
+  a_.OpIAdd(dxbc::Dest::R(temp, 0b0001),
+            dxbc::Src::R(index.relative_to_temp_ >> 2).Select(index.relative_to_temp_ & 3),
+            dxbc::Src::LI(int32_t(index.index_)));
+  a_.OpIMax(dxbc::Dest::R(temp, 0b0001), dxbc::Src::R(temp, dxbc::Src::kXXXX), dxbc::Src::LI(0));
+  a_.OpIMin(dxbc::Dest::R(temp, 0b0001), dxbc::Src::R(temp, dxbc::Src::kXXXX), dxbc::Src::LI(int32_t(last)));
+  index = dxbc::Index(temp, 0);
+}
+
 dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
                                             uint32_t needed_components,
                                             bool& temp_pushed_out) {
@@ -1640,6 +1655,9 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
               1 << (uint32_t(component) - uint32_t(SwizzleSource::kX));
         }
         assert_not_zero(used_swizzle_components);
+        if (cvars::gv_clamp_dynamic_index && register_count()) {
+          GvClampRelativeIndex(index, temp, register_count() - 1);
+        }
         a_.OpMov(dxbc::Dest::R(temp, used_swizzle_components),
                  dxbc::Src::X(0, index));
         src = dxbc::Src::R(temp);
@@ -1667,6 +1685,12 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
         index.index_ = float_constant_index;
       } else {
         assert_true(constant_register_map.float_dynamic_addressing);
+        if (cvars::gv_clamp_dynamic_index) {
+          // the float constants are a root CBV, which the GPU does not bounds-check
+          const uint32_t temp = PushSystemTemp();
+          temp_pushed_out = true;
+          GvClampRelativeIndex(index, temp, 255);
+        }
       }
       src = dxbc::Src::CB(cbuffer_index_float_constants_,
                           uint32_t(CbufferRegister::kFloatConstants), index);
@@ -1702,6 +1726,7 @@ void DxbcShaderTranslator::StoreResult(const InstructionResult& result,
   // Get the destination address and type.
   dxbc::Dest dest(dxbc::Dest::Null());
   bool is_clamped = result.is_clamped;
+  uint32_t gv_store_temp = UINT32_MAX;  // gv_clamp_dynamic_index
   switch (result.storage_target) {
     case InstructionStorageTarget::kNone:
       return;
@@ -1719,6 +1744,11 @@ void DxbcShaderTranslator::StoreResult(const InstructionResult& result,
             register_index =
                 dxbc::Index(system_temp_aL_, 0, result.storage_index);
             break;
+        }
+        if (cvars::gv_clamp_dynamic_index && register_count() &&
+            register_index.relative_to_temp_ != UINT32_MAX) {
+          gv_store_temp = PushSystemTemp();
+          GvClampRelativeIndex(register_index, gv_store_temp, register_count() - 1);
         }
         dest = dxbc::Dest::X(0, register_index);
       } else {
@@ -1829,6 +1859,9 @@ void DxbcShaderTranslator::StoreResult(const InstructionResult& result,
                            float((constant_1_mask >> 1) & 1),
                            float((constant_1_mask >> 2) & 1),
                            float((constant_1_mask >> 3) & 1)));
+  }
+  if (gv_store_temp != UINT32_MAX) {
+    PopSystemTemp();
   }
 
   // Make the point size non-negative as negative is used to indicate that the

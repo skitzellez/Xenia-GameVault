@@ -44,6 +44,8 @@ namespace xe {
 namespace ui {
 namespace d3d12 {
 
+void (*gv_device_lost_hook)(const char* why) = nullptr;
+
 bool D3D12Provider::IsD3D12APIAvailable() {
   HMODULE library_d3d12 = LoadLibraryW(L"D3D12.dll");
   if (!library_d3d12) {

@@ -1197,6 +1197,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
     // Game Vault: the reason and what DRED recorded (d3d12_dred)
     XELOGE("Game Vault: graphics device lost on present, reason {:08X}",
            uint32_t(provider_.GetDevice()->GetDeviceRemovedReason()));
+    if (gv_device_lost_hook) gv_device_lost_hook("device lost on present");
     provider_.LogDeviceRemovedData();
   }
   switch (present_result) {

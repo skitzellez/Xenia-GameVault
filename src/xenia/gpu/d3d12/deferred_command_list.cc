@@ -9,7 +9,10 @@
 
 #include "xenia/gpu/d3d12/deferred_command_list.h"
 
+#include <algorithm>
+
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
@@ -18,6 +21,29 @@
 namespace xe {
 namespace gpu {
 namespace d3d12 {
+
+GvCrumbs gv_crumbs;
+
+// Game Vault (gv_gpu_crumbs): which draw or dispatch the GPU started last and finished last, and the ones around them
+void GvCrumbsDump(const char* why) {
+  if (!gv_crumbs.cpu) return;
+  static bool done = false;
+  if (done) return;
+  done = true;
+  const uint32_t started = gv_crumbs.cpu[0], finished = gv_crumbs.cpu[1];
+  XELOGE("Game Vault: GPU crumbs ({}): last started {}, last finished {}, recorded {}", why, started, finished,
+         gv_crumbs.next);
+  static const char* const kKinds[] = {"?", "draw", "indexed draw", "dispatch"};
+  const uint32_t from = finished > 6 ? finished - 6 : 1;
+  const uint32_t to = std::max(started, finished) + 4;
+  for (uint32_t id = from; id <= to && id <= gv_crumbs.next; ++id) {
+    const GvCrumbs::Op& op = gv_crumbs.ring[id % GvCrumbs::kRing];
+    if (op.id != id) continue;
+    const char* state = id <= finished ? "done" : (id <= started ? "STARTED, NOT DONE" : "not started");
+    XELOGE("Game Vault: GPU crumb {} {}: {} of {}{}, VS {:016X} PS {:016X}", id, state,
+           kKinds[op.kind < 4 ? op.kind : 0], op.count, (op.flags & 1) ? " (memexport)" : "", op.a, op.b);
+  }
+}
 
 DeferredCommandList::DeferredCommandList(
     const D3D12CommandProcessor& command_processor, size_t initial_size)
@@ -304,8 +330,7 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
           D3D12_WRITEBUFFERIMMEDIATE_PARAMETER param;
           param.Dest = args.dest;
           param.Value = args.value;
-          D3D12_WRITEBUFFERIMMEDIATE_MODE mode =
-              D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+          D3D12_WRITEBUFFERIMMEDIATE_MODE mode = args.mode;
           command_list_2->WriteBufferImmediate(1, &param, &mode);
         }
       } break;

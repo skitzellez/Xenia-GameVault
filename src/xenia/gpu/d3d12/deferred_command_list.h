@@ -28,6 +28,25 @@ using namespace xe::literals;
 
 class D3D12CommandProcessor;
 
+// Game Vault (gv_gpu_crumbs): the GPU writes the number of each draw and dispatch into memory the CPU can read before
+// (slot 0, when it starts) and after it (slot 1, when it is done), so after a GPU hang the log names the one that never
+// finished. Recorded on the GPU thread only.
+struct GvCrumbs {
+  D3D12_GPU_VIRTUAL_ADDRESS address = 0;  // 0 = off
+  const volatile uint32_t* cpu = nullptr;
+  uint32_t next = 0;
+  uint32_t label_kind = 0;              // what the next draw is (bit 0 memexport)
+  uint64_t label_a = 0, label_b = 0;    // its shaders (VS, PS ucode hashes)
+  struct Op {
+    uint32_t id, kind, count, flags;
+    uint64_t a, b;
+  };
+  static constexpr uint32_t kRing = 8192;
+  Op ring[kRing] = {};
+};
+extern GvCrumbs gv_crumbs;
+void GvCrumbsDump(const char* why);
+
 class DeferredCommandList {
  public:
   static constexpr size_t MAX_SIZEOF_COMMANDLIST = 65536 * 128;  // around 8 mb
@@ -153,6 +172,12 @@ class DeferredCommandList {
 
   void D3DDispatch(UINT thread_group_count_x, UINT thread_group_count_y,
                    UINT thread_group_count_z) {
+    const uint32_t gv_crumb = GvCrumbIn(3, thread_group_count_x * thread_group_count_y * thread_group_count_z);
+    D3DDispatchRaw(thread_group_count_x, thread_group_count_y, thread_group_count_z);
+    GvCrumbOut(gv_crumb);
+  }
+  void D3DDispatchRaw(UINT thread_group_count_x, UINT thread_group_count_y,
+                      UINT thread_group_count_z) {
     auto& args = *reinterpret_cast<D3DDispatchArguments*>(
         WriteCommand(Command::kD3DDispatch, sizeof(D3DDispatchArguments)));
     args.thread_group_count_x = thread_group_count_x;
@@ -164,6 +189,15 @@ class DeferredCommandList {
                                UINT instance_count, UINT start_index_location,
                                INT base_vertex_location,
                                UINT start_instance_location) {
+    const uint32_t gv_crumb = GvCrumbIn(2, index_count_per_instance);
+    D3DDrawIndexedInstancedRaw(index_count_per_instance, instance_count, start_index_location, base_vertex_location,
+                               start_instance_location);
+    GvCrumbOut(gv_crumb);
+  }
+  void D3DDrawIndexedInstancedRaw(UINT index_count_per_instance,
+                                  UINT instance_count, UINT start_index_location,
+                                  INT base_vertex_location,
+                                  UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawIndexedInstancedArguments*>(
         WriteCommand(Command::kD3DDrawIndexedInstanced,
                      sizeof(D3DDrawIndexedInstancedArguments)));
@@ -177,6 +211,13 @@ class DeferredCommandList {
   void D3DDrawInstanced(UINT vertex_count_per_instance, UINT instance_count,
                         UINT start_vertex_location,
                         UINT start_instance_location) {
+    const uint32_t gv_crumb = GvCrumbIn(1, vertex_count_per_instance);
+    D3DDrawInstancedRaw(vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location);
+    GvCrumbOut(gv_crumb);
+  }
+  void D3DDrawInstancedRaw(UINT vertex_count_per_instance, UINT instance_count,
+                           UINT start_vertex_location,
+                           UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawInstancedArguments*>(WriteCommand(
         Command::kD3DDrawInstanced, sizeof(D3DDrawInstancedArguments)));
     args.vertex_count_per_instance = vertex_count_per_instance;
@@ -472,12 +513,33 @@ class DeferredCommandList {
                     sizeof(D3D12_SAMPLE_POSITION));
   }
 
-  void D3DWriteBufferImmediate(D3D12_GPU_VIRTUAL_ADDRESS dest, UINT value) {
+  void D3DWriteBufferImmediate(D3D12_GPU_VIRTUAL_ADDRESS dest, UINT value,
+                               D3D12_WRITEBUFFERIMMEDIATE_MODE mode =
+                                   D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT) {
     auto& args = *reinterpret_cast<D3DWriteBufferImmediateArguments*>(
         WriteCommand(Command::kD3DWriteBufferImmediate,
                      sizeof(D3DWriteBufferImmediateArguments)));
     args.dest = dest;
     args.value = value;
+    args.mode = mode;
+  }
+
+  // Game Vault (gv_gpu_crumbs): marks before and after one draw or dispatch
+  uint32_t GvCrumbIn(uint32_t kind, uint32_t count) {
+    if (!gv_crumbs.address) return 0;
+    const uint32_t id = ++gv_crumbs.next ? gv_crumbs.next : ++gv_crumbs.next;
+    GvCrumbs::Op& op = gv_crumbs.ring[id % GvCrumbs::kRing];
+    op.id = id;
+    op.kind = kind;
+    op.count = count;
+    op.flags = kind == 3 ? 0 : gv_crumbs.label_kind;
+    op.a = kind == 3 ? 0 : gv_crumbs.label_a;
+    op.b = kind == 3 ? 0 : gv_crumbs.label_b;
+    D3DWriteBufferImmediate(gv_crumbs.address, id, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+    return id;
+  }
+  void GvCrumbOut(uint32_t id) {
+    if (id) D3DWriteBufferImmediate(gv_crumbs.address + 4, id, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
   }
 
  private:
@@ -663,6 +725,7 @@ class DeferredCommandList {
   struct D3DWriteBufferImmediateArguments {
     D3D12_GPU_VIRTUAL_ADDRESS dest;
     UINT value;
+    D3D12_WRITEBUFFERIMMEDIATE_MODE mode;
   };
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);

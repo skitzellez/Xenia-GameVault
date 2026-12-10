@@ -149,6 +149,10 @@ DEFINE_bool(readback_resolve_deferred, true,
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(readback_resolve_half_pixel_offset);
 
+DEFINE_bool(gv_gpu_crumbs, false,
+            "Game Vault testing: the GPU marks the start and end of every draw and dispatch in memory the CPU can "
+            "read, and after a GPU hang the log names the one that never finished (with its shaders).",
+            "GPU.Debug");
 DEFINE_bool(gv_fixed16_dual_source_alpha, true,
             "Game Vault: when a 16_16 / 16_16_16_16 render target (divided by 32 on host render "
             "targets) is blended with SRC_ALPHA / ONE_MINUS_SRC_ALPHA, blend with the real alpha "
@@ -1227,6 +1231,28 @@ bool D3D12CommandProcessor::SetupContext() {
   // Game Vault: the scale the game really draws at, also after a restart (in-game menu, 11-02)
   XELOGI("Game Vault: graphics drawing at {}x{} resolution scale", draw_resolution_scale_x,
          draw_resolution_scale_y);
+
+  if (cvars::gv_gpu_crumbs && !gv_crumbs.address) {
+    // a read-back buffer stays readable by the CPU after the device is lost; kept for the whole run
+    static ID3D12Resource* gv_crumb_buffer = nullptr;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC desc;
+    ui::d3d12::util::FillBufferResourceDesc(desc, 256, D3D12_RESOURCE_FLAG_NONE);
+    void* mapped = nullptr;
+    if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                  IID_PPV_ARGS(&gv_crumb_buffer))) &&
+        SUCCEEDED(gv_crumb_buffer->Map(0, nullptr, &mapped))) {
+      std::memset(mapped, 0, 256);
+      gv_crumbs.cpu = static_cast<const volatile uint32_t*>(mapped);
+      gv_crumbs.address = gv_crumb_buffer->GetGPUVirtualAddress();
+      ui::d3d12::gv_device_lost_hook = [](const char* why) { GvCrumbsDump(why); };
+      XELOGI("Game Vault: GPU crumbs on");
+    } else {
+      XELOGW("Game Vault: GPU crumbs could not be set up");
+    }
+  }
 
   shared_memory_ =
       std::make_unique<D3D12SharedMemory>(*this, *memory_, trace_writer_);
@@ -4044,6 +4070,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
   // Draw.
   xe::gv_perf::DrawStage(7, gv_t);
+  if (gv_crumbs.address) {
+    gv_crumbs.label_kind = memexport_used ? 1 : 0;
+    gv_crumbs.label_a = vertex_shader->ucode_data_hash();
+    gv_crumbs.label_b = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
+  }
   if (primitive_processing_result.index_buffer_type ==
       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
     if (!memexport_used) {
