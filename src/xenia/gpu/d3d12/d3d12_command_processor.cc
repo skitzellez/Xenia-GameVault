@@ -153,6 +153,10 @@ DEFINE_bool(gv_gpu_crumbs, false,
             "Game Vault testing: the GPU marks the start and end of every draw and dispatch in memory the CPU can "
             "read, and after a GPU hang the log names the one that never finished (with its shaders).",
             "GPU.Debug");
+DEFINE_string(gv_log_pixel_shader, "",
+              "Game Vault testing: hex hash of a pixel shader; its draws log the loop and bool constants and the "
+              "scissor each time they change (up to 60 lines).",
+              "GPU.Debug");
 DEFINE_bool(gv_fixed16_dual_source_alpha, true,
             "Game Vault: when a 16_16 / 16_16_16_16 render target (divided by 32 on host render "
             "targets) is blended with SRC_ALPHA / ONE_MINUS_SRC_ALPHA, blend with the real alpha "
@@ -4070,6 +4074,27 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
   // Draw.
   xe::gv_perf::DrawStage(7, gv_t);
+  if (!cvars::gv_log_pixel_shader.empty() && pixel_shader) {
+    static const uint64_t gv_log_ps = std::strtoull(cvars::gv_log_pixel_shader.c_str(), nullptr, 16);
+    static uint32_t gv_log_lines = 0;
+    static uint64_t gv_log_last = 0;
+    if (pixel_shader->ucode_data_hash() == gv_log_ps && gv_log_lines < 60) {
+      uint32_t loops[4], bools[8];
+      for (uint32_t i = 0; i < 4; ++i) loops[i] = regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + 16 + i];
+      for (uint32_t i = 0; i < 8; ++i) bools[i] = regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + i];
+      const uint32_t br = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR], tl = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
+      const uint64_t key = (uint64_t(loops[0]) << 32) ^ br ^ (uint64_t(bools[4]) << 16) ^ bools[5];
+      if (key != gv_log_last) {
+        gv_log_last = key;
+        ++gv_log_lines;
+        XELOGI("Game Vault: shader {:016X}: loop16-19 {:08X} {:08X} {:08X} {:08X}, bools {:08X} {:08X} {:08X} {:08X} "
+               "{:08X} {:08X} {:08X} {:08X}, scissor {}x{}..{}x{}, {} indices",
+               gv_log_ps, loops[0], loops[1], loops[2], loops[3], bools[0], bools[1], bools[2], bools[3], bools[4],
+               bools[5], bools[6], bools[7], tl & 0x7FFF, (tl >> 16) & 0x7FFF, br & 0x7FFF, (br >> 16) & 0x7FFF,
+               primitive_processing_result.host_draw_vertex_count);
+      }
+    }
+  }
   if (gv_crumbs.address) {
     gv_crumbs.label_kind = memexport_used ? 1 : 0;
     gv_crumbs.label_a = vertex_shader->ucode_data_hash();

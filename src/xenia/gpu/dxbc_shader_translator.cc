@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/dxbc_shader_translator.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -27,9 +28,18 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/graphics_provider.h"
 
-DEFINE_bool(gv_clamp_dynamic_index, true,
+DEFINE_bool(gv_clamp_dynamic_index, false,
             "Game Vault: keeps a0 / aL relative indices in shaders inside the float constants and the register array "
-            "(outside them the Xbox GPU can read unmapped memory and hang, Halo 3 campaign).",
+            "(testing: outside them a root CBV is not bounds-checked).",
+            "GPU");
+
+DEFINE_int32(gv_loop_cap, 0,
+             "Game Vault testing: the most passes a shader loop may make (0 = as the game says, up to 255).",
+             "GPU.Debug");
+
+DEFINE_bool(gv_structured_loops, true,
+            "Game Vault: shaders whose loops are simple (not nested, no jumps into or out of them) run them as real "
+            "GPU loops, without jumping back to the start of the main loop (Halo 3 campaign: Xbox GPU hang).",
             "GPU");
 
 // The test case for AMD is 4D5307E6 (checked in 2018).
@@ -350,6 +360,60 @@ bool DxbcShaderTranslator::IsForwardOnlyControlFlow(const Shader& shader) {
       }
     }
   }
+  return true;
+}
+
+bool DxbcShaderTranslator::GvIsStructuredLoopFlow(const Shader& shader, std::vector<uint32_t>& loop_bodies) {
+  loop_bodies.clear();
+  const std::vector<uint32_t>& ucode = shader.ucode_data();
+  uint32_t pair_bound = shader.cf_pair_index_bound();
+  std::vector<std::pair<uint32_t, uint32_t>> loops;  // first and last cf index of each body
+  std::vector<std::pair<uint32_t, uint32_t>> jumps;  // from, to
+  uint32_t open_start = UINT32_MAX, open_skip = 0;
+  for (uint32_t i = 0; i < pair_bound && (i + 1) * 3 <= ucode.size(); ++i) {
+    ucode::ControlFlowInstruction cf_ab[2];
+    ucode::UnpackControlFlowInstructions(ucode.data() + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      const uint32_t index = i * 2 + j;
+      switch (cf_ab[j].opcode()) {
+        case ucode::ControlFlowOpcode::kLoopStart:
+          if (open_start != UINT32_MAX) return false;  // nested
+          open_start = index;
+          open_skip = cf_ab[j].loop_start.address();
+          break;
+        case ucode::ControlFlowOpcode::kLoopEnd:
+          if (open_start == UINT32_MAX || cf_ab[j].loop_end.address() != open_start + 1 ||
+              open_skip != index + 1) {
+            return false;
+          }
+          loops.emplace_back(open_start + 1, index);
+          open_start = UINT32_MAX;
+          break;
+        case ucode::ControlFlowOpcode::kCondCall:
+        case ucode::ControlFlowOpcode::kReturn:
+          return false;
+        case ucode::ControlFlowOpcode::kCondJmp:
+          if (cf_ab[j].cond_jmp.address() <= index || open_start != UINT32_MAX) return false;
+          jumps.emplace_back(index, cf_ab[j].cond_jmp.address());
+          break;
+        case ucode::ControlFlowOpcode::kExecEnd:
+        case ucode::ControlFlowOpcode::kCondExecEnd:
+        case ucode::ControlFlowOpcode::kCondExecPredEnd:
+        case ucode::ControlFlowOpcode::kCondExecPredCleanEnd:
+          if (open_start != UINT32_MAX) return false;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  if (open_start != UINT32_MAX || loops.empty()) return false;
+  for (const auto& jump : jumps) {
+    for (const auto& loop : loops) {
+      if (jump.second >= loop.first && jump.second <= loop.second) return false;  // into a loop body
+    }
+  }
+  for (const auto& loop : loops) loop_bodies.push_back(loop.first);
   return true;
 }
 
@@ -1020,6 +1084,13 @@ void DxbcShaderTranslator::StartPixelShader() {
 void DxbcShaderTranslator::StartTranslation() {
   forward_only_control_flow_ = cvars::dxbc_forward_jumps_without_loop &&
                                IsForwardOnlyControlFlow(current_shader());
+  gv_structured_loops_ = false;
+  gv_loop_bodies_.clear();
+  if (!forward_only_control_flow_ && cvars::dxbc_forward_jumps_without_loop && cvars::gv_structured_loops &&
+      GvIsStructuredLoopFlow(current_shader(), gv_loop_bodies_)) {
+    gv_structured_loops_ = true;
+    forward_only_control_flow_ = true;
+  }
   gv_texture_setup_ = GvTextureSetup();
   if (is_pixel_shader() && GetDxbcShaderModification().pixel.gv_texture_setup &&
       !GvTextureSetupGet(current_shader().ucode_data_hash(), GetDxbcShaderModification().pixel.gv_texture_setup,
@@ -2042,6 +2113,11 @@ void DxbcShaderTranslator::ProcessLabel(uint32_t cf_index) {
     // 0 already added in the beginning.
     return;
   }
+  if (gv_structured_loops_ &&
+      std::find(gv_loop_bodies_.begin(), gv_loop_bodies_.end(), cf_index) != gv_loop_bodies_.end()) {
+    // The start of a real loop's body: reached only from the loop itself.
+    return;
+  }
   // Close flow control on the deeper levels below - prevent attempts to merge
   // execs across labels.
   CloseExecConditionals();
@@ -2122,11 +2198,20 @@ void DxbcShaderTranslator::ProcessLoopStartInstruction(
     uint32_t loop_count_temp = PushSystemTemp();
     a_.OpAnd(dxbc::Dest::R(loop_count_temp, 0b0001), loop_constant_src,
              dxbc::Src::LU(UINT8_MAX));
+    if (cvars::gv_loop_cap > 0) {
+      a_.OpUMin(dxbc::Dest::R(loop_count_temp, 0b0001), dxbc::Src::R(loop_count_temp, dxbc::Src::kXXXX),
+                dxbc::Src::LU(uint32_t(cvars::gv_loop_cap)));
+    }
 
+    if (gv_structured_loops_) {
+      // Enter the loop only if the count is not zero (closed after the endloop).
+      a_.OpIf(true, dxbc::Src::R(loop_count_temp, dxbc::Src::kXXXX));
+    } else {
     // Skip the loop without pushing if the count is zero from the beginning.
     a_.OpIf(false, dxbc::Src::R(loop_count_temp, dxbc::Src::kXXXX));
     JumpToLabel(instr.loop_skip_address);
     a_.OpEndIf();
+    }
 
     // Push the count to the loop count stack - move XYZ to YZW and set X to the
     // new loop count.
@@ -2146,6 +2231,9 @@ void DxbcShaderTranslator::ProcessLoopStartInstruction(
   if (!instr.is_repeat) {
     a_.OpUBFE(dxbc::Dest::R(system_temp_aL_, 0b0001), dxbc::Src::LU(8),
               dxbc::Src::LU(8), loop_constant_src);
+  }
+  if (gv_structured_loops_) {
+    a_.OpLoop();
   }
 }
 
@@ -2203,6 +2291,9 @@ void DxbcShaderTranslator::ProcessLoopEndInstruction(
              dxbc::Src::R(system_temp_aL_, 0b111001));
     a_.OpMov(dxbc::Dest::R(system_temp_aL_, 0b1000), dxbc::Src::LI(0));
     // Now going to fall through to the next exec (no need to jump).
+    if (gv_structured_loops_) {
+      a_.OpBreak();
+    }
   }
   a_.OpElse();
   {
@@ -2226,9 +2317,15 @@ void DxbcShaderTranslator::ProcessLoopEndInstruction(
     // Release aL_add_temp.
     PopSystemTemp();
     // Jump back to the beginning of the loop body.
-    JumpToLabel(instr.loop_body_address, true);
+    if (!gv_structured_loops_) {
+      JumpToLabel(instr.loop_body_address, true);
+    }
   }
   a_.OpEndIf();
+  if (gv_structured_loops_) {
+    a_.OpEndLoop();  // the real loop
+    a_.OpEndIf();    // count was not zero
+  }
 }
 
 void DxbcShaderTranslator::ProcessJumpInstruction(

@@ -774,6 +774,9 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // if (pc <= label) blocks with no main-loop continue (see
   // dxbc_forward_jumps_without_loop).
   static bool IsForwardOnlyControlFlow(const Shader& shader);
+  // Game Vault (gv_structured_loops): forward jumps plus loops that are not nested, not jumped into or out of and
+  // hold no end of the shader - the loop bodies' first cf indices go to loop_bodies.
+  static bool GvIsStructuredLoopFlow(const Shader& shader, std::vector<uint32_t>& loop_bodies);
 
   // Allocates new consecutive r# registers for internal use and returns the
   // index of the first.
@@ -1314,6 +1317,9 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // Game Vault: the current shader jumps only forward and is translated
   // without looping back to the main loop's start (IsForwardOnlyControlFlow).
   bool forward_only_control_flow_ = false;
+  // Game Vault (gv_structured_loops): the loops are real DXBC loops (no jump back to the main loop's start).
+  bool gv_structured_loops_ = false;
+  std::vector<uint32_t> gv_loop_bodies_;
 
   // The bool constant number containing the condition for the currently
   // processed exec (or the last - unless a label has reset this), or
