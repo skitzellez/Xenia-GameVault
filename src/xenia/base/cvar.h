@@ -109,6 +109,8 @@ class ConfigVar : public CommandVar<T>, virtual public IConfigVar {
   void ClearGameConfigValue() override;
   void SetConfigValue(T val);
   void SetGameConfigValue(T val);
+  // Game Vault: true when this game's own config (player, built-in or server) set it
+  bool has_game_config_value() const { return game_config_value_ != nullptr; }
   // Changes the actual value used to the one specified, and also makes it the
   // one that will be stored when the global config is written next time. After
   // overriding, however, the next game config loaded may still change it.

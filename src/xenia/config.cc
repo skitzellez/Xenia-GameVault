@@ -1116,6 +1116,32 @@ static void ApplyServerGameConfig(const std::string_view title_id) {
   XELOGI("Game Vault fixes: {} setting(s) for {} from the server", applied, title_id);
 }
 
+std::string gamevault_language;
+
+// A game left on Xenia's language (no setting for this game, Xenia's own still English) is told Game Vault's
+// language, so its text and its achievements match Game Vault. A language the player picked for the game wins.
+static void ApplyGameVaultLanguage() {
+  if (gamevault_language.empty() || gamevault_language == "en") return;
+  static const std::pair<const char*, int32_t> kIds[] = {{"pt", 9}, {"es", 5}, {"fr", 4}, {"de", 3}, {"it", 6}};
+  int32_t id = 0;
+  for (const auto& [code, value] : kIds) {
+    if (gamevault_language == code) id = value;
+  }
+  if (!id) return;
+  auto* var = dynamic_cast<cvar::ConfigVar<int32_t>*>(FindConfigVar("Console", "user_language"));
+  if (!var) return;
+  if (var->has_game_config_value()) {
+    XELOGI("Game Vault: game language from this game's settings ({})", *var->current_value());
+    return;
+  }
+  if (var->GetTypedConfigValue() != 1) {
+    XELOGI("Game Vault: game language from Xenia's settings ({})", var->GetTypedConfigValue());
+    return;
+  }
+  var->SetGameConfigValue(id);
+  XELOGI("Game Vault: game language follows Game Vault ({} = {})", gamevault_language, id);
+}
+
 void LoadGameConfig(const std::string_view title_id, bool arcade) {
   if (!cvar::ConfigVars) {
     return;
@@ -1150,6 +1176,7 @@ void LoadGameConfig(const std::string_view title_id, bool arcade) {
     ApplyServerGameConfig(title_id);
   }
   ApplyGameVaultSettings(title_id);
+  ApplyGameVaultLanguage();
 }
 
 }  // namespace config

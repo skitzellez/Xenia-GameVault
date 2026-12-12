@@ -153,9 +153,17 @@ bool AchievementManager::DoesAchievementExist(
 
 void AchievementManager::ShowAchievementEarnedNotification(
     const Achievement* achievement) const {
+  // Game Vault: the name in the language the game is told now (the profile keeps the first-played one)
+  std::string name = xe::to_utf8(achievement->achievement_name);
+  if (auto* spa = kernel_state()->xam_state()->spa_info()) {
+    if (const auto* entry = spa->GetAchievement(achievement->achievement_id)) {
+      const auto lang = spa->GetExistingLanguage(static_cast<XLanguage>(
+          kernel_state()->xconfig()->ReadSetting<uint32_t>(XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE)));
+      if (auto s = spa->GetStringTableEntry(lang, entry->label_id); !s.empty()) name = s;
+    }
+  }
   const std::string description =
-      fmt::format("{}G - {}", achievement->gamerscore,
-                  xe::to_utf8(achievement->achievement_name));
+      fmt::format("{}G - {}", achievement->gamerscore, name);
 
   const Emulator* emulator = kernel_state()->emulator();
   ui::WindowedAppContext& app_context =

@@ -12,6 +12,7 @@
 #include "xenia/base/string.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_state.h"
@@ -52,6 +53,15 @@ GvAchievementList GvAchievementsList(Emulator* emulator) {
   list.title_name = emulator->title_name();
   list.gamertag = user->name();
   const auto achievements = xam->achievement_manager()->GetTitleAchievements(user->xuid(), list.title_id);
+  auto* spa = xam->spa_info();
+  bool lang_known = false;
+  XLanguage lang = XLanguage::kEnglish;
+  if (spa && spa->title_id() == list.title_id) {
+    lang = spa->GetExistingLanguage(static_cast<XLanguage>(
+        emulator->kernel_state()->xconfig()->ReadSetting<uint32_t>(kernel::XCONFIG_USER_CATEGORY,
+                                                                   kernel::XCONFIG_USER_LANGUAGE)));
+    lang_known = true;
+  }
   for (const auto& a : achievements) {
     GvAchievement g;
     g.id = a.achievement_id;
@@ -66,6 +76,17 @@ GvAchievementList GvAchievementsList(Emulator* emulator) {
     g.name = Clean(a.achievement_name);
     g.description = Clean(a.unlocked_description);
     g.locked_description = Clean(a.locked_description);
+    // The profile keeps the words of the language the game was first played in: take them from the game in the
+    // language it is told now (Game Vault's, config.cc), when the game has it
+    if (spa && lang_known) {
+      if (const auto* e = spa->GetAchievement(g.id)) {
+        if (auto s = spa->GetStringTableEntry(lang, e->label_id); !s.empty()) g.name = Clean(xe::to_utf16(s));
+        if (auto s = spa->GetStringTableEntry(lang, e->description_id); !s.empty())
+          g.description = Clean(xe::to_utf16(s));
+        if (auto s = spa->GetStringTableEntry(lang, e->unachieved_id); !s.empty())
+          g.locked_description = Clean(xe::to_utf16(s));
+      }
+    }
     list.max_score += g.gamerscore;
     if (g.unlocked) {
       ++list.unlocked;

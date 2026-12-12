@@ -2572,6 +2572,7 @@ bool GameVaultXeniaApp::OnInitialize() {
     std::ifstream lang_file(std::filesystem::path(xe::to_path(games)) / "vault" / "language.txt");
     std::string lang;
     if (lang_file >> lang) GvLangSetCode(lang);
+    config::gamevault_language = lang;   // games left on Xenia's language follow it (config.cc)
     XELOGI("Game Vault: menu language {}", lang.empty() ? "en (Game Vault has not set one)" : lang);
   }
   // The unlock popup says where to see them all (the in-game menu, View + Menu)

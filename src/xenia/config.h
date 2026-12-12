@@ -42,6 +42,9 @@ void LoadGameConfig(const std::string_view title_id, bool arcade = false);
 // Game Vault: the "xenia-config" folder in Game Vault's shared folder, where its 360 game settings page writes
 // <title id>.config.toml for a game the player changed. Empty: not used.
 extern std::filesystem::path gamevault_settings_folder;
+// Game Vault: Game Vault's language (vault\language.txt: en, pt, es, fr, de, it). A game whose language is left on
+// Xenia's (English, no game setting) is told this one instead, so its text and achievements match Game Vault.
+extern std::string gamevault_language;
 // Game Vault: per-game fixes from Game Vault's server (cdn.gamevault.fyi/fixes/x360/fixes.toml): settings and the
 // patches switched on for games that need them, so a fix reaches players without a new Xenia. The Xbox app sets the
 // fetch hook; the file is fetched at most every 6 hours and kept as <config folder>/gvfixes.toml (used offline).
