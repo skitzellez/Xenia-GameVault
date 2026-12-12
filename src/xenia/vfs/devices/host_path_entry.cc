@@ -10,6 +10,8 @@
 #include "xenia/vfs/devices/host_path_entry.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
@@ -159,10 +161,21 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(
     }
   } else {
     auto file = xe::filesystem::OpenFile(full_path, "wb");
-    if (!file) {
-      return nullptr;
+    if (file) {
+      fclose(file);
+    } else {
+      // Game Vault: the C runtime's open refused (a save file on the games drive in Disney Infinity 2.0): once
+      // more straight through the FromApp call, and the reason in the log either way
+      const int err = errno;
+      std::string why;
+      if (!xe::filesystem::MakeEmptyFile(full_path, why)) {
+        XELOGW("Game Vault: files: '{}' can't be made: {}; {}", xe::path_to_utf8(full_path), std::strerror(err),
+               why);
+        return nullptr;
+      }
+      XELOGI("Game Vault: files: '{}' made on the second try ({}; {})", xe::path_to_utf8(full_path),
+             std::strerror(err), why);
     }
-    fclose(file);
   }
   auto file_info = xe::filesystem::GetInfo(full_path);
   if (!file_info) {
@@ -180,9 +193,9 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   if (!layer.empty()) {
     std::error_code ec;
     if (entry->attributes() & kFileAttributeDirectory) {
-      std::filesystem::remove_all(layer, ec);
+      xe::filesystem::RemoveAll(layer, ec);
     } else {
-      std::filesystem::remove(layer, ec);
+      xe::filesystem::RemoveFile(layer, ec);
     }
     return true;
   }
@@ -190,7 +203,7 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   std::error_code ec;  // avoid exception on remove/remove_all failure
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
-    auto removed = std::filesystem::remove_all(full_path, ec);
+    auto removed = xe::filesystem::RemoveAll(full_path, ec);
     return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
   } else {
     // Skip directories, they we're handled above.
@@ -199,7 +212,7 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
     }
 
     if (std::filesystem::exists(full_path)) {
-      const auto result = std::filesystem::remove(full_path, ec);
+      xe::filesystem::RemoveFile(full_path, ec);
       if (ec) {
         XELOGE("{}: Cannot remove file entry. File: {} Error: {}", __func__,
                xe::strip_pii(xe::path_to_utf8(full_path)), ec.message());
@@ -216,7 +229,7 @@ bool HostPathEntry::RenameEntryInternal(Entry* new_parent,
       static_cast<HostPathEntry*>(new_parent)->host_path_ / xe::to_path(name);
 
   std::error_code ec;
-  std::filesystem::rename(host_path_, new_host_path, ec);
+  xe::filesystem::Rename(host_path_, new_host_path, ec);
   if (ec) {
     XELOGE("RenameEntryInternal: Failed to rename '{}' to '{}': {}",
            xe::strip_pii(xe::path_to_utf8(host_path_)),

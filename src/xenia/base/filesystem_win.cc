@@ -18,6 +18,7 @@
 #undef CreateFile
 
 #include "xenia/base/filesystem.h"
+#include "third_party/fmt/include/fmt/format.h"
 
 #include <vector>
 #include "xenia/base/logging.h"
@@ -47,6 +48,132 @@ std::filesystem::path to_path(const std::u16string_view source) {
 }
 
 namespace filesystem {
+
+static std::wstring FromAppPath(const std::filesystem::path& path) {
+  std::wstring p = path.wstring();
+  for (auto& c : p) {
+    if (c == L'/') c = L'\\';
+  }
+  return p;
+}
+
+bool RemoveFile(const std::filesystem::path& path, std::error_code& ec) {
+  ec.clear();
+  const std::wstring p = FromAppPath(path);
+  // A file still open somewhere (the game's own handle) is only marked for deletion and keeps its name until the
+  // last handle closes, so making it again at once is refused (Disney Infinity 2.0 overwrites its save files that
+  // way). std::filesystem frees the name at once (POSIX delete); FromApp has no such call: move it aside first.
+  {
+    static std::atomic<uint32_t> counter{0};
+    const std::wstring aside = p + L".gvdel" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                               std::to_wstring(++counter);
+    if (MoveFileFromAppW(p.c_str(), aside.c_str())) {
+      if (DeleteFileFromAppW(aside.c_str())) return true;
+      const DWORD e = GetLastError();
+      MoveFileFromAppW(aside.c_str(), p.c_str());  // not deletable after all: back under its own name
+      SetLastError(e);
+    }
+  }
+  if (DeleteFileFromAppW(p.c_str())) return true;
+  DWORD e = GetLastError();
+  if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+  if (e == ERROR_ACCESS_DENIED) {
+    // a read-only file (as std::filesystem::remove, which clears it first)
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &data) &&
+        (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY) &&
+        SetFileAttributesFromAppW(p.c_str(), data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY) &&
+        DeleteFileFromAppW(p.c_str())) {
+      return true;
+    }
+    e = GetLastError();
+  }
+  ec = std::error_code(int(e), std::system_category());
+  return false;
+}
+
+std::uintmax_t RemoveAll(const std::filesystem::path& path, std::error_code& ec) {
+  ec.clear();
+  const std::wstring p = FromAppPath(path);
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &data)) {
+    const DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+    ec = std::error_code(int(e), std::system_category());
+    return static_cast<std::uintmax_t>(-1);
+  }
+  if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (RemoveDirectoryFromAppW(p.c_str())) return 1;
+      ec = std::error_code(int(GetLastError()), std::system_category());
+      return static_cast<std::uintmax_t>(-1);
+    }
+    return RemoveFile(path, ec) ? 1 : static_cast<std::uintmax_t>(-1);
+  }
+  std::uintmax_t count = 0;
+  std::vector<std::wstring> names;
+  WIN32_FIND_DATAW fd;
+  HANDLE f = FindFirstFileExFromAppW((p + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+  if (f != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) names.push_back(fd.cFileName);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+  }
+  for (const auto& n : names) {
+    const std::uintmax_t r = RemoveAll(path / n, ec);
+    if (r == static_cast<std::uintmax_t>(-1)) return r;
+    count += r;
+  }
+  if (!RemoveDirectoryFromAppW(p.c_str())) {
+    ec = std::error_code(int(GetLastError()), std::system_category());
+    return static_cast<std::uintmax_t>(-1);
+  }
+  return count + 1;
+}
+
+void Rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
+  ec.clear();
+  const std::wstring a = FromAppPath(from), b = FromAppPath(to);
+  if (MoveFileFromAppW(a.c_str(), b.c_str())) return;
+  DWORD e = GetLastError();
+  if (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS) {
+    // std::filesystem::rename replaces a file that is there (MoveFileFromAppW never does)
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExFromAppW(b.c_str(), GetFileExInfoStandard, &data) &&
+        !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && DeleteFileFromAppW(b.c_str()) &&
+        MoveFileFromAppW(a.c_str(), b.c_str())) {
+      return;
+    }
+    e = GetLastError();
+  }
+  ec = std::error_code(int(e), std::system_category());
+}
+
+bool MakeEmptyFile(const std::filesystem::path& path, std::string& why) {
+  const std::wstring p = FromAppPath(path);
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &data)) {
+    why = fmt::format("there already, attributes {:X}", data.dwFileAttributes);
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+      SetFileAttributesFromAppW(p.c_str(), data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+    }
+  } else {
+    why = fmt::format("not there (error {})", GetLastError());
+  }
+  CREATEFILE2_EXTENDED_PARAMETERS ext{};
+  ext.dwSize = sizeof(ext);
+  ext.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+  HANDLE h = CreateFile2FromAppW(p.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, CREATE_ALWAYS, &ext);
+  if (h == INVALID_HANDLE_VALUE) {
+    why += fmt::format("; FromApp create error {}", GetLastError());
+    return false;
+  }
+  CloseHandle(h);
+  return true;
+}
 
 std::error_code MakeFoldersFromApp(const std::filesystem::path& path) {
   std::wstring p = path.wstring();

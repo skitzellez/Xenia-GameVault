@@ -160,6 +160,11 @@ void HostPathDevice::PopulateEntry(
         child_info.name == kPackageThumbnailFileName) {
       continue;
     }
+    // Game Vault: a deleted file moved aside until its last handle closes (xe::filesystem::RemoveFile)
+    if (child_info.type == xe::filesystem::FileInfo::Type::kFile &&
+        xe::path_to_utf8(child_info.name).find(".gvdel") != std::string::npos) {
+      continue;
+    }
 
     // On the content partition, present a single-file package (a directory
     // under a content-type folder holding one payload file) as that file, the

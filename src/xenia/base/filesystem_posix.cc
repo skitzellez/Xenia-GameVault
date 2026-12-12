@@ -305,5 +305,29 @@ std::vector<FileInfo> ListFilesUnsorted(const std::filesystem::path& path) {
 
 }  // namespace internal
 
+// Game Vault: the FromApp versions are Windows-only; elsewhere std::filesystem reaches every drive.
+bool RemoveFile(const std::filesystem::path& path, std::error_code& ec) {
+  std::filesystem::remove(path, ec);
+  return !ec;
+}
+
+std::uintmax_t RemoveAll(const std::filesystem::path& path, std::error_code& ec) {
+  return std::filesystem::remove_all(path, ec);
+}
+
+void Rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
+  std::filesystem::rename(from, to, ec);
+}
+
+bool MakeEmptyFile(const std::filesystem::path& path, std::string& why) {
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) {
+    why = "fopen failed";
+    return false;
+  }
+  fclose(f);
+  return true;
+}
+
 }  // namespace filesystem
 }  // namespace xe

@@ -832,8 +832,8 @@ X_RESULT ContentManager::TruncateContent(const uint64_t xuid,
   std::error_code ec;
   // A package stored as a container file becomes an empty directory.
   if (!std::filesystem::is_directory(package_path, ec)) {
-    if (!std::filesystem::remove(package_path, ec) ||
-        !std::filesystem::create_directory(package_path, ec)) {
+    if (!xe::filesystem::RemoveFile(package_path, ec) ||
+        xe::filesystem::CreateFolder(package_path)) {
       return X_ERROR_ACCESS_DENIED;
     }
     return X_ERROR_SUCCESS;
@@ -849,7 +849,7 @@ X_RESULT ContentManager::TruncateContent(const uint64_t xuid,
     return X_ERROR_ACCESS_DENIED;
   }
   for (const auto& entry : entries) {
-    if (std::filesystem::remove_all(entry, ec) == static_cast<uintmax_t>(-1)) {
+    if (xe::filesystem::RemoveAll(entry, ec) == static_cast<uintmax_t>(-1)) {
       return X_ERROR_ACCESS_DENIED;
     }
   }
@@ -900,11 +900,11 @@ bool ContentManager::MoveSaveAside(const std::filesystem::path& package_path) {
     return false;
   }
   const std::filesystem::path backup = SaveBackupPath(package_path);
-  std::filesystem::remove_all(backup, ec);
+  xe::filesystem::RemoveAll(backup, ec);
   ec.clear();
   ec = xe::filesystem::CreateFolder(backup.parent_path());
   ec.clear();
-  std::filesystem::rename(package_path, backup, ec);
+  xe::filesystem::Rename(package_path, backup, ec);
   if (ec) {
     XELOGW("Game Vault: saves: could not keep the old copy of {} ({}), "
            "replacing it",
@@ -932,9 +932,9 @@ void ContentManager::RestoreSaveIfEmpty(
     return;
   }
   std::error_code ec;
-  std::filesystem::remove_all(package_path, ec);
+  xe::filesystem::RemoveAll(package_path, ec);
   ec.clear();
-  std::filesystem::rename(backup, package_path, ec);
+  xe::filesystem::Rename(backup, package_path, ec);
   if (ec) {
     XELOGE("Game Vault: saves: new {} closed empty and the old copy could not "
            "be put back ({}); it is in {}",
@@ -963,9 +963,9 @@ void ContentManager::RecoverLeftSave(const std::filesystem::path& package_path) 
   if (!PackageHasData(backup)) {
     return;
   }
-  std::filesystem::remove_all(package_path, ec);
+  xe::filesystem::RemoveAll(package_path, ec);
   ec.clear();
-  std::filesystem::rename(backup, package_path, ec);
+  xe::filesystem::Rename(backup, package_path, ec);
   if (!ec) {
     XELOGW("Game Vault: saves: {} was left empty last time, old copy put back",
            xe::path_to_utf8(package_path.filename()));
@@ -1001,10 +1001,12 @@ X_RESULT ContentManager::DeleteContent(const uint64_t xuid,
   if (data.content_type == XContentType::kSavedGame) {
     // A real delete takes the older copy with it.
     std::error_code ec;
-    std::filesystem::remove_all(SaveBackupPath(package_path), ec);
+    xe::filesystem::RemoveAll(SaveBackupPath(package_path), ec);
     replaced_saves_.erase(SaveKey(package_path));
   }
-  if (std::filesystem::remove_all(package_path) > 0) {
+  std::error_code remove_ec;
+  const std::uintmax_t removed = xe::filesystem::RemoveAll(package_path, remove_ec);
+  if (removed > 0 && removed != static_cast<std::uintmax_t>(-1)) {
     return X_ERROR_SUCCESS;
   } else {
     return X_ERROR_PATH_NOT_FOUND;

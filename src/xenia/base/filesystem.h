@@ -63,6 +63,16 @@ std::error_code CreateFolder(const std::filesystem::path& path);
 std::error_code MakeFoldersFromApp(const std::filesystem::path& path);
 #endif
 
+// Game Vault: delete a file / a folder with everything in it / rename, as std::filesystem::remove, remove_all and
+// rename do, but on Windows through the FromApp calls: std::filesystem's own (in the C++ runtime) are refused on the
+// games drive, so a save there could be made but never changed ("Save failed" in Disney Infinity 2.0, console
+// 2026-12-12). remove: true when it is gone (or never was). remove_all: what was removed, or -1.
+bool RemoveFile(const std::filesystem::path& path, std::error_code& ec);
+std::uintmax_t RemoveAll(const std::filesystem::path& path, std::error_code& ec);
+void Rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// An empty file (replacing one that is there, read-only too) through the FromApp call; |why| says what was found.
+bool MakeEmptyFile(const std::filesystem::path& path, std::string& why);
+
 // Creates an empty file at the given path, overwriting if it exists.
 bool CreateEmptyFile(const std::filesystem::path& path);
 
