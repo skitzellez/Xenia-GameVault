@@ -737,6 +737,29 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(
 #endif
       path.c_str(), open_access, share_mode, nullptr, creation_disposition,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+#if XE_PLATFORM_WINRT
+  if (handle == INVALID_HANDLE_VALUE) {
+    // Game Vault: the file broker refuses some flags on a FAT32/exFAT games drive (uwp_file_redirect.cc does the
+    // same retry for the C runtime): a save file there opened, then the next open for writing failed and Disney
+    // Infinity 2.0 said "Save failed." (console 2026-12-12). A file needs no backup semantics; a folder does.
+    const DWORD first = GetLastError();
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    const bool is_dir = GetFileAttributesExFromAppW(path.c_str(), GetFileExInfoStandard, &data) &&
+                        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (!is_dir) {
+      handle = CreateFileFromAppW(path.c_str(), open_access, share_mode, nullptr, creation_disposition,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (handle == INVALID_HANDLE_VALUE) {
+      const DWORD second = GetLastError();
+      static std::atomic<int> told{0};
+      if (told.fetch_add(1) < 20) {
+        XELOGW("Game Vault: files: {} can't be opened (access {:X}): error {}, then {}", xe::path_to_utf8(path),
+               open_access, first, second);
+      }
+    }
+  }
+#endif
   if (handle == INVALID_HANDLE_VALUE) {
     // TODO(benvanik): pick correct response.
     return nullptr;

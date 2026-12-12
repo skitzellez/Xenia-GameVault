@@ -35,6 +35,7 @@
 // that could not be typed in, and the game (Bakugan Battle Brawlers, the player's name) waited forever.
 namespace UWP {
 void ShowKeyboard();
+void HideKeyboard();
 void SetUIOpen(bool is_open);
 }  // namespace UWP
 #endif
@@ -253,7 +254,10 @@ void MessageBoxDialog::OnDraw(ImGuiIO& io) {
 
 KeyboardInputDialog::~KeyboardInputDialog() {
 #if XE_PLATFORM_WINRT
-  if (has_opened_) UWP::SetUIOpen(false);
+  if (has_opened_) {
+    UWP::SetUIOpen(false);
+    UWP::HideKeyboard();
+  }
 #endif
 }
 

@@ -7,6 +7,7 @@
 
 namespace UWP {
 void ShowKeyboard();
+void HideKeyboard();
 void HandleCharacter(uint32_t keycode);
 // Queues a key event by Windows virtual key code.
 void HandleKey(uint32_t virtual_key, bool is_down);
