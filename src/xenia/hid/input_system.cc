@@ -138,6 +138,10 @@ void InputSystem::UpdateUsedSlot(InputDriver* driver, uint8_t slot,
   }
 }
 
+namespace {
+bool GvPressPadPresent();
+}
+
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
   SCOPE_profile_cpu_f("hid");
@@ -163,6 +167,17 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
       MergeCapabilities(out_caps, caps);
     }
     connected = true;
+  }
+  if (!connected && user_index == 0 && (flags & X_INPUT_FLAG::X_INPUT_FLAG_GAMEPAD) && GvPressPadPresent()) {
+    std::memset(out_caps, 0, sizeof(X_INPUT_CAPABILITIES));
+    out_caps->type = X_INPUT_DEVTYPE::XINPUT_DEVTYPE_GAMEPAD;
+    out_caps->sub_type = X_INPUT_DEVSUBTYPE::XINPUT_DEVSUBTYPE_GAMEPAD;
+    out_caps->gamepad.buttons = 0xF3FF;
+    out_caps->gamepad.left_trigger = out_caps->gamepad.right_trigger = 0xFF;
+    out_caps->gamepad.thumb_lx = out_caps->gamepad.thumb_ly = int16_t(0xFFC0);
+    out_caps->gamepad.thumb_rx = out_caps->gamepad.thumb_ry = int16_t(0xFFC0);
+    out_caps->vibration.left_motor_speed = out_caps->vibration.right_motor_speed = 0xFFFF;
+    return X_ERROR_SUCCESS;
   }
   return connected ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
@@ -206,7 +221,7 @@ struct GvPressStep {
 };
 std::mutex gv_press_mutex;
 std::vector<GvPressStep> gv_press_steps;
-std::chrono::steady_clock::time_point gv_press_start, gv_press_checked;
+std::chrono::steady_clock::time_point gv_press_start, gv_press_checked, gv_press_seen;
 uint32_t gv_press_packets = 0;
 
 bool GvPressParse(const std::string& text, std::vector<GvPressStep>& steps) {
@@ -303,6 +318,7 @@ bool GvPressApply(X_INPUT_STATE* state) {
       if (GvPressParse(text.str(), steps)) {
         gv_press_steps = std::move(steps);
         gv_press_start = now;
+        gv_press_seen = now;
         XELOGI("Game Vault: test presses: {} steps", gv_press_steps.size());
       }
     }
@@ -342,6 +358,19 @@ uint16_t GvPressButtonsNow() {
   X_INPUT_STATE pressed = {};
   return GvPressApply(&pressed) ? uint16_t(pressed.gamepad.buttons) : uint16_t(0);
 }
+
+// Game Vault: while a test is pressing (a press list in the last 2 minutes), player 1 reads as a plugged-in gamepad.
+// Some games (Disney Infinity 1.0) ask whether a controller is there every frame and only then read its buttons, so
+// with no controller on at the console the presses never reached them.
+namespace {
+bool GvPressPadPresent() {
+  X_INPUT_STATE pressed = {};
+  if (GvPressApply(&pressed)) return true;
+  std::lock_guard<std::mutex> lock(gv_press_mutex);
+  return gv_press_seen.time_since_epoch().count() != 0 &&
+         std::chrono::steady_clock::now() - gv_press_seen < std::chrono::minutes(2);
+}
+}  // namespace
 
 X_RESULT InputSystem::GetState(uint32_t user_index, uint32_t flags,
                                X_INPUT_STATE* out_state, bool ui_active) {
@@ -417,6 +446,11 @@ X_RESULT InputSystem::GetStateForUI(uint32_t user_index, uint32_t flags,
       if (GvPressApply(&pressed)) {
         *out_state = pressed;
         return X_ERROR_SUCCESS;  // test presses with no controller in the slot
+      }
+      if (GvPressPadPresent()) {   // between presses the test pad is still plugged in, at rest
+        std::memset(out_state, 0, sizeof(X_INPUT_STATE));
+        out_state->packet_number = gv_press_packets;
+        return X_ERROR_SUCCESS;
       }
     }
   }

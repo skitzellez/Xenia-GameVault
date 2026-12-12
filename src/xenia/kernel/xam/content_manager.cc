@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/filesystem.h"
@@ -624,8 +625,18 @@ X_RESULT ContentManager::CreatePackage(const uint64_t xuid,
     return X_ERROR_ALREADY_EXISTS;
   }
 
-  if (xe::filesystem::CreateFolder(package_path)) {
-    return X_ERROR_ACCESS_DENIED;
+  if (std::error_code ec = xe::filesystem::CreateFolder(package_path)) {
+    // Game Vault: say where and why, so a save that can't be made is found from the player's log. A USB drive
+    // waking up failed the first save of Disney Infinity 1.0 once (the game then calls the save "corrupted"), the
+    // next try worked: one more try after a moment.
+    XELOGW("Game Vault: saves: the folder for '{}' can't be made: {} ({}): {}; trying again", data.file_name(),
+           xe::path_to_utf8(package_path), ec.value(), ec.message());
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    ec = xe::filesystem::CreateFolder(package_path);
+    if (ec) {
+      XELOGW("Game Vault: saves: again not made ({}): {}", ec.value(), ec.message());
+      return X_ERROR_ACCESS_DENIED;
+    }
   }
   return X_ERROR_SUCCESS;
 }
@@ -651,6 +662,7 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name,
   GvStep gv_s2{"Create:mount"};
   auto package = ResolvePackage(root_name, xuid, data);
   if (!package) {
+    XELOGW("Game Vault: saves: '{}' was made but can't be mounted as '{}:'", data.file_name(), root_name);
     return X_ERROR_ACCESS_DENIED;
   }
 

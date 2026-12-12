@@ -851,6 +851,13 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
      "[GPU]\nreadback_resolve = \"fast\"\nreadback_memexport = true\ngv_invalidate_pages = 8\ngpu_allow_invalid_upload_range = true\n"
      "[D3D12]\ngv_readback_memexport_mode = 2\ngv_decompress_cubes = true\n"
      "[Storage]\nstorage_request_timing = false\n"},
+    // Disney Infinity (1.0), same engine: after the title screen only the "move your spark" hint, the 3D all black.
+    // 2.0's read-backs draw it (console check 2026-12-12 on the Series X: the spark intro, the garden and the gate,
+    // 30 fps once its shaders are built).
+    {"4256081E",
+     "[GPU]\nreadback_resolve = \"fast\"\nreadback_memexport = true\ngv_invalidate_pages = 8\ngpu_allow_invalid_upload_range = true\n"
+     "[D3D12]\ngv_readback_memexport_mode = 2\ngv_decompress_cubes = true\n"
+     "[Storage]\nstorage_request_timing = false\n"},
     // The Orange Box (Half-Life 2, Episodes One and Two, Portal, Team Fortress 2): every text garbled or dots. The
     // Source engine draws its letters, resolves them and reads them back at once; "fast" hands it the previous
     // frame's copy (xenia-canary game-compatibility issue 235). Console check 2026-11-02: all text readable, 30 fps.

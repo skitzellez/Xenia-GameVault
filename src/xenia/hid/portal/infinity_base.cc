@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -474,15 +475,32 @@ static void GvFigureFileCheck(InfinityBase& base) {
     std::getline(in, text);
   }
   std::filesystem::remove(file, ec);
-  while (!text.empty() && (text.back() == '' || text.back() == ' ')) text.pop_back();
+  while (!text.empty() && (text.back() == '\r' || text.back() == ' ')) text.pop_back();
   int player = 1;
   if (text.size() >= 2 && text[text.size() - 2] == ' ' && (text.back() == '1' || text.back() == '2')) {
     player = text.back() - '0';
     text.resize(text.size() - 2);
   }
-  auto files = base.ListFigureFiles();
   std::filesystem::path pick;
+  // "make:<number>|<series>|<name>": the figure is made first (as the pause menu's Make does), then placed
+  if (text.rfind("make:", 0) == 0) {
+    std::string rest = text.substr(5), error;
+    size_t b1 = rest.find('|'), b2 = b1 == std::string::npos ? b1 : rest.find('|', b1 + 1);
+    if (b2 == std::string::npos) {
+      XELOGW("Game Vault: gv_figure.txt: '{}' is not make:<number>|<series>|<name>", text);
+      return;
+    }
+    const uint32_t id = uint32_t(std::strtoul(rest.c_str(), nullptr, 10));
+    const int series = std::atoi(rest.c_str() + b1 + 1);
+    pick = base.CreateFigure(id, series, rest.substr(b2 + 1), error);
+    if (pick.empty()) {
+      XELOGW("Game Vault: gv_figure.txt: {} not made: {}", id, error);
+      return;
+    }
+  }
+  auto files = base.ListFigureFiles();
   for (const auto& f : files) {
+    if (!pick.empty()) break;
     if (text.empty() || xe::path_to_utf8(f.filename()) == text) {
       pick = f;
       break;
