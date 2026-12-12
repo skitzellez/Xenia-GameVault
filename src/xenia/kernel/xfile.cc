@@ -46,6 +46,13 @@ void SpartanIoEnd(XFile* file, uint32_t ticket, bool write, X_STATUS result, con
                      xe::spartan::NowUs());
 }
 
+// The write's ticket on the worker running it, for WriteInternal's stages (IoInFlight::stage)
+thread_local uint32_t t_gv_write_ticket = 0;
+
+void GvWriteStage(uint8_t stage, uint32_t lock_owner = 0) {
+  if (t_gv_write_ticket) xe::spartan::IoStage(t_gv_write_ticket, stage, lock_owner);
+}
+
 }  // namespace
 
 XFile::XFile(KernelState* kernel_state, vfs::File* file, bool synchronous,
@@ -488,8 +495,12 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length,
       SpartanIoBegin(this, true, byte_offset, buffer_length, spartan_start);
   X_STATUS result = X_STATUS_SUCCESS;
   RunSynchronousIo([&]() {
+    const uint32_t outer = t_gv_write_ticket;
+    t_gv_write_ticket = spartan_ticket;
+    GvWriteStage(1);
     result = WriteInternal(buffer_guest_address, buffer_length, byte_offset,
                            out_bytes_written, apc_context, notify_completion);
+    t_gv_write_ticket = outer;
   });
   SpartanIoEnd(this, spartan_ticket, true, result, out_bytes_written,
                spartan_start, xe::spartan::NowUs());
@@ -512,6 +523,11 @@ X_STATUS XFile::WriteInternal(uint32_t buffer_guest_address,
         memory()->LookupHeap(buffer_guest_address + buffer_length - 1) ==
             buffer_heap) {
       auto buffer_physical_heap = static_cast<xe::PhysicalHeap*>(buffer_heap);
+#if XE_PLATFORM_WIN32
+      GvWriteStage(2, uint32_t(xe::global_critical_region::mutex().owner()));
+#else
+      GvWriteStage(2);
+#endif
       buffer_physical_heap->TriggerCallbacks(
           xe::global_critical_region::AcquireDirect(), buffer_guest_address,
           buffer_length, false, true);
@@ -520,7 +536,9 @@ X_STATUS XFile::WriteInternal(uint32_t buffer_guest_address,
     }
   }
 
+  GvWriteStage(3);
   std::lock_guard<std::mutex> lock(file_lock_);
+  GvWriteStage(4);
   if (byte_offset == uint64_t(-1)) {
     // Write from current position.
     byte_offset = position_.load();

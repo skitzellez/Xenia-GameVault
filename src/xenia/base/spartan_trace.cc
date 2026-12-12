@@ -84,6 +84,8 @@ uint32_t IoBegin(uint32_t thread_id, bool write, std::string_view file, const ch
       slot.bytes = bytes;
       slot.medium = medium;
       slot.file.assign(file);
+      slot.stage = 0;
+      slot.lock_owner = 0;
       return i + 1;
     }
   }
@@ -101,6 +103,16 @@ void IoEnd(uint32_t ticket, bool write, std::string_view file, const char* mediu
   }
   Add(io.window, write, file, medium, done_bytes, io_us, drive_wait_us);
   Add(io.session, write, file, medium, done_bytes, io_us, drive_wait_us);
+}
+
+void IoStage(uint32_t ticket, uint8_t stage, uint32_t lock_owner) {
+  if (!ticket || ticket > kIoSlots) return;
+  IoState& io = Io();
+  std::lock_guard<std::mutex> lock(io.lock);
+  if (io.used[ticket - 1]) {
+    io.slots[ticket - 1].stage = stage;
+    io.slots[ticket - 1].lock_owner = lock_owner;
+  }
 }
 
 std::vector<IoInFlight> IoRunning() {

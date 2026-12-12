@@ -216,6 +216,11 @@ struct IoInFlight {
   uint64_t start_us = 0, offset = 0, bytes = 0;
   const char* medium = "";
   std::string file;
+  // Game Vault 12-12 (Minecraft / Halo 3 saves that never finish: "writing 'savegame.dat' for 5135241 ms"): where a
+  // write is. 0 waiting for an I/O worker, 1 on the worker, 2 waiting for the global lock (held by host thread
+  // lock_owner), 3 waiting for the file's own lock, 4 inside the Windows write.
+  uint8_t stage = 0;
+  uint32_t lock_owner = 0;
 };
 struct IoStats {
   uint64_t reads = 0, read_bytes = 0, read_us = 0, slow_reads = 0;  // slow: 100 ms or more
@@ -234,6 +239,7 @@ uint32_t IoBegin(uint32_t thread_id, bool write, std::string_view file, const ch
 void IoEnd(uint32_t ticket, bool write, std::string_view file, const char* medium, uint64_t done_bytes,
            uint64_t start_us, uint64_t io_done_us, uint64_t end_us);
 std::vector<IoInFlight> IoRunning();
+void IoStage(uint32_t ticket, uint8_t stage, uint32_t lock_owner = 0);
 // Totals since the last call (window) and since the start (session).
 IoStats IoTakeWindow();
 IoStats IoSession();

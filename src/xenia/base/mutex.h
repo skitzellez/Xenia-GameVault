@@ -40,6 +40,8 @@ class alignas(4096) xe_global_mutex {
   void unlock();
   bool try_lock();
   bool is_held_by_current_thread() const;
+  // Game Vault: the host thread holding it, 0 when free (a racy read, for freeze reports only)
+  DWORD owner() const { return owner_thread_; }
 };
 using global_mutex_type = xe_global_mutex;
 

@@ -171,6 +171,22 @@ uint64_t BuildersCpuUs() {
 
 uint64_t Since(uint64_t now, uint64_t then) { return now >= then ? now - then : 0; }
 
+// A host thread id as the report knows it: an emulated CPU's thread, the GPU thread, or just its number
+std::string HostThreadLabel(uint32_t tid) {
+#if XE_PLATFORM_WIN32
+  for (int i = 0; i < kGpuSlot; ++i) {
+    if (void* h = xe::spartan::cpu_thread_handle[i].load(std::memory_order_relaxed)) {
+      if (GetThreadId(HANDLE(h)) == tid) return fmt::format("emulated CPU{}'s thread", i);
+    }
+  }
+  if (void* h = xe::spartan::gpu_thread_handle.load(std::memory_order_relaxed)) {
+    if (GetThreadId(HANDLE(h)) == tid) return "the GPU thread";
+  }
+  if (tid == GetCurrentThreadId()) return "the watchdog";
+#endif
+  return fmt::format("host thread {}", tid);
+}
+
 std::string IoText(const xe::spartan::IoInFlight& io, uint64_t now) {
   std::string who = io.thread_id ? xe::spartan::ThreadName(io.thread_id) : std::string();
   if (who.empty()) {
@@ -178,8 +194,21 @@ std::string IoText(const xe::spartan::IoInFlight& io, uint64_t now) {
   } else {
     who = fmt::format("'{}'", who);
   }
-  return fmt::format("{} '{}' for {} ms so far ({} KB at {:X}, {}), {}", io.write ? "writing" : "reading", io.file,
-                     Since(now, io.start_us) / 1000, (io.bytes + 1023) / 1024, io.offset, io.medium, who);
+  std::string where;
+  if (io.write) {
+    switch (io.stage) {
+      case 0: where = "; waiting for an I/O worker"; break;
+      case 1: where = "; on an I/O worker"; break;
+      case 2:
+        where = io.lock_owner ? fmt::format("; waiting for the global lock (held by {})", HostThreadLabel(io.lock_owner))
+                              : std::string("; waiting for the global lock");
+        break;
+      case 3: where = "; waiting for the file's own lock"; break;
+      default: where = "; inside the Windows write"; break;
+    }
+  }
+  return fmt::format("{} '{}' for {} ms so far ({} KB at {:X}, {}), {}{}", io.write ? "writing" : "reading", io.file,
+                     Since(now, io.start_us) / 1000, (io.bytes + 1023) / 1024, io.offset, io.medium, who, where);
 }
 
 uint64_t NextReportSecond(uint64_t after) {
