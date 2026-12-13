@@ -329,5 +329,19 @@ bool MakeEmptyFile(const std::filesystem::path& path, std::string& why) {
   return true;
 }
 
+bool DriveSpace(const std::filesystem::path& path, uint64_t& free_bytes, uint64_t& total_bytes, std::string& how,
+                int skip) {
+  std::error_code ec;
+  const auto s = std::filesystem::space(path, ec);
+  if (ec) {
+    how = ec.message();
+    return false;
+  }
+  free_bytes = s.available;
+  total_bytes = s.capacity;
+  how = "space";
+  return true;
+}
+
 }  // namespace filesystem
 }  // namespace xe

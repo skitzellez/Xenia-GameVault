@@ -175,6 +175,33 @@ bool MakeEmptyFile(const std::filesystem::path& path, std::string& why) {
   return true;
 }
 
+bool DriveSpace(const std::filesystem::path& path, uint64_t& free_bytes, uint64_t& total_bytes, std::string& how,
+                int skip) {
+  std::error_code ec;
+  const auto s = (skip & 1) ? std::filesystem::space_info{} : std::filesystem::space(path, ec);
+  if (skip & 1) ec = std::make_error_code(std::errc::operation_not_permitted);
+  if (!ec) {
+    free_bytes = s.available;
+    total_bytes = s.capacity;
+    how = "space";
+    return true;
+  }
+  how = fmt::format("space: {}", ec.message());
+  // The drive's top folder ("E:\"): some drives answer there and not for a folder on them.
+  if (!(skip & 2) && path.has_root_name()) {
+    const std::wstring root = path.root_name().wstring() + L"\\";
+    ULARGE_INTEGER avail{}, total{}, free_all{};
+    if (GetDiskFreeSpaceExW(root.c_str(), &avail, &total, &free_all)) {
+      free_bytes = avail.QuadPart;
+      total_bytes = total.QuadPart;
+      how = "drive top folder";
+      return true;
+    }
+    how += fmt::format("; top folder error {}", GetLastError());
+  }
+  return false;
+}
+
 std::error_code MakeFoldersFromApp(const std::filesystem::path& path) {
   std::wstring p = path.wstring();
   for (auto& c : p) {

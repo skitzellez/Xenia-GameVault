@@ -771,8 +771,11 @@ static void GvUseDrivePackages(Emulator* emulator) {
     }
   }
   if (!moves.empty()) {
-    const auto space = std::filesystem::space(root, ec);
-    if (ec || space.available < bytes + (256ull << 20)) {
+    uint64_t drive_free = 0, drive_total = 0;
+    std::string space_how;
+    const bool space_known = xe::filesystem::DriveSpace(root, drive_free, drive_total, space_how);
+    if (!space_known) XELOGW("Game Vault: games drive space unknown ({})", space_how);
+    if (!space_known || drive_free < bytes + (256ull << 20)) {
       XELOGW("Game Vault: no room on the games drive for the {} MB of title updates and DLC on the console; they stay there",
              bytes >> 20);
       return;

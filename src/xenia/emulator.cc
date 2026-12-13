@@ -1294,8 +1294,16 @@ X_STATUS Emulator::InstallContentPackage(
     }
   }
 
-  const auto disk_space = std::filesystem::space(install_root);
-  if (disk_space.available < installation_info.content_size_.load() * 1.1f) {
+  // Game Vault: the throwing std::filesystem::space stopped every add-on install on games drives that refuse it
+  // ("failed space: Access is denied"). Unknown space: go ahead (a full drive still fails while copying).
+  uint64_t disk_free = 0, disk_total = 0;
+  std::string space_how;
+  if (!xe::filesystem::DriveSpace(install_root, disk_free, disk_total, space_how)) {
+    XELOGW("Game Vault: add-on install: space unknown for {} ({}), installing anyway",
+           xe::path_to_utf8(install_root), space_how);
+    disk_free = UINT64_MAX;
+  }
+  if (disk_free < installation_info.content_size_.load() * 1.1f) {
     std::lock_guard<std::mutex> lock(*installation_info.mutex_);
     installation_info.installation_state_ = InstallState::failed;
     installation_info.installation_error_message_ = "Insufficient disk space!";

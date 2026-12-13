@@ -302,6 +302,8 @@ class ContentManager {
 
   uint64_t GetContentTotalSpace() const;
   uint64_t GetContentFreeSpace() const;
+  // Game Vault: both numbers for the save drive, with a fixed answer when the drive will not say.
+  void GvSaveDriveSpace(uint64_t& free_bytes, uint64_t& total_bytes) const;
 
   // Game Vault: where a package of this title and type goes for every profile.
   std::filesystem::path SharedPackageRoot(const uint32_t title_id,

@@ -72,6 +72,12 @@ std::uintmax_t RemoveAll(const std::filesystem::path& path, std::error_code& ec)
 void Rename(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
 // An empty file (replacing one that is there, read-only too) through the FromApp call; |why| says what was found.
 bool MakeEmptyFile(const std::filesystem::path& path, std::string& why);
+// Free and total bytes of the drive |path| is on. std::filesystem::space is refused on the games drive of some
+// consoles (Access is denied), so on Windows the drive's top folder (like E:) is asked too (the Windows storage
+// service was tried: refused inside Xenia, 80070005). False when both failed; |how| says which way answered, or why
+// none did. |skip| (testing): 1 = not std::filesystem::space, 2 = not the top folder.
+bool DriveSpace(const std::filesystem::path& path, uint64_t& free_bytes, uint64_t& total_bytes, std::string& how,
+                int skip = 0);
 
 // Creates an empty file at the given path, overwriting if it exists.
 bool CreateEmptyFile(const std::filesystem::path& path);

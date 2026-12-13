@@ -12,6 +12,8 @@
 #include <chrono>
 
 #include <algorithm>
+#include <atomic>
+#include <fstream>
 #include <cstring>
 #include <thread>
 
@@ -1052,36 +1054,72 @@ void ContentManager::CloseOpenedFilesFromContent(
   }
 }
 
-uint64_t ContentManager::GetContentTotalSpace() const {
-  std::error_code ec;
-  // Game Vault: the drive the saves go to (the games drive once they were moved there)
-  const auto drive_stats = std::filesystem::space(
+// Game Vault: free and total bytes of the drive the saves go to (the games drive once they were moved there).
+// When no way of asking answers (the games drive of some consoles refuses it: "Access is denied"), games are told
+// a fixed amount instead of 0, which made them say "not enough space" with a nearly empty drive (2026-12-13).
+// Both numbers stay under 2 GB so a game that reads only 32 bits, signed or not, still sees room.
+static constexpr uint64_t kGvUnknownFreeBytes = 0x70000000ull;   // 1792 MB
+static constexpr uint64_t kGvUnknownTotalBytes = 0x7FF00000ull;  // 2047 MB
+
+void ContentManager::GvSaveDriveSpace(uint64_t& free_bytes, uint64_t& total_bytes) const {
+  const std::filesystem::path root =
       kernel_state_ && kernel_state_->emulator()
           ? kernel_state_->emulator()->content_root_for(XContentType::kSavedGame)
-          : root_path_,
-      ec);
-  if (ec) {
-    XELOGW("{}: {} (:08X)", __func__, ec.message(), ec.value());
-    return 0;
+          : root_path_;
+  static std::atomic<int> logged{0};  // 1 = answered, 2 = not answered: each logged once per run
+  // Testing: gv_test_space.txt in LocalState. A line "fail" acts as if the drive would not say; any other line is a
+  // folder that each way of asking is tried on once, with the answers logged.
+  static const bool test_fail = []() {
+    std::ifstream file(xe::filesystem::GetUserFolder() / "gv_test_space.txt");
+    bool fail = false;
+    for (std::string line; std::getline(file, line);) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      if (line.empty()) continue;
+      if (line == "fail") {
+        fail = true;
+        continue;
+      }
+      for (const int skip : {2, 1}) {
+        uint64_t f = 0, t = 0;
+        std::string h;
+        const bool ok = xe::filesystem::DriveSpace(xe::to_path(line), f, t, h, skip);
+        XELOGI("Game Vault: space test {} way {}: {} ({} MB free of {} MB)", line, skip, ok ? "ANSWERED" : "refused", f >> 20,
+               t >> 20);
+        if (!ok) XELOGI("Game Vault: space test {} way {}: {}", line, skip, h);
+      }
+    }
+    return fail;
+  }();
+  // A drive that would not say once is not asked again this run: games ask often, and the answer does not change.
+  static std::atomic<bool> unknown{false};
+  std::string how;
+  if (!test_fail && !unknown && xe::filesystem::DriveSpace(root, free_bytes, total_bytes, how)) {
+    if (how != "space" && logged.exchange(1) != 1) {
+      XELOGI("Game Vault: save drive space from the {}: {} MB free of {} MB", how, free_bytes >> 20,
+             total_bytes >> 20);
+    }
+    return;
   }
+  if (test_fail) how = "test: gv_test_space.txt says fail";
+  unknown = true;
+  free_bytes = kGvUnknownFreeBytes;
+  total_bytes = kGvUnknownTotalBytes;
+  if (logged.exchange(2) != 2) {
+    XELOGW("Game Vault: save drive space unknown for {} ({}); games are told {} MB free", xe::path_to_utf8(root),
+           how, kGvUnknownFreeBytes >> 20);
+  }
+}
 
-  return drive_stats.capacity;
+uint64_t ContentManager::GetContentTotalSpace() const {
+  uint64_t free_bytes = 0, total_bytes = 0;
+  GvSaveDriveSpace(free_bytes, total_bytes);
+  return total_bytes;
 }
 
 uint64_t ContentManager::GetContentFreeSpace() const {
-  std::error_code ec;
-  // Game Vault: the drive the saves go to (the games drive once they were moved there)
-  const auto drive_stats = std::filesystem::space(
-      kernel_state_ && kernel_state_->emulator()
-          ? kernel_state_->emulator()->content_root_for(XContentType::kSavedGame)
-          : root_path_,
-      ec);
-  if (ec) {
-    XELOGW("{}: {} (:08X)", __func__, ec.message(), ec.value());
-    return 0;
-  }
-
-  return drive_stats.free;
+  uint64_t free_bytes = 0, total_bytes = 0;
+  GvSaveDriveSpace(free_bytes, total_bytes);
+  return free_bytes;
 }
 
 bool ContentManager::UpdateSpaData(vfs::Entry* spa_file_update) {
