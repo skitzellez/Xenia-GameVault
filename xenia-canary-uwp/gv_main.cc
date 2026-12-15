@@ -34,6 +34,7 @@
 #include "xenia/base/platform_win.h"
 
 #include <psapi.h>
+#include <winrt/Windows.System.h>
 
 #include "xenia/apu/nop/nop_audio_system.h"
 #include "xenia/apu/xaudio2/xaudio2_audio_system.h"
@@ -132,6 +133,7 @@ DEFINE_transient_path(target, "",
                       "General");
 
 namespace xe {
+extern std::function<uint64_t()> gv_app_memory_mb;   // emulator.cc: app memory in the teardown lines
 namespace gpu {
 namespace d3d12 {
 void GameVaultTakeSubmitStats(uint64_t out[9]);
@@ -2620,6 +2622,9 @@ bool GameVaultXeniaApp::OnInitialize() {
   gv_state_leave = [this]() {
     app_context().CallInUIThread([this]() { UWP::ReturnToFrontend(imgui_drawer_.get()); });
   };
+  xe::gv_app_memory_mb = []() -> uint64_t {
+    return winrt::Windows::System::MemoryManager::AppMemoryUsage() >> 20;
+  };
   if (cvars::gv_savestate_test) {
     // Test only: save and load states on a word in a file (no controller).
     XELOGI("Game Vault: save state test trigger is on");
@@ -2636,6 +2641,7 @@ bool GameVaultXeniaApp::OnInitialize() {
         if (!emulator_ || !emulator_->is_title_open()) continue;
         if (word == "save" || word == "load") GvStateAction(emulator_.get(), word == "save", "test file");
         if (word == "giveup") GvStateGiveUp();   // the way out after a broken load, tried without one
+        if (word == "restart") RestartTitle("test file");   // the in-process restart a game makes itself
       }
     }).detach();
   }

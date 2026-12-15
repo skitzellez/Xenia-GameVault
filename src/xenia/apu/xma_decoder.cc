@@ -103,7 +103,16 @@ bool SpartanTimedWork(XmaContext& context) {
 XmaDecoder::XmaDecoder(cpu::Processor* processor)
     : memory_(processor->memory()), processor_(processor) {}
 
-XmaDecoder::~XmaDecoder() = default;
+XmaDecoder::~XmaDecoder() {
+  // ~AudioSystem calls Shutdown first, which stops the worker. Should it still run, leave the contexts to it.
+  if (worker_thread_) {
+    return;
+  }
+  for (XmaContext*& context : contexts_) {
+    delete context;   // frees the context's FFmpeg decoder (about 610 KB each)
+    context = nullptr;
+  }
+}
 
 void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
   if (!cvars::ffmpeg_verbose && level > AV_LOG_WARNING) {
