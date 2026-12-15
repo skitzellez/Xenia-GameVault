@@ -47,7 +47,9 @@ DEFINE_bool(use_fast_dot_product, true,
             "single, about three times faster but differing from the console "
             "in about 3% of results.",
             "CPU");
-UPDATE_from_bool(use_fast_dot_product, 2026, 11, 19, 8, false);
+// Game Vault: our players' configs were written on 2026-11-27 with false (the old,
+// fast code); with this exact code false is about 3x slower, so they move over.
+UPDATE_from_bool(use_fast_dot_product, 2026, 12, 14, 20, false);
 
 DEFINE_bool(inline_loadclock, false,
             "Directly read cached guest clock without calling the LoadClock "
