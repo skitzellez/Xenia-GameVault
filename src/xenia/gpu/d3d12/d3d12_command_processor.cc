@@ -211,8 +211,26 @@ namespace shaders {
 // and who made the GPU thread wait for the GPU. Logged every 30 s (gv_main.cc).
 namespace gv_timing {
 constexpr uint32_t kSlots = 16;         // submissions in flight
-constexpr uint32_t kMaxPerSlot = 8192;  // draws and copies per submission
+constexpr uint32_t kMaxPerSlot = 32768;  // timed steps per submission
 constexpr uint64_t kCopyKey = 0xC0C0C0C0C0C0C0C0ull;
+// The steps of a draw before the draw itself: render target setup (moves
+// between render targets, clears), texture loads, vertex data uploads, and the
+// barriers right before the draw.
+constexpr uint64_t kRtKey = 0xA0A0A0A0A0A0A0A0ull;
+constexpr uint64_t kTexKey = 0xA1A1A1A1A1A1A1A1ull;
+constexpr uint64_t kVtxKey = 0xA2A2A2A2A2A2A2A2ull;
+constexpr uint64_t kBarrierKey = 0xA3A3A3A3A3A3A3A3ull;
+constexpr uint64_t kXferKey = 0xA4A4A4A4A4A4A4A4ull;
+inline const char* StageName(uint64_t vs) {
+  switch (vs) {
+    case kRtKey: return "render target setup";
+    case kTexKey: return "texture loads";
+    case kVtxKey: return "vertex uploads";
+    case kBarrierKey: return "barriers before draws";
+    case kXferKey: return "render target moves (inside setup)";
+    default: return nullptr;
+  }
+}
 // A whole submission, first command to last: everything the GPU ran for it,
 // also what is not a draw or a copy (texture loads, render target moves).
 constexpr uint64_t kSubmissionKey = 0x5B5B5B5B5B5B5B5Bull;
@@ -346,7 +364,11 @@ void Harvest(uint64_t completed_submission) {
         auto& sum = sums[slot.keys[i]];
         sum.first += ns;
         ++sum.second;
-        (slot.keys[i].vs == kCopyKey ? copy_ns : draw_ns) += ns;
+        if (slot.keys[i].vs == kCopyKey) {
+          copy_ns += ns;
+        } else if (!StageName(slot.keys[i].vs)) {
+          draw_ns += ns;
+        }
       }
       if (hi > lo) busy_ns += uint64_t(double(hi - lo) * ns_per_tick);
       D3D12_RANGE written = {};
@@ -368,7 +390,47 @@ extern std::atomic<uint64_t> gv_present_count, gv_present_ns;
 namespace gpu {
 namespace d3d12 {
 
+// Render target moves (d3d12_render_target_cache.cc): updates that moved
+// anything, pieces moved, and render target binding changes.
+extern std::atomic<uint64_t> gv_rt_updates, gv_rt_moving_updates, gv_rt_moves,
+    gv_rt_binds;
+extern std::mutex gv_rt_kinds_mutex;
+extern std::map<std::string, std::pair<uint64_t, uint64_t>> gv_rt_kinds;
+uint32_t GvTimingBegin(const ui::d3d12::D3D12Provider& provider,
+                       DeferredCommandList& list, uint64_t key) {
+  return cvars::gv_gpu_timing ? gv_timing::Begin(provider, list, {key, 0})
+                              : UINT32_MAX;
+}
+void GvTimingEnd(DeferredCommandList& list, uint32_t handle) {
+  gv_timing::End(list, handle);
+}
+uint64_t GvXferKey() { return gv_timing::kXferKey; }
+
 void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
+  if (cvars::gv_gpu_timing) {
+    const uint64_t updates = gv_rt_updates.exchange(0),
+                   moving = gv_rt_moving_updates.exchange(0),
+                   moves = gv_rt_moves.exchange(0),
+                   binds = gv_rt_binds.exchange(0);
+    lines->push_back(fmt::format(
+        "Game Vault GPU time: render targets: {:.0f} updates/s, {:.0f} with "
+        "moves ({:.0f} pieces/s), {:.0f} binding changes/s",
+        updates / secs, moving / secs, moves / secs, binds / secs));
+    std::vector<std::pair<uint64_t, std::string>> kinds;
+    {
+      std::lock_guard<std::mutex> lock(gv_rt_kinds_mutex);
+      for (auto& [name, v] : gv_rt_kinds) {
+        kinds.emplace_back(v.first, fmt::format("{} ({:.0f} tiles each)", name,
+                                                double(v.second) / v.first));
+      }
+      gv_rt_kinds.clear();
+    }
+    std::sort(kinds.rbegin(), kinds.rend());
+    for (size_t i = 0; i < kinds.size() && i < 12; ++i) {
+      lines->push_back(fmt::format("Game Vault GPU time: move {:.0f}/s {}",
+                                   kinds[i].first / secs, kinds[i].second));
+    }
+  }
   {
     const uint64_t presents = ui::d3d12::gv_present_count.exchange(0);
     const uint64_t present_ns = ui::d3d12::gv_present_ns.exchange(0);
@@ -395,7 +457,11 @@ void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
     });
     for (size_t i = 0; i < top.size() && i < 15; ++i) {
       const auto& sum = gv_timing::sums[top[i].second];
-      if (top[i].second.vs == gv_timing::kCopyKey) {
+      if (const char* stage = gv_timing::StageName(top[i].second.vs)) {
+        lines->push_back(
+            fmt::format("Game Vault GPU time: {} {:5.1f}% ({:.0f}/s)", stage,
+                        pct(sum.first), sum.second / secs));
+      } else if (top[i].second.vs == gv_timing::kCopyKey) {
         lines->push_back(
             fmt::format("Game Vault GPU time: copies {:5.1f}% ({:.0f}/s)",
                         pct(sum.first), sum.second / secs));
@@ -3652,10 +3718,22 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 
   // Set up the render targets - this may perform dispatches and draws.
   xe::gv_perf::DrawStage(1, gv_t);
-  if (!render_target_cache_->Update(is_rasterization_done,
-                                    normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
-    return false;
+  {
+    const uint32_t gv_rt_timed =
+        cvars::gv_gpu_timing
+            ? gv_timing::Begin(GetD3D12Provider(), deferred_command_list_,
+                               {gv_timing::kRtKey, 0})
+            : UINT32_MAX;
+    const bool gv_rt_ok = render_target_cache_->Update(
+        is_rasterization_done, normalized_depth_control, normalized_color_mask,
+        *vertex_shader);
+    if (cvars::gv_gpu_timing) {
+      SubmitBarriers();  // their cost counts here
+    }
+    gv_timing::End(deferred_command_list_, gv_rt_timed);
+    if (!gv_rt_ok) {
+      return false;
+    }
   }
   if (gv_seq_left && render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
     GvSeqAdd("   " + render_target_cache_->GvDebugBoundText());
@@ -3761,7 +3839,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   xe::gv_perf::DrawStage(3, gv_t);
-  texture_cache_->RequestTextures(used_texture_mask);
+  {
+    const uint32_t gv_tex_timed =
+        cvars::gv_gpu_timing
+            ? gv_timing::Begin(GetD3D12Provider(), deferred_command_list_,
+                               {gv_timing::kTexKey, 0})
+            : UINT32_MAX;
+    texture_cache_->RequestTextures(used_texture_mask);
+    if (cvars::gv_gpu_timing) {
+      SubmitBarriers();  // their cost counts here
+    }
+    gv_timing::End(deferred_command_list_, gv_tex_timed);
+  }
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -3918,6 +4007,16 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       // critical region so we're not repeatedly re-acquiring it in requestrange
       auto shared_memory_request_range_hoisted =
           global_critical_region::Acquire();
+      const uint32_t gv_vtx_timed =
+          cvars::gv_gpu_timing
+              ? gv_timing::Begin(GetD3D12Provider(), deferred_command_list_,
+                                 {gv_timing::kVtxKey, 0})
+              : UINT32_MAX;
+      struct GvEnd {
+        DeferredCommandList& list;
+        uint32_t handle;
+        ~GvEnd() { gv_timing::End(list, handle); }
+      } gv_vtx_end{deferred_command_list_, gv_vtx_timed};
 
       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
         if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,

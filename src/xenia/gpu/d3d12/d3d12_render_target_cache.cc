@@ -8,6 +8,8 @@
  */
 
 #include "xenia/gpu/d3d12/d3d12_render_target_cache.h"
+#include <map>
+#include <mutex>
 
 #include <cstdint>
 #include <cstring>
@@ -32,6 +34,12 @@
 #include "xenia/ui/d3d12/d3d12_provider.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
 
+DECLARE_bool(gv_gpu_timing);
+DEFINE_bool(gv_force_stencil_ref, false,
+            "Game Vault testing: write stencil from the pixel shader in render "
+            "target moves although the driver does not say it can (one pass "
+            "instead of one per stencil bit).",
+            "D3D12");
 DEFINE_bool(
     native_stencil_value_output_d3d12_intel, false,
     "Allow stencil reference output usage on Direct3D 12 on Intel GPUs - not "
@@ -489,7 +497,8 @@ bool D3D12RenderTargetCache::Initialize() {
   // across different titles launched in one emulator instance.
   use_stencil_reference_output_ =
       cvars::native_stencil_value_output &&
-      provider.IsPSSpecifiedStencilReferenceSupported() &&
+      (provider.IsPSSpecifiedStencilReferenceSupported() ||
+       cvars::gv_force_stencil_ref) &&
       (provider.IsIntelArcGpu() ||
        cvars::native_stencil_value_output_d3d12_intel ||
        provider.GetAdapterVendorID() !=
@@ -1310,6 +1319,23 @@ void D3D12RenderTargetCache::BeginSubmission() {
   }
 }
 
+std::atomic<uint64_t> gv_rt_updates{0}, gv_rt_moving_updates{0},
+    gv_rt_moves{0}, gv_rt_binds{0};
+uint32_t GvTimingBegin(const ui::d3d12::D3D12Provider& provider,
+                       DeferredCommandList& list, uint64_t key);
+void GvTimingEnd(DeferredCommandList& list, uint32_t handle);
+uint64_t GvXferKey();
+// Kinds of moves: "<source> -> <destination>" with pieces and tiles.
+std::mutex gv_rt_kinds_mutex;
+std::map<std::string, std::pair<uint64_t, uint64_t>> gv_rt_kinds;
+static std::string GvRtName(bool present, uint32_t k) {
+  // RenderTargetKey: base 11 bits, pitch 8, MSAA 2, depth 1, format 4.
+  if (!present) return "none";
+  return fmt::format("{}{}@{} p{} {}x", (k >> 21) & 1 ? "D" : "C",
+                     (k >> 22) & 15, k & 2047, (k >> 11) & 255,
+                     1u << ((k >> 19) & 3));
+}
+
 bool D3D12RenderTargetCache::Update(
     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader) {
@@ -1322,9 +1348,39 @@ bool D3D12RenderTargetCache::Update(
     case Path::kHostRenderTargets: {
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
-      PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets,
-                                       last_update_transfers());
+      {
+        // Game Vault testing (gv_gpu_timing): how often render targets move.
+        size_t gv_moves = 0;
+        const std::vector<Transfer>* gv_transfers = last_update_transfers();
+        for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+          gv_moves += gv_transfers[i].size();
+        }
+        ++gv_rt_updates;
+        uint32_t gv_timed = UINT32_MAX;
+        if (gv_moves && cvars::gv_gpu_timing) {
+          std::lock_guard<std::mutex> lock(gv_rt_kinds_mutex);
+          for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+            for (const Transfer& t : gv_transfers[i]) {
+              auto& kind = gv_rt_kinds[GvRtName(t.source != nullptr, t.source ? t.source->key().key : 0) + " -> " +
+                                       GvRtName(depth_and_color_render_targets[i] != nullptr, depth_and_color_render_targets[i] ? depth_and_color_render_targets[i]->key().key : 0) +
+                                       (t.host_depth_source ? " +hostdepth" : "")];
+              ++kind.first;
+              kind.second += t.end_tiles - t.start_tiles;
+            }
+          }
+        }
+        if (gv_moves) {
+          ++gv_rt_moving_updates;
+          gv_rt_moves += gv_moves;
+          gv_timed = GvTimingBegin(command_processor_.GetD3D12Provider(),
+                                   command_processor_.GetDeferredCommandList(),
+                                   GvXferKey());
+        }
+        PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                         depth_and_color_render_targets,
+                                         gv_transfers);
+        GvTimingEnd(command_processor_.GetDeferredCommandList(), gv_timed);
+      }
       SetCommandListRenderTargets(depth_and_color_render_targets);
     } break;
     case Path::kPixelShaderInterlock: {
@@ -5692,6 +5748,7 @@ void D3D12RenderTargetCache::SetCommandListRenderTargets(
       auto& d3d12_rt = *static_cast<const D3D12RenderTarget*>(render_target);
       rtv_handles[rtv_count++] = d3d12_rt.descriptor_draw().GetHandle();
     }
+    ++gv_rt_binds;
     command_processor_.GetDeferredCommandList().D3DOMSetRenderTargets(
         rtv_count, rtv_handles, false,
         depth_and_color_render_targets[0] ? &dsv_handle : nullptr);
