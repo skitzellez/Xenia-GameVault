@@ -182,6 +182,17 @@ void* X64Emitter::Emplace(const EmitFunctionInfo& func_info,
 bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   Xbyak::Label epilog_label;
   epilog_label_ = &epilog_label;
+  fused_to_single_ = nullptr;
+  function_has_stackpoint_ = false;
+  for (const hir::Block* block = builder->first_block();
+       block && !function_has_stackpoint_; block = block->next) {
+    for (const Instr* i = block->instr_head; i; i = i->next) {
+      if (MakesCall(i)) {
+        function_has_stackpoint_ = true;
+        break;
+      }
+    }
+  }
 
   // Calculate stack size. We need to align things to their natural sizes.
   // This could be much better (sort by type/etc).
@@ -689,9 +700,13 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
     }
   }
 
-  auto fn = thread_state->processor()->ResolveFunction(
-      static_cast<uint32_t>(target_address));
-  assert_not_null(fn);
+  uint32_t address = static_cast<uint32_t>(target_address);
+  auto fn =
+      thread_state->processor()->ResolveCallTarget(guest_context, &address);
+  if (!fn) {
+    XELOGE("No guest code at {:08X} for a call", address);
+    return 0;
+  }
   auto x64_fn = static_cast<X64Function*>(fn);
   uint64_t addr = reinterpret_cast<uint64_t>(x64_fn->machine_code());
 
@@ -845,30 +860,18 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
     }
   }
   const uint64_t sweep_count = guest_context->processor->code_sweep_count();
-  auto function = guest_context->processor->ResolveFunction(
-      static_cast<uint32_t>(target_address));
-  bool redirected = false;
-  if (!function || !function->is_guest()) {
-    // The guest can handle the fetch fault and continue the call elsewhere.
-    if (auto hook = guest_context->processor->code_fault_hook()) {
-      if (const uint32_t resume_address =
-              hook(guest_context, static_cast<uint32_t>(target_address))) {
-        target_address = resume_address;
-        function = guest_context->processor->ResolveFunction(resume_address);
-        redirected = true;
-      }
-    }
-  }
-  if (!function || !function->is_guest()) {
-    XELOGE("No guest code at {:08X} for a dynamic call",
-           static_cast<uint32_t>(target_address));
+  uint32_t address = static_cast<uint32_t>(target_address);
+  auto function =
+      guest_context->processor->ResolveCallTarget(guest_context, &address);
+  if (!function) {
+    XELOGE("No guest code at {:08X} for a dynamic call", address);
     return 0;
   }
   const uint64_t host_address = reinterpret_cast<uint64_t>(
       static_cast<X64Function*>(function)->machine_code());
   // A redirect isn't cached, since the checks above were for the original
   // target.
-  if (redirected) {
+  if (address != static_cast<uint32_t>(target_address)) {
     return host_address;
   }
   auto backend = static_cast<X64Backend*>(guest_context->processor->backend());
@@ -1017,23 +1020,50 @@ static void EmitDynamicCallLookup(X64Emitter& e, bool tail,
   e.L(done);
 }
 
-bool X64Emitter::TryInlinePPCGprLrSaveRestore(const hir::Instr* instr,
-                                              const GuestFunction* function) {
+bool X64Emitter::InlinesPPCGprLrSaveRestore(
+    const hir::Instr* instr, const GuestFunction* function) const {
   if (!function->IsSaverest() ||
       function->SaverestType() != SaveRestoreType::GPR) {
     return false;
   }
-
   const unsigned first_gpr = function->SaverestIndex();
   if (first_gpr < 14 || first_gpr > 31) {
     return false;
   }
-
   const bool is_tail_call = (instr->flags & hir::CALL_TAIL) != 0;
-  if ((function->IsSave() && is_tail_call) ||
-      (function->IsRestore() && !is_tail_call)) {
+  return !((function->IsSave() && is_tail_call) ||
+           (function->IsRestore() && !is_tail_call));
+}
+
+bool X64Emitter::MakesCall(const hir::Instr* instr) const {
+  switch (instr->opcode->num) {
+    case hir::OPCODE_CALL:
+      return !InlinesPPCGprLrSaveRestore(
+          instr, static_cast<const GuestFunction*>(instr->src1.symbol));
+    case hir::OPCODE_CALL_TRUE:
+      return !InlinesPPCGprLrSaveRestore(
+          instr, static_cast<const GuestFunction*>(instr->src2.symbol));
+    case hir::OPCODE_CALL_INDIRECT:
+    case hir::OPCODE_CALL_INDIRECT_TRUE:
+    // Host code can run guest code, which unwinds into this frame.
+    case hir::OPCODE_CALL_EXTERN:
+    case hir::OPCODE_TRAP:
+    case hir::OPCODE_TRAP_TRUE:
+    case hir::OPCODE_DEBUG_BREAK:
+    case hir::OPCODE_DEBUG_BREAK_TRUE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool X64Emitter::TryInlinePPCGprLrSaveRestore(const hir::Instr* instr,
+                                              const GuestFunction* function) {
+  if (!InlinesPPCGprLrSaveRestore(instr, function)) {
     return false;
   }
+
+  const unsigned first_gpr = function->SaverestIndex();
 
   // Standard PPC helper layout:
   //   std/ld rN, -((33 - N) * 8)(r1), N = first_gpr..31
@@ -1248,6 +1278,22 @@ void X64Emitter::CallIndirect(const hir::Instr* instr,
           });
       jae(resolve_natively, T_NEAR);
     }
+    // Without dynamic code, a target the table doesn't cover goes to the
+    // resolve thunk, since its slot would be read from whatever the host maps
+    // there. Returns, the most common sites, are left to RedirectUncoveredCall.
+    Xbyak::Label table_slot;
+    Xbyak::Label slot_ready;
+    const bool check_range = !processor()->dynamic_code_enabled() &&
+                             !(instr->flags & hir::CALL_POSSIBLE_RETURN);
+    if (check_range) {
+      mov(eax, edx);
+      sub(eax, code_cache_->indirection_guest_base());
+      cmp(eax, code_cache_->indirection_guest_size());
+      jb(table_slot, T_SHORT);
+      mov(rax, reinterpret_cast<uint64_t>(backend()->resolve_function_thunk()));
+      jmp(slot_ready, code_cache_->encoded_indirection() ? T_NEAR : T_SHORT);
+      L(table_slot);
+    }
     if (!code_cache_->encoded_indirection()) {
       // Fast path: table mapped at host VA == guest addr; slot holds raw
       // 32-bit host target.
@@ -1274,6 +1320,9 @@ void X64Emitter::CallIndirect(const hir::Instr* instr,
       mov(rax, qword[r8 + rax * 8]);
 
       L(indirection_ready);
+    }
+    if (check_range) {
+      L(slot_ready);
     }
     if (target_ready) {
       L(*target_ready);
@@ -1689,39 +1738,95 @@ static constinit const vec128_t xmm_consts[] = {
     vec128s(15),
     /*XMMXOPDwordShiftMask*/
     vec128i(31),
-    /*XMMVSRShlByteshuf*/
-    v128_setr_bytes(13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 0x80),
-    // XMMVSRMask
-    vec128b(1),
-    // XMMExp2Poly, 2^f on [0,1), max relative error 7.7e-08
-    vec128f(0.9999999266823865f),
-    vec128f(0.6931530239113992f),
-    vec128f(0.24015381838022493f),
-    vec128f(0.055826172900559086f),
-    vec128f(0.008989127362479102f),
-    vec128f(0.0018777841277241077f),
-    // XMMLog2Poly, log2(1+u) on [0,1], max absolute error 1.85e-06
-    vec128f(1.8456866772102942e-06f),
-    vec128f(1.4424953159391898f),
-    vec128f(-0.7177910762015521f),
-    vec128f(0.4565216600899004f),
-    vec128f(-0.2765407398023532f),
-    vec128f(0.12100223739860312f),
-    vec128f(-0.025691088797142478f),
-    // XMMEstScale
-    vec128f(2048.0f),
-    // XMMEstUnscale
-    vec128f(1.0f / 2048.0f),
-    // XMMExp2Max
-    vec128f(128.0f),
-    // XMMExp2Min
-    vec128f(-126.0f),
+    // XMMShiftBitsPowers: 2^count by count
+    v128_setr_bytes(1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0),
+    // XMMShiftBitsInversePowers: 2^(7 - count) by count
+    v128_setr_bytes(128, 64, 32, 16, 8, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0),
+    // XMMShlBitsEvenWindows: guest byte 2k high, 2k + 1 low, in word k. Also
+    // vsr's odd windows.
+    v128_setr_bytes(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13),
+    // XMMShlBitsOddWindows: guest byte 2k + 1 high, 2k + 2 low
+    v128_setr_bytes(1, 2, 7, 0, 5, 6, 11, 4, 9, 10, 15, 8, 13, 14, 0x80, 12),
+    // XMMShrBitsEvenWindows: guest byte 2k - 1 high, 2k low
+    v128_setr_bytes(3, 0x80, 1, 2, 7, 0, 5, 6, 11, 4, 9, 10, 15, 8, 13, 14),
+    // XMMShiftBitsEvenCounts: guest byte 2k in word k, zero-extended
+    v128_setr_bytes(3, 0x80, 1, 0x80, 7, 0x80, 5, 0x80, 11, 0x80, 9, 0x80, 15,
+                    0x80, 13, 0x80),
+    // XMMShiftBitsOddCounts: guest byte 2k + 1 in word k, zero-extended
+    v128_setr_bytes(2, 0x80, 0, 0x80, 6, 0x80, 4, 0x80, 10, 0x80, 8, 0x80, 14,
+                    0x80, 12, 0x80),
+    // XMMShiftBitsHighBytes
+    vec128s(0xFF00),
     // XMMQuietBit
     vec128i(0x00400000u),
-    // XMMFloatNegInf
-    vec128i(0xFF800000u),
-    // XMMMantissaMask
-    vec128i(0x007FFFFFu),
+    // XMMDoubleToSingleTruncateMask
+    vec128q(0xFFFFFFFFE0000000ull),
+    // XMMSingleRangeBias: takes a double's bits without the sign, shifted up
+    // by one, from 2^-149 up to the smallest signed value
+    vec128q(0x12C0000000000000ull),
+    // XMMSingleRangeLimit: the last of them below 2^128
+    vec128q(0xA29FFFFFFFFFFFFFull),
+    // XMMVmsumInverseGridBase: 1023 + 28 + 254, the biased exponent of the
+    // inverse grid plus the exponent sum
+    vec128i(1305),
+    // XMMVmsumGridSum: the grid's and the inverse grid's exponent fields add
+    // up to 2046
+    vec128q(2046ull << 52),
+    // XMMVmsum3Adjust and XMMVmsum4Adjust: -s * k and -s, for s the majority
+    // sign and k the number of products of the other sign, by the number of
+    // negative products
+    vec128q(0x8000000000000000ull, 0xBFF0000000000000ull),  // -0, -1
+    vec128q(0xBFF0000000000000ull, 0xBFF0000000000000ull),  // -1, -1
+    vec128q(0x3FF0000000000000ull, 0x3FF0000000000000ull),  // 1, 1
+    vec128q(0x8000000000000000ull, 0x3FF0000000000000ull),  // -0, 1
+    vec128q(0x8000000000000000ull, 0xBFF0000000000000ull),  // -0, -1
+    vec128q(0xBFF0000000000000ull, 0xBFF0000000000000ull),  // -1, -1
+    vec128q(0xC000000000000000ull, 0xBFF0000000000000ull),  // -2, -1
+    vec128q(0x3FF0000000000000ull, 0x3FF0000000000000ull),  // 1, 1
+    vec128q(0x8000000000000000ull, 0x3FF0000000000000ull),  // -0, 1
+    // XMMVRefpStepMask
+    vec128i(0x1FF),
+    // XMMVRefpSlopeMask
+    vec128i(0xFFFF),
+    // XMMVRefpMantissaMask
+    vec128i(0x7FFFFF),
+    // XMMVRefpExponentBias: 253 << 23
+    vec128i(0x7E800000),
+    // XMMVRefpLargeLimit: above it, the result is too small and flushes
+    vec128i(0x7E7FFFFF),
+    // XMMVRefpSmallestNormal
+    vec128i(0x00800000),
+    // XMMEstimateIndexMask: the 11 bits that index the vlogefp and vexptefp
+    // tables
+    vec128i(0x7FF),
+    // XMMEstimateExponentMask
+    vec128i(0xFF),
+    // XMMVLogeExponentBias
+    vec128i(127),
+    // XMMVLogeScale: the result is in 2048ths
+    vec128f(1.0f / 2048.0f),
+    // XMMVLogeZeroResult: -infinity
+    vec128i(0xFF800000),
+    // XMMVExpteShiftBase: the mantissa shifts right by this minus the
+    // exponent, for 15 fraction bits
+    vec128i(135),
+    // XMMVExpteExponentBias: 127, less the table's implicit bit
+    vec128i(126),
+    // XMMVExpteSmallestExponent: below it, the result flushes to zero
+    vec128i(static_cast<uint32_t>(-126)),
+    // XMMVExpteLargestInputExponent: above it (from 128 up), the result is
+    // infinity, or zero for a negative input
+    vec128i(133),
+    // XMMVRefpTable: base >> 9 in the upper half, slope in the lower, for the
+    // segments of ppc_estimates.cc's kReciprocalBase and kReciprocalSlope
+    v128_setr_words(0x7FFC03E1, 0x7C1C03A7, 0x78750371, 0x75040340),
+    v128_setr_words(0x71C40313, 0x6EB102EA, 0x6BC802C4, 0x690402A0),
+    v128_setr_words(0x6664027F, 0x63E50261, 0x61840245, 0x5F40022A),
+    v128_setr_words(0x5D160212, 0x5B0401FB, 0x590A01E5, 0x572501D1),
+    v128_setr_words(0x555401BE, 0x539601AC, 0x51EB019B, 0x504F018B),
+    v128_setr_words(0x4EC4017C, 0x4D48016E, 0x4BD7015B, 0x4A7C015B),
+    v128_setr_words(0x49220143, 0x47DF0143, 0x469C012D, 0x456F012D),
+    v128_setr_words(0x4442011A, 0x4328011A, 0x420E0108, 0x41060106),
     // XMMVRsqrteTableStart
     v128_setr_words(0x568B4FD, 0x4F3AF97, 0x48DAAA5, 0x435A618),
     v128_setr_words(0x3E7A1E4, 0x3A29DFE, 0x3659A5C, 0x32E96F8),
@@ -2040,8 +2145,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, const vec128_t& v) {
       return;
     }
 
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     MovMem64(rsp + kStashOffset, v.low);
     MovMem64(rsp + kStashOffset + 8, v.high);
     vmovdqa(dest, ptr[rsp + kStashOffset]);
@@ -2068,8 +2171,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, float v) {
         return;
       }
     }
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     mov(eax, x.i);
     vmovd(dest, eax);
   }
@@ -2095,8 +2196,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, double v) {
         return;
       }
     }
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     mov(rax, x.i);
     vmovq(dest, rax);
   }
@@ -2462,7 +2561,8 @@ void X64Emitter::HandleStackpointOverflowError(ppc::PPCContext* context) {
 }
 
 void X64Emitter::PushStackpoint() {
-  if (!cvars::enable_host_guest_stack_synchronization) {
+  if (!cvars::enable_host_guest_stack_synchronization ||
+      !function_has_stackpoint_) {
     return;
   }
   // push the current host and guest stack pointers
@@ -2553,7 +2653,8 @@ void X64Emitter::EmitDropCallingFrame() {
 }
 
 void X64Emitter::PopStackpoint() {
-  if (!cvars::enable_host_guest_stack_synchronization) {
+  if (!cvars::enable_host_guest_stack_synchronization ||
+      !function_has_stackpoint_) {
     return;
   }
   // todo: maybe verify that rsp and r1 == the stackpoint?

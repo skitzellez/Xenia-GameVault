@@ -46,6 +46,11 @@ class X64CodeCache;
 typedef void* (*HostToGuestThunk)(void* target, void* arg0, void* arg1);
 typedef void* (*GuestToHostThunk)(void* target, void* arg0, void* arg1);
 typedef void (*ResolveFunctionThunk)();
+// Host entry to a stwcx. helper, returns 1 if the store landed. The value is
+// guest endian.
+typedef uint32_t (*ReservedStoreThunk)(uint32_t guest_address,
+                                       ppc::PPCContext* context, uint64_t value,
+                                       void* host_address);
 
 /*
     place guest trampolines in the memory range that the HV normally occupies.
@@ -64,11 +69,8 @@ static constexpr uint32_t MAX_GUEST_TRAMPOLINES =
 // https://codalogic.com/blog/2022/12/06/Exploring-PowerPCs-read-modify-write-operations
 // Xenon reservation granule is one 128 byte cache line.
 static constexpr uint32_t RESERVE_GRANULE_SHIFT = 7;
-// A generation counter per granule, hashed. stwcx. makes it odd while it
-// stores, then moves it on to the next even value to kill other threads'
-// reservations. Colliding granules only cost a spurious failure. Other stwcx.
-// on the granule fail while it's odd, so a thread suspended or terminated
-// mid-store holds them off until it resumes.
+// A generation counter per granule, hashed. stwcx. bumps its granule to kill
+// other threads' reservations. Colliding granules only cost a spurious failure.
 static constexpr uint32_t RESERVE_NUM_ENTRIES = 1u << 20;
 static constexpr uint32_t RESERVE_ENTRY_MASK = RESERVE_NUM_ENTRIES - 1;
 
@@ -97,8 +99,6 @@ enum : uint32_t {
   kX64BackendHasReserveBit = 1,
   kX64BackendNJMOn =
       2,  // non-java mode bit is currently set. for use in software fp routines
-  kX64BackendNonIEEEMode =
-      3,  // non-ieee mode is currently enabled for scalar fpu.
   kX64BackendMXCSRDazBit =
       4,  // when the mode bit says vmx, the loaded mxcsr is mxcsr_vmx_daz
 };
@@ -179,7 +179,7 @@ constexpr unsigned int DEFAULT_VMX_MXCSR =
     0x0040 | (_MM_MASK_MASK);  // default rounding mode for vmx
 
 constexpr unsigned int DEFAULT_FPU_MXCSR = 0x1F80;
-extern const uint32_t mxcsr_table[8];
+extern const uint32_t mxcsr_table[4];
 class X64Backend : public Backend {
  public:
   static constexpr uint32_t kForceReturnAddress = 0x9FFF0000u;
@@ -214,12 +214,6 @@ class X64Backend : public Backend {
   std::unique_ptr<GuestFunction> CreateGuestFunction(Module* module,
                                                      uint32_t address) override;
 
-  uint64_t CalculateNextHostInstruction(ThreadDebugInfo* thread_info,
-                                        uint64_t current_pc) override;
-
-  void InstallBreakpoint(Breakpoint* breakpoint) override;
-  void InstallBreakpoint(Breakpoint* breakpoint, Function* fn) override;
-  void UninstallBreakpoint(Breakpoint* breakpoint) override;
   virtual void InitializeBackendContext(void* ctx) override;
   virtual void DeinitializeBackendContext(void* ctx) override;
   virtual void PrepareForReentry(void* ctx) override;
@@ -232,6 +226,8 @@ class X64Backend : public Backend {
     return reinterpret_cast<X64BackendContext*>(
         reinterpret_cast<intptr_t>(ctx) - sizeof(X64BackendContext));
   }
+  // lwarx found the granule claimed, refreshes the generation it took.
+  static uint64_t AwaitReservation(void* raw_context, uint64_t guest_address);
   virtual uint32_t CreateGuestTrampoline(GuestTrampolineProc proc,
                                          void* userdata1, void* userdata2,
                                          bool long_term) override;
@@ -272,8 +268,8 @@ class X64Backend : public Backend {
  private:
   static bool ExceptionCallbackThunk(Exception* ex, void* data);
   bool ExceptionCallback(Exception* ex);
-
-  uintptr_t capstone_handle_ = 0;
+  bool RedirectUncoveredCall(Exception* ex);
+  static uint64_t ReleaseFaultingReservedStore(void* data, Exception* ex);
 
   // Every live guest context, so code the guest overwrites can be forgotten on
   // the threads that cached it rather than only on the one that wrote it.
@@ -293,6 +289,9 @@ class X64Backend : public Backend {
   void* try_acquire_reservation_helper_ = nullptr;
   void* reserved_store_32_helper = nullptr;
   void* reserved_store_64_helper = nullptr;
+  ReservedStoreThunk reserved_store_32_thunk_ = nullptr;
+  ReservedStoreThunk reserved_store_64_thunk_ = nullptr;
+  ReservedStoreFaultSite reserved_store_fault_sites_[2] = {};
   void* vrsqrtefp_vector_helper = nullptr;
   void* vrsqrtefp_scalar_helper = nullptr;
   void* frsqrtefp_helper = nullptr;

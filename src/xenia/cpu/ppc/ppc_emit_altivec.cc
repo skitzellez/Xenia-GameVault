@@ -31,8 +31,12 @@ Value* CalculateEA_0(PPCHIRBuilder& f, uint32_t ra, uint32_t rb);
 // Sets VSCR[SAT] if any lane of saturated is nonzero. SAT stays set until
 // mtvscr clears it. It's kept in vscr_sat, which mfvscr merges into the low
 // bit of VSCR, so a saturating instruction only ORs one byte. DID_SATURATE is
-// whether any lane is nonzero (a vptest on x64; ARM64 returns 0 for now).
+// whether any lane is nonzero (vptest on x64, umaxv on ARM64). Without an
+// mfvscr to read it SAT isn't set, and the dead lane checks go.
 static void SetSatIfAny(PPCHIRBuilder& f, Value* saturated) {
+  if (!f.vscr_sat_observable()) {
+    return;
+  }
   f.StoreSAT(f.Or(f.LoadSAT(), f.DidSaturate(saturated)));
 }
 
@@ -86,49 +90,6 @@ static void StoreSatForConvert(PPCHIRBuilder& f, Value* v, Value* input,
                          ? f.VectorCompareSGE(lowest_v, input, FLOAT32_TYPE)
                          : f.VectorCompareSGT(lowest_v, input, FLOAT32_TYPE);
   SetSatIfAny(f, f.Or(too_large, too_small));
-}
-
-// VSCR[SAT] after vpkd3d128: an element outside the range of its field
-// saturates, even one the mask doesn't write. The fields hold 3.0 + k * 2^-22,
-// so the bounds are those floats, and lanes the format has no field for get
-// infinite ones. A NaN packs as the field's minimum without setting SAT, and
-// the compares are false for it. The half float formats never set it.
-static void StoreSatForPackD3D(PPCHIRBuilder& f, Value* input, uint32_t type) {
-  struct Bounds {
-    uint32_t low[4];
-    uint32_t high[4];
-  };
-  static const Bounds kBounds[] = {
-      // D3DCOLOR: 0 to 255
-      {{0x40400000, 0x40400000, 0x40400000, 0x40400000},
-       {0x404000FF, 0x404000FF, 0x404000FF, 0x404000FF}},
-      // SHORT_2: -32767 to 32767 in x and y
-      {{0x403F8001, 0x403F8001, 0xFF800000, 0xFF800000},
-       {0x40407FFF, 0x40407FFF, 0x7F800000, 0x7F800000}},
-      // UINT_2101010: -511 to 511 in x, y and z, 0 to 3 in w
-      {{0x403FFE01, 0x403FFE01, 0x403FFE01, 0x40400000},
-       {0x404001FF, 0x404001FF, 0x404001FF, 0x40400003}},
-      // FLOAT16_2
-      {{0}, {0}},
-      // SHORT_4: -32767 to 32767
-      {{0x403F8001, 0x403F8001, 0x403F8001, 0x403F8001},
-       {0x40407FFF, 0x40407FFF, 0x40407FFF, 0x40407FFF}},
-      // FLOAT16_4
-      {{0}, {0}},
-      // ULONG_4202020: -524287 to 524287 in x, y and z, 0 to 15 in w
-      {{0x40380001, 0x40380001, 0x40380001, 0x40400000},
-       {0x4047FFFF, 0x4047FFFF, 0x4047FFFF, 0x4040000F}},
-  };
-  if (type == 3 || type == 5 || type > 6) {
-    return;
-  }
-  const Bounds& bounds = kBounds[type];
-  Value* low = f.LoadConstantVec128(
-      vec128i(bounds.low[0], bounds.low[1], bounds.low[2], bounds.low[3]));
-  Value* high = f.LoadConstantVec128(
-      vec128i(bounds.high[0], bounds.high[1], bounds.high[2], bounds.high[3]));
-  SetSatIfAny(f, f.Or(f.VectorCompareSGT(low, input, FLOAT32_TYPE),
-                      f.VectorCompareSGT(input, high, FLOAT32_TYPE)));
 }
 
 // Most of this file comes from:
@@ -1482,50 +1443,12 @@ int InstrEmit_vsel128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vsel_(f, VX128_VD128, VX128_VA128, VX128_VB128, VX128_VD128);
 }
 // vsl and vsr shift each byte by the low 3 bits of its own byte of VB, taking
-// bits from the byte next to it. The books leave counts that differ undefined,
-// and this is what the console does with them, but code always splats the
-// count, so only counts that differ take the byte shifts. The neighbour's bits
-// move by 8 - count: by 1, then by 7 - count, the low 3 bits of ~count, which
-// are all a byte shift reads of its count.
-static int InstrEmit_vsl_vsr_(PPCHIRBuilder& f, const InstrData& i, bool left) {
-  Label* mixed = f.NewLabel();
-  Label* end = f.NewLabel();
-  Value* vb = f.LoadVR(i.VX.VB);
-  Value* differing =
-      f.And(f.Xor(vb, f.Splat(f.Extract(vb, 15, INT8_TYPE), VEC128_TYPE)),
-            f.LoadConstantVec128(vec128b(0b111)));
-  f.BranchFalse(f.IsFalse(differing), mixed);
-
-  Value* va = f.LoadVR(i.VX.VA);
-  Value* count = f.And(f.Extract(f.LoadVR(i.VX.VB), 15, INT8_TYPE),
-                       f.LoadConstantInt8(0b111));
-  f.StoreVR(i.VX.VD, left ? f.Shl(va, count) : f.Shr(va, count));
-  f.Branch(end);
-
-  f.MarkLabel(mixed);
-  va = f.LoadVR(i.VX.VA);
-  vb = f.LoadVR(i.VX.VB);
-  Value* one = f.LoadConstantVec128(vec128b(1));
-  Value* v;
-  if (left) {
-    Value* next = f.Permute(f.LoadVectorShl(f.LoadConstantInt8(1)), va,
-                            f.LoadZeroVec128(), INT8_TYPE);
-    v = f.Or(
-        f.VectorShl(va, vb, INT8_TYPE),
-        f.VectorShr(f.VectorShr(next, one, INT8_TYPE), f.Not(vb), INT8_TYPE));
-  } else {
-    Value* previous = f.Permute(f.LoadVectorShr(f.LoadConstantInt8(1)),
-                                f.LoadZeroVec128(), va, INT8_TYPE);
-    v = f.Or(f.VectorShr(va, vb, INT8_TYPE),
-             f.VectorShl(f.VectorShl(previous, one, INT8_TYPE), f.Not(vb),
-                         INT8_TYPE));
-  }
-  f.StoreVR(i.VX.VD, v);
-  f.MarkLabel(end);
-  return 0;
-}
+// bits from the byte next to it. The books leave counts that differ
+// undefined. Code nearly always splats the count, and the backends check for
+// that.
 int InstrEmit_vsl(PPCHIRBuilder& f, const InstrData& i) {
-  return InstrEmit_vsl_vsr_(f, i, true);
+  f.StoreVR(i.VX.VD, f.VectorShlBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
+  return 0;
 }
 
 int InstrEmit_vslb(PPCHIRBuilder& f, const InstrData& i) {
@@ -1651,8 +1574,10 @@ int InstrEmit_vsplth(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vspltw_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD.xyzw) <- (VB.uimm)
-  Value* w = f.Extract(f.LoadVR(vb), uimm & 0x3, INT32_TYPE);
-  Value* v = f.Splat(w, VEC128_TYPE);
+  // One vpshufd, instead of extracting the word to a GPR and splatting it
+  uint32_t word = uimm & 0x3;
+  Value* v = f.Swizzle(f.LoadVR(vb), INT32_TYPE,
+                       MakeSwizzleMask(word, word, word, word));
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1715,7 +1640,8 @@ int InstrEmit_vspltisw128(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_vsr(PPCHIRBuilder& f, const InstrData& i) {
-  return InstrEmit_vsl_vsr_(f, i, false);
+  f.StoreVR(i.VX.VD, f.VectorShrBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
+  return 0;
 }
 
 int InstrEmit_vsrab(PPCHIRBuilder& f, const InstrData& i) {
@@ -2219,23 +2145,23 @@ int InstrEmit_vpkd3d128(PPCHIRBuilder& f, const InstrData& i) {
   uint32_t type = i.VX128_4.IMM >> 2;
   uint32_t pack = i.VX128_4.IMM & 0x3;
   uint32_t shift = i.VX128_4.z;
+  const uint32_t sat = f.vscr_sat_observable() ? PACK_TYPE_SET_SAT : 0;
   Value* v = f.LoadVR(vb);
-  StoreSatForPackD3D(f, v, type);
   switch (type) {
     case 0:  // VPACK_D3DCOLOR
-      v = f.Pack(v, PACK_TYPE_D3DCOLOR);
+      v = f.Pack(v, PACK_TYPE_D3DCOLOR | sat);
       break;
     case 1:  // VPACK_NORMSHORT2
-      v = f.Pack(v, PACK_TYPE_SHORT_2);
+      v = f.Pack(v, PACK_TYPE_SHORT_2 | sat);
       break;
     case 2:  // VPACK_NORMPACKED32 2_10_10_10 w_z_y_x
-      v = f.Pack(v, PACK_TYPE_UINT_2101010);
+      v = f.Pack(v, PACK_TYPE_UINT_2101010 | sat);
       break;
     case 3:  // VPACK_FLOAT16_2 DXGI_FORMAT_R16G16_FLOAT
       v = f.Pack(v, PACK_TYPE_FLOAT16_2);
       break;
     case 4:  // VPACK_NORMSHORT4
-      v = f.Pack(v, PACK_TYPE_SHORT_4);
+      v = f.Pack(v, PACK_TYPE_SHORT_4 | sat);
       break;
     case 5:  // VPACK_FLOAT16_4 DXGI_FORMAT_R16G16B16A16_FLOAT
       v = f.Pack(v, PACK_TYPE_FLOAT16_4);
@@ -2243,7 +2169,7 @@ int InstrEmit_vpkd3d128(PPCHIRBuilder& f, const InstrData& i) {
     case 6:  // VPACK_NORMPACKED64 4_20_20_20 w_z_y_x
       // Used in 54540829 and other installments in the series, pretty rarely in
       // general.
-      v = f.Pack(v, PACK_TYPE_ULONG_4202020);
+      v = f.Pack(v, PACK_TYPE_ULONG_4202020 | sat);
       break;
     default:
       assert_unhandled_case(type);

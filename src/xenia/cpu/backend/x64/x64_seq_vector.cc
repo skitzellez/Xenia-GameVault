@@ -19,6 +19,7 @@
 #include "third_party/half/include/half.hpp"
 #include "xenia/base/cvar.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 
 DEFINE_bool(xop_rotates, false, "rotate via xop", "x64");
 
@@ -689,7 +690,6 @@ struct VECTOR_ADD
           switch (part_type) {
             case INT8_TYPE:
               if (saturate) {
-                // TODO(benvanik): trace DID_SATURATE
                 if (is_unsigned) {
                   e.vpaddusb(dest, src1, src2);
                 } else {
@@ -701,7 +701,6 @@ struct VECTOR_ADD
               break;
             case INT16_TYPE:
               if (saturate) {
-                // TODO(benvanik): trace DID_SATURATE
                 if (is_unsigned) {
                   e.vpaddusw(dest, src1, src2);
                 } else {
@@ -808,7 +807,6 @@ struct VECTOR_SUB
           switch (part_type) {
             case INT8_TYPE:
               if (saturate) {
-                // TODO(benvanik): trace DID_SATURATE
                 if (is_unsigned) {
                   e.vpsubusb(dest, src1, src2);
                 } else {
@@ -820,7 +818,6 @@ struct VECTOR_SUB
               break;
             case INT16_TYPE:
               if (saturate) {
-                // TODO(benvanik): trace DID_SATURATE
                 if (is_unsigned) {
                   e.vpsubusw(dest, src1, src2);
                 } else {
@@ -968,8 +965,6 @@ struct VECTOR_SHL_V128
   }
 
   static void EmitInt8(X64Emitter& e, const EmitArgType& i) {
-    // TODO(benvanik): native version (with shift magic).
-
     // gf2p8mulb's "x8 + x4 + x3 + x + 1"-polynomial-reduction only
     // applies when the multiplication overflows. Masking away any bits
     // that would have overflowed turns the polynomial-multiplication into
@@ -1641,6 +1636,118 @@ struct VECTOR_SHR_V128
 EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR, VECTOR_SHR_V128);
 
 // ============================================================================
+// OPCODE_VECTOR_SHL_BITS, OPCODE_VECTOR_SHR_BITS
+// ============================================================================
+// The whole vector shifted by count bits, for counts that agree: each word's
+// own shift ORed with the bits of the word next to it, as the guest bytes of a
+// word run from most to least significant. A shift by 32 gives 0.
+static void EmitShiftBitsUniform(X64Emitter& e, const Xmm& dest, const Xmm& src,
+                                 bool left, uint8_t count) {
+  if (!count) {
+    if (dest.getIdx() != src.getIdx()) {
+      e.vmovdqa(dest, src);
+    }
+    return;
+  }
+  if (left) {
+    e.vpsrldq(e.xmm1, src, 4);
+    e.vpslld(e.xmm0, src, count);
+    e.vpsrld(e.xmm1, e.xmm1, 32 - count);
+  } else {
+    e.vpslldq(e.xmm1, src, 4);
+    e.vpsrld(e.xmm0, src, count);
+    e.vpslld(e.xmm1, e.xmm1, 32 - count);
+  }
+  e.vpor(dest, e.xmm0, e.xmm1);
+}
+
+// Each byte by its own count. A byte and its neighbour make a 16-bit window,
+// the byte high, and the byte's result is the window's high byte after a left
+// shift: by the count for vsl, whose neighbour is the next byte, and for vsr,
+// whose neighbour is the previous one, by 8 - count, as 1 and then 7 - count.
+// The windows of the even and the odd guest bytes each fill eight words, and
+// vpmullw by a power of two does the shifts.
+template <typename ARGS>
+static void EmitShiftBitsPerByte(X64Emitter& e, const ARGS& i, bool left) {
+  // The windows first, as xmm0 and xmm1 take the powers
+  Xmm src = GetInputRegOrConstant(e, i.src1, e.xmm3);
+  e.vpshufb(
+      e.xmm2, src,
+      e.GetXmmConstPtr(left ? XMMShlBitsEvenWindows : XMMShrBitsEvenWindows));
+  e.vpshufb(
+      e.xmm3, src,
+      e.GetXmmConstPtr(left ? XMMShlBitsOddWindows : XMMShlBitsEvenWindows));
+  if (i.src2.is_constant) {
+    const vec128_t counts = i.src2.constant();
+    vec128_t even{}, odd{};
+    for (int k = 0; k < 8; ++k) {
+      const unsigned even_count = counts.u8[(2 * k) ^ 3] & 7;
+      const unsigned odd_count = counts.u8[(2 * k + 1) ^ 3] & 7;
+      even.u16[k] = uint16_t(1 << (left ? even_count : 7 - even_count));
+      odd.u16[k] = uint16_t(1 << (left ? odd_count : 7 - odd_count));
+    }
+    e.LoadConstantXmm(e.xmm0, even);
+    e.LoadConstantXmm(e.xmm1, odd);
+  } else {
+    e.vpand(e.xmm0, i.src2, e.GetXmmConstPtr(XMMXOPByteShiftMask));
+    e.vmovdqa(e.xmm1, e.GetXmmConstPtr(left ? XMMShiftBitsPowers
+                                            : XMMShiftBitsInversePowers));
+    e.vpshufb(e.xmm0, e.xmm1, e.xmm0);
+    e.vpshufb(e.xmm1, e.xmm0, e.GetXmmConstPtr(XMMShiftBitsOddCounts));
+    e.vpshufb(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMShiftBitsEvenCounts));
+  }
+  if (!left) {
+    e.vpsllw(e.xmm2, e.xmm2, 1);
+    e.vpsllw(e.xmm3, e.xmm3, 1);
+  }
+  e.vpmullw(e.xmm2, e.xmm2, e.xmm0);
+  e.vpmullw(e.xmm3, e.xmm3, e.xmm1);
+  // The even bytes' results to the low bytes, the odd ones' stay high
+  e.vpsrlw(e.xmm2, e.xmm2, 8);
+  e.vpand(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMShiftBitsHighBytes));
+  e.vpor(e.xmm2, e.xmm2, e.xmm3);
+  e.vpshufb(i.dest, e.xmm2, e.GetXmmConstPtr(XMMByteSwapMask));
+}
+
+// Counts known to agree take the whole-vector shift; the rest the per-byte
+// one, which is as fast for counts known only at run time.
+template <typename ARGS>
+static void EmitShiftBits(X64Emitter& e, const ARGS& i, bool left) {
+  if (i.src2.is_constant) {
+    const vec128_t counts = i.src2.constant();
+    const uint8_t count = counts.u8[0] & 7;
+    bool uniform = true;
+    for (int k = 1; k < 16; ++k) {
+      uniform &= (counts.u8[k] & 7) == count;
+    }
+    if (uniform) {
+      EmitShiftBitsUniform(e, i.dest, GetInputRegOrConstant(e, i.src1, e.xmm0),
+                           left, count);
+      return;
+    }
+  }
+  EmitShiftBitsPerByte(e, i, left);
+}
+
+struct VECTOR_SHL_BITS_V128
+    : Sequence<VECTOR_SHL_BITS_V128,
+               I<OPCODE_VECTOR_SHL_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, true);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL_BITS, VECTOR_SHL_BITS_V128);
+
+struct VECTOR_SHR_BITS_V128
+    : Sequence<VECTOR_SHR_BITS_V128,
+               I<OPCODE_VECTOR_SHR_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(X64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, false);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR_BITS, VECTOR_SHR_BITS_V128);
+
+// ============================================================================
 // OPCODE_VECTOR_SHA
 // ============================================================================
 struct VECTOR_SHA_V128
@@ -2245,8 +2352,6 @@ struct EXTRACT_I32
         vec128b(15, 14, 13, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     };
     if (i.src2.is_constant) {
-      // TODO(gibbed): add support to constant propagation pass for
-      // OPCODE_EXTRACT.
       Xmm src1;
       if (i.src1.is_constant) {
         src1 = e.xmm0;
@@ -2460,7 +2565,7 @@ struct PERMUTE_I32
     }
   }
 };
-// todo: use this on const src1
+// A constant control, swapped and masked when the code is emitted
 static vec128_t FixupConstantShuf8(vec128_t input) {
   for (uint32_t i = 0; i < 16; ++i) {
     input.u8[i] ^= 0x03;
@@ -2484,8 +2589,7 @@ struct PERMUTE_V128
       } else {
         // Control mask needs to be shuffled.
         if (i.src1.is_constant) {
-          e.LoadConstantXmm(e.xmm0, i.src1.constant());
-          e.vxorps(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMSwapWordMask));
+          e.LoadConstantXmm(e.xmm0, FixupConstantShuf8(i.src1.constant()));
         } else {
           e.vxorps(e.xmm0, i.src1, e.GetXmmConstPtr(XMMSwapWordMask));
         }
@@ -2504,7 +2608,9 @@ struct PERMUTE_V128
           return;
         }
 
-        e.vpand(e.xmm0, e.GetXmmConstPtr(XMMPermuteByteMask));
+        if (!i.src1.is_constant) {
+          e.vpand(e.xmm0, e.GetXmmConstPtr(XMMPermuteByteMask));
+        }
 
         if (i.src2.is_constant) {
           e.LoadConstantXmm(i.dest, i.src2.constant());
@@ -2520,13 +2626,11 @@ struct PERMUTE_V128
     } else {
       // General permute.
       // Control mask needs to be shuffled.
-      // TODO(benvanik): do constants here instead of in generated code.
       if (e.IsFeatureEnabled(kX64EmitAVX512Ortho | kX64EmitAVX512BW |
                              kX64EmitAVX512VBMI)) {
         Xmm table_idx = e.xmm0;
         if (i.src1.is_constant) {
-          e.LoadConstantXmm(table_idx, i.src1.constant());
-          e.vxorps(table_idx, table_idx, e.GetXmmConstPtr(XMMSwapWordMask));
+          e.LoadConstantXmm(table_idx, FixupConstantShuf8(i.src1.constant()));
         } else {
           e.vxorps(table_idx, i.src1, e.GetXmmConstPtr(XMMSwapWordMask));
         }
@@ -2844,6 +2948,61 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
         break;
     }
   }
+  // VSCR[SAT] is sticky, so saturating only ever stores 1.
+  static void EmitSetSat(X64Emitter& e) {
+    e.mov(e.byte[e.GetContextReg() + offsetof(ppc::PPCContext, vscr_sat)], 1);
+  }
+  // Clamps src to [low, high] into xmm3 and returns it. With
+  // PACK_TYPE_SET_SAT, a lane in lanes that the clamp moved sets VSCR[SAT],
+  // which a NaN never does. A pack tends to saturate always or never, so the
+  // store sits inline behind a branch the predictor learns. With blend_nan, a
+  // NaN lane packs as nan_min, else as low. src must stay intact until dest is
+  // written.
+  static Xmm EmitClamp(X64Emitter& e, const EmitArgType& i, const Xmm& src,
+                       XmmConst low, XmmConst high, uint32_t lanes,
+                       bool blend_nan, XmmConst nan_min) {
+    if (blend_nan) {
+      // MAXPS and MINPS return their second operand when either is a NaN, so
+      // a NaN in src comes through both.
+      e.vmovaps(e.xmm3, e.GetXmmConstPtr(low));
+      e.vmaxps(e.xmm3, e.xmm3, src);
+      e.vmovaps(e.xmm2, e.GetXmmConstPtr(high));
+      e.vminps(e.xmm3, e.xmm2, e.xmm3);
+    } else {
+      e.vmaxps(e.xmm3, src, e.GetXmmConstPtr(low));
+      e.vminps(e.xmm3, e.xmm3, e.GetXmmConstPtr(high));
+    }
+    if (i.instr->flags & PACK_TYPE_SET_SAT) {
+      if (i.src1.is_constant) {
+        const vec128_t& value = i.src1.constant();
+        const auto& bounds_low = *static_cast<const vec128_t*>(
+            e.backend()->LookupXMMConstantAddress(low));
+        const auto& bounds_high = *static_cast<const vec128_t*>(
+            e.backend()->LookupXMMConstantAddress(high));
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+          const float f = value.f32[lane];
+          if ((lanes & (1u << lane)) &&
+              (f < bounds_low.f32[lane] || f > bounds_high.f32[lane])) {
+            EmitSetSat(e);
+            break;
+          }
+        }
+      } else {
+        Xbyak::Label not_saturated;
+        e.vcmpneq_oqps(e.xmm2, e.xmm3, src);
+        e.vmovmskps(e.eax, e.xmm2);
+        e.test(e.al, lanes);
+        e.jz(not_saturated, e.T_SHORT);
+        EmitSetSat(e);
+        e.L(not_saturated);
+      }
+    }
+    if (blend_nan) {
+      // nan_min is at most low in every lane, so only a NaN changes.
+      e.vmaxps(e.xmm3, e.xmm3, e.GetXmmConstPtr(nan_min));
+    }
+    return e.xmm3;
+  }
   static void EmitD3DCOLOR(X64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->IsConstantZero());
     Xmm src;
@@ -2857,88 +3016,38 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     // are valid - max before min to pack NaN as zero (5454082B is heavily
     // affected by the order - packs 0xFFFFFFFF in matrix code to get a 0
     // constant).
-    e.vmaxps(i.dest, src, e.GetXmmConstPtr(XMM3333));
-    e.vminps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackD3DCOLORSat));
+    Xmm clamped = EmitClamp(e, i, src, XMM3333, XMMPackD3DCOLORSat, 0b1111,
+                            false, XMM3333);
     // Extract bytes.
     // RGBA (XYZW) -> ARGB (WXYZ)
     // w = ((src1.uw & 0xFF) << 24) | ((src1.ux & 0xFF) << 16) |
     //     ((src1.uy & 0xFF) << 8) | (src1.uz & 0xFF)
-    e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMPackD3DCOLOR));
-  }
-  static __m128i EmulateFLOAT16_2(void*, __m128 src1) {
-    alignas(16) float a[4];
-    alignas(16) uint16_t b[8];
-    _mm_store_ps(a, src1);
-    std::memset(b, 0, sizeof(b));
-
-    for (int i = 0; i < 2; i++) {
-      b[7 - i] = float_to_xenos_half(a[i]);
-    }
-
-    return _mm_load_si128(reinterpret_cast<__m128i*>(b));
+    e.vpshufb(i.dest, clamped, e.GetXmmConstPtr(XMMPackD3DCOLOR));
   }
   static void EmitFLOAT16_2(X64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->IsConstantZero());
-    // http://blogs.msdn.com/b/chuckw/archive/2012/09/11/directxmath-f16c-and-fma.aspx
     // dest = [(src1.x | src1.y), 0, 0, 0]
-
-    auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm3);
-
-#if XE_PLATFORM_WIN32
-    // Windows x64 ABI: __m128 is passed by implicit pointer
-    e.lea(e.GetNativeParam(0), e.StashXmm(0, src1));
-#else
-    // Linux/Mac System V ABI: __m128 passed in xmm0, return in xmm0
-    e.vmovaps(e.xmm0, src1);
-#endif
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_2));
-    e.vmovaps(i.dest, e.xmm0);
-  }
-
-  static __m128i EmulateFLOAT16_4_RoundToEven(void*, __m128 src1) {
-    alignas(16) uint16_t b[8] = {0};
-
-    // Extract and convert all 4 floats
-    float f0 = _mm_cvtss_f32(src1);
-    float f1 =
-        _mm_cvtss_f32(_mm_shuffle_ps(src1, src1, _MM_SHUFFLE(1, 1, 1, 1)));
-    float f2 =
-        _mm_cvtss_f32(_mm_shuffle_ps(src1, src1, _MM_SHUFFLE(2, 2, 2, 2)));
-    float f3 =
-        _mm_cvtss_f32(_mm_shuffle_ps(src1, src1, _MM_SHUFFLE(3, 3, 3, 3)));
-
-    // Convert to float16 with round-to-nearest-even
-    // Index calculation: 7 - (i ^ 2) where ^ is XOR
-    b[5] = float_to_xenos_half(f0, false, true);  // 7 - (0 ^ 2) = 7 - 2 = 5
-    b[4] = float_to_xenos_half(f1, false, true);  // 7 - (1 ^ 2) = 7 - 3 = 4
-    b[7] = float_to_xenos_half(f2, false, true);  // 7 - (2 ^ 2) = 7 - 0 = 7
-    b[6] = float_to_xenos_half(f3, false, true);  // 7 - (3 ^ 2) = 7 - 1 = 6
-
-    return _mm_load_si128(reinterpret_cast<const __m128i*>(b));
+    if (i.src1.is_constant) {
+      vec128_t result = vec128b(0);
+      for (unsigned idx = 0; idx < 2; ++idx) {
+        result.u16[7 - idx] = float_to_xenos_half(i.src1.constant().f32[idx]);
+      }
+      e.LoadConstantXmm(i.dest, result);
+    } else {
+      emit_fast_f16_pack(e, i, XMMPackFLOAT16_2);
+    }
   }
 
   static void EmitFLOAT16_4(X64Emitter& e, const EmitArgType& i) {
-    if (!i.src1.is_constant) {
-#if XE_ARCH_AMD64
-      emit_fast_f16_pack(e, i, XMMPackFLOAT16_4);
-#else
-      auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm3);
-#if XE_PLATFORM_WIN32
-      e.lea(e.GetNativeParam(0), e.StashXmm(0, src1));
-#else
-      e.vmovaps(e.xmm0, src1);
-#endif
-      e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_4_RoundToEven));
-      e.vmovdqa(i.dest, e.xmm0);
-#endif
-    } else {
+    if (i.src1.is_constant) {
       vec128_t result = vec128b(0);
       for (unsigned idx = 0; idx < 4; ++idx) {
         result.u16[(7 - (idx ^ 2))] =
             float_to_xenos_half(i.src1.constant().f32[idx]);
       }
-
       e.LoadConstantXmm(i.dest, result);
+    } else {
+      emit_fast_f16_pack(e, i, XMMPackFLOAT16_4);
     }
   }
   static void EmitSHORT_2(X64Emitter& e, const EmitArgType& i) {
@@ -2952,12 +3061,10 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     }
     // Saturate. A NaN packs as 0x8000, the minimum that unpacks back to a NaN,
     // where the clamp would give 0x8001.
-    e.vcmpunordps(e.xmm2, src, src);
-    e.vmaxps(i.dest, src, e.GetXmmConstPtr(XMMPackSHORT_Min));
-    e.vminps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_Max));
-    e.vblendvps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_NaN), e.xmm2);
+    Xmm clamped = EmitClamp(e, i, src, XMMPackSHORT_Min, XMMPackSHORT_Max,
+                            0b0011, true, XMMPackSHORT_NaN);
     // Pack.
-    e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_2));
+    e.vpshufb(i.dest, clamped, e.GetXmmConstPtr(XMMPackSHORT_2));
   }
   static void EmitSHORT_4(X64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->IsConstantZero());
@@ -2970,12 +3077,10 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     }
     // Saturate. A NaN packs as 0x8000, the minimum that unpacks back to a NaN,
     // where the clamp would give 0x8001.
-    e.vcmpunordps(e.xmm2, src, src);
-    e.vmaxps(i.dest, src, e.GetXmmConstPtr(XMMPackSHORT_Min));
-    e.vminps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_Max));
-    e.vblendvps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_NaN), e.xmm2);
+    Xmm clamped = EmitClamp(e, i, src, XMMPackSHORT_Min, XMMPackSHORT_Max,
+                            0b1111, true, XMMPackSHORT_NaN);
     // Pack.
-    e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMPackSHORT_4));
+    e.vpshufb(i.dest, clamped, e.GetXmmConstPtr(XMMPackSHORT_4));
   }
   static void EmitUINT_2101010(X64Emitter& e, const EmitArgType& i) {
     // https://www.opengl.org/registry/specs/ARB/vertex_type_2_10_10_10_rev.txt
@@ -2990,13 +3095,12 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     }
     // Saturate. A NaN packs as the minimum, 0x200, which unpacks back to a
     // NaN, where the clamp would give 0x201 (and 0 for W).
-    e.vcmpunordps(e.xmm2, src, src);
-    e.vmaxps(i.dest, src, e.GetXmmConstPtr(XMMPackUINT_2101010_MinUnpacked));
-    e.vminps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackUINT_2101010_MaxUnpacked));
-    e.vblendvps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackUINT_2101010_NaN),
-                e.xmm2);
+    Xmm clamped = EmitClamp(e, i, src, XMMPackUINT_2101010_MinUnpacked,
+                            XMMPackUINT_2101010_MaxUnpacked, 0b1111, true,
+                            XMMPackUINT_2101010_NaN);
     // Remove the unneeded bits of the floats.
-    e.vpand(i.dest, e.GetXmmConstPtr(XMMPackUINT_2101010_MaskUnpacked));
+    e.vpand(i.dest, clamped,
+            e.GetXmmConstPtr(XMMPackUINT_2101010_MaskUnpacked));
     if (e.IsFeatureEnabled(kX64EmitAVX2)) {
       // Shift the components up.
       e.vpsllvd(i.dest, i.dest, e.GetXmmConstPtr(XMMPackUINT_2101010_Shift));
@@ -3029,15 +3133,13 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     }
     // Saturate. A NaN packs as the minimum, 0x80000, which unpacks back to a
     // NaN, where the clamp would give 0x80001 (and 0 for W).
-    e.vcmpunordps(e.xmm2, src, src);
-    e.vmaxps(i.dest, src, e.GetXmmConstPtr(XMMPackULONG_4202020_MinUnpacked));
-    e.vminps(i.dest, i.dest,
-             e.GetXmmConstPtr(XMMPackULONG_4202020_MaxUnpacked));
-    e.vblendvps(i.dest, i.dest, e.GetXmmConstPtr(XMMPackULONG_4202020_NaN),
-                e.xmm2);
+    Xmm clamped = EmitClamp(e, i, src, XMMPackULONG_4202020_MinUnpacked,
+                            XMMPackULONG_4202020_MaxUnpacked, 0b1111, true,
+                            XMMPackULONG_4202020_NaN);
     // Remove the unneeded bits of the floats (so excess nibbles will also be
     // cleared).
-    e.vpand(i.dest, e.GetXmmConstPtr(XMMPackULONG_4202020_MaskUnpacked));
+    e.vpand(i.dest, clamped,
+            e.GetXmmConstPtr(XMMPackULONG_4202020_MaskUnpacked));
     // Store Y and W shifted left by 4 so vpshufb can be used with them.
     e.vpslld(e.xmm0, i.dest, 4);
     // Place XZ where they're supposed to be.
@@ -3048,33 +3150,24 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     e.vorps(i.dest, e.xmm0);
   }
   static void Emit8_IN_16(X64Emitter& e, const EmitArgType& i, uint32_t flags) {
-    // TODO(benvanik): handle src2 (or src1) being constant zero
+    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
+    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
     if (IsPackInUnsigned(flags)) {
       if (IsPackOutUnsigned(flags)) {
+        // Words of at most 0xFF, which vpackuswb leaves as they are
+        e.vpcmpeqw(e.xmm2, e.xmm2, e.xmm2);
+        e.vpsrlw(e.xmm2, e.xmm2, 8);
         if (IsPackOutSaturate(flags)) {
-          // vpackuswb saturates from signed words: clamp to 255 first so the
-          // pack is exact. Only xmm0-xmm3 are scratch and all four are in play
-          // here.
-          auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm3);
-          auto src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-          e.vpcmpeqb(e.xmm2, e.xmm2, e.xmm2);  // 0x00FF per word, no
-          e.vpsrlw(e.xmm2, e.xmm2, 8);         // constant load needed
+          // unsigned -> unsigned + saturate
           e.vpminuw(e.xmm0, src1, e.xmm2);
           e.vpminuw(e.xmm1, src2, e.xmm2);
-          e.vpackuswb(i.dest, e.xmm0, e.xmm1);
-          e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMByteOrderMask));
         } else {
-          // unsigned -> unsigned (modulo): mask to the low byte so the pack is
-          // exact.
-          auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm3);
-          auto src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-          e.vpcmpeqb(e.xmm2, e.xmm2, e.xmm2);
-          e.vpsrlw(e.xmm2, e.xmm2, 8);
+          // unsigned -> unsigned
           e.vpand(e.xmm0, src1, e.xmm2);
           e.vpand(e.xmm1, src2, e.xmm2);
-          e.vpackuswb(i.dest, e.xmm0, e.xmm1);
-          e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMByteOrderMask));
         }
+        e.vpackuswb(i.dest, e.xmm0, e.xmm1);
+        e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMByteOrderMask));
       } else {
         if (IsPackOutSaturate(flags)) {
           // unsigned -> signed + saturate
@@ -3089,16 +3182,6 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
         if (IsPackOutSaturate(flags)) {
           // signed -> unsigned + saturate
           // PACKUSWB / SaturateSignedWordToUnsignedByte
-          Xbyak::Xmm src1 = i.src1.is_constant ? e.xmm0 : i.src1;
-          if (i.src1.is_constant) {
-            e.LoadConstantXmm(src1, i.src1.constant());
-          }
-
-          Xbyak::Xmm src2 = i.src2.is_constant ? e.xmm1 : i.src2;
-          if (i.src2.is_constant) {
-            e.LoadConstantXmm(src2, i.src2.constant());
-          }
-
           e.vpackuswb(i.dest, src1, src2);
           e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMByteOrderMask));
         } else {
@@ -3109,8 +3192,6 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
         if (IsPackOutSaturate(flags)) {
           // signed -> signed + saturate
           // PACKSSWB / SaturateSignedWordToSignedByte
-          Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-          Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
           e.vpacksswb(i.dest, src1, src2);
           e.vpshufb(i.dest, i.dest, e.GetXmmConstPtr(XMMByteOrderMask));
         } else {
@@ -3123,52 +3204,25 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
   // Pack 2 32-bit vectors into a 16-bit vector.
   static void Emit16_IN_32(X64Emitter& e, const EmitArgType& i,
                            uint32_t flags) {
-    // TODO(benvanik): handle src2 (or src1) being constant zero
+    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
+    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
     if (IsPackInUnsigned(flags)) {
       if (IsPackOutUnsigned(flags)) {
+        // Dwords of at most 0xFFFF, which vpackusdw leaves as they are
+        e.vpcmpeqd(e.xmm2, e.xmm2, e.xmm2);
+        e.vpsrld(e.xmm2, e.xmm2, 16);
         if (IsPackOutSaturate(flags)) {
           // unsigned -> unsigned + saturate
-          // Construct a saturation max value
-          e.mov(e.eax, 0xFFFFu);
-          e.vmovd(e.xmm0, e.eax);
-          e.vpshufd(e.xmm0, e.xmm0, 0b00000000);
-
-          // xmm0 holds the clamp, so a constant loads into xmm1 or xmm2.
-          Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm1);
-          e.vpminud(e.xmm1, src1, e.xmm0);  // Saturate src1
-          e.vpshuflw(e.xmm1, e.xmm1, 0b00100010);
-          e.vpshufhw(e.xmm1, e.xmm1, 0b00100010);
-          e.vpshufd(e.xmm1, e.xmm1, 0b00001000);
-
-          Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm2);
-          e.vpminud(i.dest, src2, e.xmm0);  // Saturate src2
-          e.vpshuflw(i.dest, i.dest, 0b00100010);
-          e.vpshufhw(i.dest, i.dest, 0b00100010);
-          e.vpshufd(i.dest, i.dest, 0b10000000);
-
-          e.vpblendw(i.dest, i.dest, e.xmm1, 0b00001111);
+          e.vpminud(e.xmm0, src1, e.xmm2);
+          e.vpminud(e.xmm1, src2, e.xmm2);
         } else {
           // unsigned -> unsigned
-          if (i.src1.is_constant) {
-            e.LoadConstantXmm(e.xmm0, i.src1.constant());
-          } else {
-            e.vmovaps(e.xmm0, i.src1);
-          }
-          e.vpshuflw(e.xmm0, e.xmm0, 0b00100010);
-          e.vpshufhw(e.xmm0, e.xmm0, 0b00100010);
-          e.vpshufd(e.xmm0, e.xmm0, 0b00001000);
-
-          if (i.src2.is_constant) {
-            e.LoadConstantXmm(i.dest, i.src2.constant());
-          } else {
-            e.vmovaps(i.dest, i.src2);
-          }
-          e.vpshuflw(i.dest, i.dest, 0b00100010);
-          e.vpshufhw(i.dest, i.dest, 0b00100010);
-          e.vpshufd(i.dest, i.dest, 0b10000000);
-
-          e.vpblendw(i.dest, i.dest, e.xmm0, 0b00001111);
+          e.vpand(e.xmm0, src1, e.xmm2);
+          e.vpand(e.xmm1, src2, e.xmm2);
         }
+        e.vpackusdw(i.dest, e.xmm0, e.xmm1);
+        e.vpshuflw(i.dest, i.dest, 0b10110001);
+        e.vpshufhw(i.dest, i.dest, 0b10110001);
       } else {
         if (IsPackOutSaturate(flags)) {
           // unsigned -> signed + saturate
@@ -3185,8 +3239,6 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
           // PACKUSDW
           // TMP[15:0] <- (DEST[31:0] < 0) ? 0 : DEST[15:0];
           // DEST[15:0] <- (DEST[31:0] > FFFFH) ? FFFFH : TMP[15:0];
-          Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-          Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
           e.vpackusdw(i.dest, src1, src2);
           e.vpshuflw(i.dest, i.dest, 0b10110001);
           e.vpshufhw(i.dest, i.dest, 0b10110001);
@@ -3198,8 +3250,6 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
         if (IsPackOutSaturate(flags)) {
           // signed -> signed + saturate
           // PACKSSDW / SaturateSignedDwordToSignedWord
-          Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-          Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
           e.vpackssdw(i.dest, src1, src2);
           e.vpshuflw(i.dest, i.dest, 0b10110001);
           e.vpshufhw(i.dest, i.dest, 0b10110001);

@@ -16,15 +16,8 @@
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
 
-DECLARE_bool(debug);
-
 DEFINE_bool(store_all_context_values, false,
             "Don't strip dead context stores to aid in debugging.", "CPU");
-
-DEFINE_bool(full_optimization_even_with_debug, false,
-            "For developer use to analyze the quality of the generated code, "
-            "not intended for actual debugging of the code",
-            "CPU");
 
 DEFINE_bool(
     context_promote_vec128, true,
@@ -99,8 +92,7 @@ bool ContextPromotionPass::Run(HIRBuilder* builder) {
   // Remove all dead stores.
   // This will break debugging as we can't recover this information when
   // trying to extract stack traces/register values, so we don't do that.
-  if ((cvars::full_optimization_even_with_debug ||
-       (!cvars::debug && !cvars::store_all_context_values)) &&
+  if (!cvars::store_all_context_values &&
       !(builder->attributes() & FUNCTION_ATTRIB_KEEP_CONTEXT_STORES)) {
     block = builder->first_block();
     while (block) {
@@ -183,6 +175,11 @@ void ContextPromotionPass::PromoteBlock(Block* block) {
     if (i->opcode->flags & OPCODE_FLAG_VOLATILE) {
       // Volatile instruction - requires all context values be flushed.
       validity.reset();
+    } else if (i->opcode == &OPCODE_PACK_info &&
+               (i->flags & PACK_TYPE_SET_SAT)) {
+      // The pack may set VSCR[SAT] itself. A later load reads it back, which
+      // also keeps any earlier store from looking dead.
+      InvalidateTrackedRange(offsetof(ppc::PPCContext, vscr_sat), 1);
     } else if (i->opcode == &OPCODE_LOAD_CONTEXT_info) {
       const uint32_t offset = static_cast<uint32_t>(i->src1.offset);
       const TypeName type = i->dest->type;
@@ -232,6 +229,14 @@ void ContextPromotionPass::RemoveDeadStoresBlock(Block* block) {
     if (i->opcode->flags & (OPCODE_FLAG_VOLATILE | OPCODE_FLAG_BRANCH)) {
       // Volatile instruction - requires all context values be flushed.
       validity.reset();
+    } else if (i->opcode->flags & OPCODE_FLAG_MEMORY) {
+      // A guest access can fault, and the guest's handlers see the registers
+      // in the context. Vector registers are left out, as keeping their stores
+      // is what costs frame time.
+      constexpr uint32_t v_begin = offsetof(ppc::PPCContext, v);
+      constexpr uint32_t v_end = v_begin + sizeof(ppc::PPCContext::v);
+      validity.reset(0, v_begin);
+      validity.reset(v_end, validity.size());
     } else if (i->opcode == &OPCODE_LOAD_CONTEXT_info) {
       // A load that survived PromoteBlock is a live use of these bytes:
       // earlier stores overlapping it must be kept. (PromoteBlock folds

@@ -77,6 +77,9 @@ PPCBuiltins* PPCHIRBuilder::builtins() const { return frontend_->builtins(); }
 
 void PPCHIRBuilder::Reset() {
   function_ = nullptr;
+  dynamic_code_ = false;
+  vscr_sat_observable_ = true;
+  track_fpscr_status_ = true;
   start_address_ = 0;
   instr_count_ = 0;
   instr_offset_list_ = NULL;
@@ -94,6 +97,9 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
   }
 
   function_ = function;
+  dynamic_code_ = frontend_->processor()->IsDynamicCode(module);
+  vscr_sat_observable_ = frontend_->processor()->vscr_sat_observable();
+  track_fpscr_status_ = cvars::accurate_fpscr_status;
   start_address_ = function_->address();
   // chrispy: i've seen this one happen, not sure why but i think from trying to
   // precompile twice i've also seen ones with a start and end address that are
@@ -197,6 +203,17 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
         DebugBreak();
       }
     }
+  }
+
+  // Dynamic code can end at a bl taken never to return, where what follows is
+  // another function or no code at all. If the bl returns after all, the
+  // instruction after it runs next. A branch there from deeper frames returns
+  // into this frame the same way, as the address maps to the branch.
+  if (dynamic_code_ &&
+      (xe::load_and_swap<uint32_t>(module->TranslateCode(end_address)) &
+       0xFC000001) == 0x48000001) {
+    SourceOffset(end_address + 4);
+    CallIndirect(LoadConstantUint64(end_address + 4), CALL_TAIL);
   }
 
   if (false) {
@@ -479,13 +496,6 @@ void PPCHIRBuilder::StoreFPSCR(Value* value) {
 // Writes FX, FEX, VX and OX, the four bits CR1 mirrors. FEX needs the exception
 // enable bits, which nothing sets, so it stays zero.
 void PPCHIRBuilder::StoreFPSCRSummary(Value* raised, bool update_cr1) {
-  /*
-    chrispy: i stubbed this out at one point because all it does is waste
-     memory and CPU time, however, this introduced issues with raiden
-    (substitute w/ titleid later) which probably means they stash stuff in the
-    fpscr?
-
-  */
   // FX summarizes every exception, not just the invalid ones.
   Value* fx = IsTrue(raised);
   Value* vx = IsTrue(And(raised, LoadConstantUint32(FP_EXCEPTION_INVALID)));
@@ -512,12 +522,25 @@ void PPCHIRBuilder::StoreFPSCRSummary(Value* raised, bool update_cr1) {
   StoreFPSCR(bits);
 }
 
+bool PPCHIRBuilder::SkipFPSCRStatus(bool update_cr1) {
+  if (track_fpscr_status_) {
+    return false;
+  }
+  if (update_cr1) {
+    CopyFPSCRToCR1();
+  }
+  return true;
+}
+
 void PPCHIRBuilder::ClearFPSCRExceptions(bool update_cr1) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   StoreFPSCRSummary(LoadConstantUint32(0), update_cr1);
 }
 
 void PPCHIRBuilder::BeginFPSCRUpdate(bool update_cr1) {
-  if (update_cr1) {
+  if (update_cr1 && track_fpscr_status_) {
     ClearFpExceptions();
   }
 }
@@ -553,6 +576,9 @@ Value* PPCHIRBuilder::FpInvalidFromOperands(
 
 void PPCHIRBuilder::UpdateFPSCR(std::initializer_list<Value*> operands,
                                 bool update_cr1, Value* suppress) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   if (!update_cr1) {
     ClearFPSCRExceptions(false);
     return;
@@ -566,11 +592,13 @@ void PPCHIRBuilder::UpdateFPSCR(std::initializer_list<Value*> operands,
   StoreFPSCRSummary(raised, true);
 }
 
-// A denormalized double operand makes the single-precision arithmetic answer
-// with the default QNaN and raise nothing at all. Divide and square root do not
-// do it, and a NaN or infinite operand takes precedence, so this asks for every
-// operand finite and at least one of them denormal.
-Value* PPCHIRBuilder::SingleDenormalOperand(
+// An operand outside the single range, nonzero and below 2^-149 (denormal
+// doubles among them) or from 2^128 up, makes the single-precision add,
+// multiply and multiply-add answer with the default QNaN and raise nothing at
+// all; divide and square root keep the unrounded double instead. A NaN or
+// infinite operand takes precedence, so this asks for every operand finite and
+// at least one of them out of range.
+Value* PPCHIRBuilder::SingleOutOfRangeOperand(
     std::initializer_list<Value*> operands) {
   Value* ops[3] = {nullptr, nullptr, nullptr};
   int count = 0;
@@ -581,25 +609,34 @@ Value* PPCHIRBuilder::SingleDenormalOperand(
   for (; count < 3; ++count) {
     ops[count] = ops[count - 1];
   }
-  return DenormalQuirk(ops[0], ops[1], ops[2]);
+  return SingleRangeQuirk(ops[0], ops[1], ops[2]);
 }
 
-Value* PPCHIRBuilder::ApplySingleDenormalOperand(Value* quirk, Value* result) {
+Value* PPCHIRBuilder::ApplySingleOutOfRangeOperand(Value* quirk,
+                                                   Value* result) {
   return Select(quirk,
                 Cast(LoadConstantUint64(0x7FF8000000000000ull), FLOAT64_TYPE),
                 result);
 }
 
-Value* PPCHIRBuilder::SnapshotFpExceptions(bool update_cr1) {
-  return update_cr1 ? LoadFpExceptions() : nullptr;
+uint32_t PPCHIRBuilder::SingleRangeFlag(bool update_cr1) const {
+  return update_cr1 ? 0 : ARITHMETIC_SINGLE_RANGE;
 }
 
-// The rounding to single never happened for a denormal operand, so what it
-// would have raised is not reported either. The host status is cumulative, so
-// the snapshot taken before it is the whole answer for that case.
+Value* PPCHIRBuilder::SnapshotFpExceptions(bool update_cr1) {
+  return (update_cr1 && track_fpscr_status_) ? LoadFpExceptions() : nullptr;
+}
+
+// The rounding to single never happened for an operand outside the single
+// range, so what it would have raised is not reported either. The host status
+// is cumulative, so the snapshot taken before it is the whole answer for that
+// case.
 void PPCHIRBuilder::UpdateFPSCRForUnroundedSingle(
     std::initializer_list<Value*> operands, bool update_cr1, Value* quirk,
     Value* before_rounding) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   if (!update_cr1) {
     ClearFPSCRExceptions(false);
     return;
@@ -613,6 +650,9 @@ void PPCHIRBuilder::UpdateFPSCRForUnroundedSingle(
 void PPCHIRBuilder::UpdateFPSCRForMultiplyAdd(Value* a, Value* c, Value* b,
                                               bool update_cr1,
                                               Value* suppress) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   if (!update_cr1) {
     ClearFPSCRExceptions(false);
     return;
@@ -638,6 +678,9 @@ void PPCHIRBuilder::UpdateFPSCRForMultiplyAdd(Value* a, Value* c, Value* b,
 
 void PPCHIRBuilder::UpdateFPSCRForEstimate(Value* b, bool is_sqrt_estimate,
                                            bool update_cr1) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   if (!update_cr1) {
     ClearFPSCRExceptions(false);
     return;
@@ -675,6 +718,9 @@ void PPCHIRBuilder::UpdateFPSCRForConvertToInteger(Value* b,
                                                    RoundMode round_mode,
                                                    bool to_int64,
                                                    bool update_cr1) {
+  if (SkipFPSCRStatus(update_cr1)) {
+    return;
+  }
   if (!update_cr1) {
     ClearFPSCRExceptions(false);
     return;
@@ -682,7 +728,7 @@ void PPCHIRBuilder::UpdateFPSCRForConvertToInteger(Value* b,
   // Invalid is what the target range cannot hold, measured on the rounded
   // value: truncating 2^31 - 0.5 stays in range where rounding it up does
   // not. The limit is the power of two just past the maximum, which leaves
-  // the minimum itself in range. The NaNs never reach here.
+  // the minimum itself in range. A NaN's invalid comes from the conversion.
   Value* rounded = Round(b, round_mode);
   double limit = to_int64 ? 9223372036854775808.0 : 2147483648.0;
   Value* out_of_range = Or(CompareSGE(rounded, LoadConstantFloat64(limit)),
@@ -690,14 +736,6 @@ void PPCHIRBuilder::UpdateFPSCRForConvertToInteger(Value* b,
   Value* raised = Or(LoadFpExceptions(),
                      FpExceptionBit(*this, out_of_range, FP_EXCEPTION_INVALID));
   StoreFPSCRSummary(raised, true);
-}
-
-void PPCHIRBuilder::SetFPSCRInvalid(bool update_cr1) {
-  if (!update_cr1) {
-    ClearFPSCRExceptions(false);
-    return;
-  }
-  StoreFPSCRSummary(LoadConstantUint32(FP_EXCEPTION_INVALID), true);
 }
 
 void PPCHIRBuilder::CopyFPSCRToCR1() {
@@ -713,7 +751,7 @@ void PPCHIRBuilder::CopyFPSCRToCR1() {
                And(Truncate(Shr(fpscr, 28), INT8_TYPE), LoadConstantInt8(1)));
 }
 
-// SO is bit 31, OV bit 30, CA bit 29, with no byte count modelled.
+// SO is bit 31, OV bit 30, CA bit 29 and the byte count bits 0-6.
 Value* PPCHIRBuilder::LoadXER() {
   Value* v = Shl(ZeroExtend(LoadCA(), INT64_TYPE), 29);
   v = Or(v, Shl(ZeroExtend(LoadContext(offsetof(PPCContext, xer_ov), INT8_TYPE),
