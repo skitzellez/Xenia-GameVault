@@ -93,8 +93,34 @@ D3D12Provider::~D3D12Provider() {
   if (direct_queue_ != nullptr) {
     direct_queue_->Release();
   }
+  // Game Vault: a game that restarts itself makes a new graphics device in this process. Whatever still holds the
+  // old one keeps its Xbox graphics memory, and the next device runs out (device lost 887A0007 on the Series S).
+  IDXGIAdapter3* gv_adapter = nullptr;
+  auto gv_video_mb = [&gv_adapter]() -> int64_t {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (!gv_adapter || FAILED(gv_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+      return -1;
+    }
+    return int64_t(info.CurrentUsage >> 20);
+  };
+  if (device_ != nullptr && dxgi_factory_ != nullptr) {
+    IDXGIFactory4* factory4 = nullptr;
+    if (SUCCEEDED(dxgi_factory_->QueryInterface(IID_PPV_ARGS(&factory4)))) {
+      if (FAILED(factory4->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_PPV_ARGS(&gv_adapter)))) {
+        gv_adapter = nullptr;
+      }
+      factory4->Release();
+    }
+  }
   if (device_ != nullptr) {
-    device_->Release();
+    const int64_t before_mb = gv_video_mb();
+    const ULONG refs_left = device_->Release();
+    XELOGI("Game Vault: graphics device let go: {} other holders left, Xbox graphics memory {} MB before, {} MB "
+           "after",
+           refs_left, before_mb, gv_video_mb());
+  }
+  if (gv_adapter) {
+    gv_adapter->Release();
   }
   if (dxgi_factory_ != nullptr) {
     dxgi_factory_->Release();

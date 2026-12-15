@@ -36,11 +36,14 @@ DECLARE_bool(record_mmio_access_exceptions);
 DEFINE_int64(max_stackpoints, 65536,
              "Max number of host->guest stack mappings we can record.", "x64");
 
-DEFINE_bool(enable_host_guest_stack_synchronization, true,
+DEFINE_bool(enable_host_guest_stack_synchronization, false,
             "Records entries for guest/host stack mappings at function starts "
             "and checks for reentry at return sites. Has slight performance "
             "impact, but fixes crashes in games that use setjmp/longjmp.",
             "x64");
+// Game Vault 12-15: off by default, about 5% more fps in GTA IV on Series X; 23 library games
+// played with it off and none closed. Configs saved with the old default move to the new one.
+UPDATE_from_bool(enable_host_guest_stack_synchronization, 2026, 12, 15, 12, true);
 #if XE_X64_PROFILER_AVAILABLE == 1
 DECLARE_bool(instrument_call_times);
 #endif

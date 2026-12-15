@@ -252,15 +252,20 @@ Emulator::Emulator(const std::filesystem::path& command_line,
 
 Emulator::~Emulator() { Shutdown(); }
 
+// Game Vault: app memory after each teardown step (a game that restarts itself keeps what is not freed; 12-14)
+std::function<uint64_t()> gv_app_memory_mb;
+#define GV_TEARDOWN_LOG(text) \
+  XELOGI(text " (app memory {} MB)", gv_app_memory_mb ? gv_app_memory_mb() : uint64_t(0))
+
 void Emulator::Shutdown() {
-  XELOGI("Emulator::Shutdown: starting teardown");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: starting teardown");
 
   // During relaunch, notify listeners before teardown so they can disconnect
   // UI resources while subsystems are still alive. Skip during normal
   // destructor — the UI loop may not be running.
   if (relaunching_) {
     on_before_shutdown();
-    XELOGI("Emulator::Shutdown: listeners told");
+    GV_TEARDOWN_LOG("Emulator::Shutdown: listeners told");
   }
 
   // Note that we delete things in the reverse order they were initialized.
@@ -268,11 +273,11 @@ void Emulator::Shutdown() {
   // Give the systems time to shutdown before we delete them.
   if (graphics_system_) {
     graphics_system_->Shutdown();
-    XELOGI("Emulator::Shutdown: graphics stopped");
+    GV_TEARDOWN_LOG("Emulator::Shutdown: graphics stopped");
   }
   if (audio_system_) {
     audio_system_->Shutdown();
-    XELOGI("Emulator::Shutdown: audio stopped");
+    GV_TEARDOWN_LOG("Emulator::Shutdown: audio stopped");
   }
 
   main_thread_ = nullptr;
@@ -283,23 +288,23 @@ void Emulator::Shutdown() {
     input_system_.reset();
   }
   graphics_system_.reset();
-  XELOGI("Emulator::Shutdown: graphics freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: graphics freed");
   audio_system_.reset();
   audio_media_player_.reset();
-  XELOGI("Emulator::Shutdown: audio freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: audio freed");
 
   kernel_state_.reset();
-  XELOGI("Emulator::Shutdown: kernel freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: kernel freed");
   file_system_.reset();
-  XELOGI("Emulator::Shutdown: file system freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: file system freed");
   patcher_.reset();
   plugin_loader_.reset();
 
   processor_.reset();
-  XELOGI("Emulator::Shutdown: processor freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: processor freed");
   export_resolver_.reset();
   memory_.reset();
-  XELOGI("Emulator::Shutdown: memory freed");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: memory freed");
 
   ExceptionHandler::Uninstall(Emulator::ExceptionCallbackThunk, this);
 
@@ -309,7 +314,7 @@ void Emulator::Shutdown() {
   game_info_database_.reset();
   paused_ = false;
 
-  XELOGI("Emulator::Shutdown: teardown complete");
+  GV_TEARDOWN_LOG("Emulator::Shutdown: teardown complete");
 }
 
 uint32_t Emulator::main_thread_id() {
@@ -1585,6 +1590,7 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   XELOGI(
       "RelaunchTitle: starting full in-process relaunch, target={}, module={}",
       xe::strip_pii(host_path), launch_module);
+  GV_TEARDOWN_LOG("RelaunchTitle: before the old game stops");
 
   // Tell WaitUntilExit not to fire on_exit when main thread dies.
   relaunching_ = true;
@@ -1641,7 +1647,9 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   if (!keep_xbox_game) {
     EjectXboxGame();
   }
+  GV_TEARDOWN_LOG("RelaunchTitle: old game gone");
   SetupAgain();
+  GV_TEARDOWN_LOG("RelaunchTitle: set up again");
   if (const X_STATUS result = SetupSubsystems(); XFAILED(result)) {
     XELOGE("RelaunchTitle: setting up subsystems failed: {:08X}", result);
     fail();
@@ -1677,7 +1685,7 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   }
 
   relaunching_ = false;
-  XELOGI("RelaunchTitle: relaunch complete");
+  GV_TEARDOWN_LOG("RelaunchTitle: relaunch complete");
 }
 
 void Emulator::ResetTitle() {

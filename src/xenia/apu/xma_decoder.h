@@ -89,7 +89,9 @@ class XmaDecoder {
   XmaRegisterFile register_file_;
 
   static const uint32_t kContextCount = 320;
-  XmaContext* contexts_[kContextCount];
+  // Owned: deleted by ~XmaDecoder (Game Vault 12-14: a game that restarts itself in-process leaked all 320,
+  // ~195 MB in Halo 3, until the Series S ran out of app memory and the graphics device was lost).
+  XmaContext* contexts_[kContextCount] = {};
   BitMap context_bitmap_;
 
   uint32_t context_data_first_ptr_ = 0;
