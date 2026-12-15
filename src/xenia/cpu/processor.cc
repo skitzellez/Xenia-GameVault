@@ -712,6 +712,34 @@ uint32_t Processor::SweptCodeEnd(uint32_t address) {
   return address + uint32_t(range->second - key);
 }
 
+void Processor::BeginVscrSatCensus() {
+  std::lock_guard<std::mutex> lock(vscr_sat_mutex_);
+  vscr_sat_reader_ = false;
+  vscr_sat_census_ = true;
+  vscr_sat_observable_.store(true);
+}
+
+void Processor::NoteVscrSatReader(std::string_view module_name) {
+  std::lock_guard<std::mutex> lock(vscr_sat_mutex_);
+  if (vscr_sat_census_) {
+    vscr_sat_reader_ = true;
+    return;
+  }
+  if (!vscr_sat_observable_.exchange(true)) {
+    XELOGW("{} reads VSCR[SAT], which code compiled before it doesn't set",
+           module_name);
+  }
+}
+
+void Processor::FinishVscrSatCensus(bool executable_reads) {
+  std::lock_guard<std::mutex> lock(vscr_sat_mutex_);
+  const bool observable = executable_reads || vscr_sat_reader_;
+  vscr_sat_observable_.store(observable);
+  vscr_sat_census_ = false;
+  XELOGI("VSCR[SAT] {}", observable ? "is read, saturation sets it"
+                                    : "is never read, saturation skips it");
+}
+
 Function* Processor::ResolveCallTarget(ppc::PPCContext* context,
                                        uint32_t* address) {
   Function* function = ResolveFunction(*address);

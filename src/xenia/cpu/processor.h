@@ -90,7 +90,19 @@ class Processor {
   // Edge's translator asks these. This fork has no code the guest writes at run
   // time, and VSCR[SAT] stays exact (Edge skips it when no code reads it).
   bool IsDynamicCode(const Module* module) const { return false; }
-  bool vscr_sat_observable() const { return true; }
+  // Whether guest code can read VSCR[SAT], so saturating vector instructions
+  // have to set it. Only mfvscr reads it (Xenia Edge, has207).
+  bool vscr_sat_observable() const {
+    return vscr_sat_observable_.load(std::memory_order_relaxed);
+  }
+  // A launch keeps VSCR[SAT] observable until FinishVscrSatCensus.
+  void BeginVscrSatCensus();
+  // A module with an mfvscr loaded. After the census, code compiled before it
+  // has not set VSCR[SAT].
+  void NoteVscrSatReader(std::string_view module_name);
+  // VSCR[SAT] stays observable if the executable or a module loaded with it
+  // reads it.
+  void FinishVscrSatCensus(bool executable_reads);
   // Gets the active debug listener, if any.
   DebugListener* debug_listener() const { return debug_listener_; }
   // Sets the active debug listener, if any.
@@ -386,6 +398,11 @@ class Processor {
   std::atomic<bool> keep_dynamic_context_stores_{false};
   std::atomic<SyscallHook> syscall_hook_{nullptr};
   std::atomic<CodeFaultHook> code_fault_hook_{nullptr};
+  std::atomic<bool> vscr_sat_observable_{true};
+  // Guards the census, and observable's changes during and after it.
+  std::mutex vscr_sat_mutex_;
+  bool vscr_sat_census_ = false;
+  bool vscr_sat_reader_ = false;
 
   // Code can be written through one address and run through another, so swept
   // ranges are keyed by physical address where there is one. This bit keeps

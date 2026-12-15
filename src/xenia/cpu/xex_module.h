@@ -302,6 +302,12 @@ class XexModule : public xe::cpu::Module {
   std::vector<std::string> missing_import_libs_;
   std::vector<PESection> pe_sections_;
 
+ public:
+  // Whether its code has an mfvscr, the only instruction that reads VSCR[SAT].
+  bool ReadsVscr() const;
+
+ private:
+
   // XEX_HEADER_ALTERNATE_TITLE_IDS loaded into a safe std::vector
   std::vector<uint32_t> opt_alternate_title_ids_;
 
