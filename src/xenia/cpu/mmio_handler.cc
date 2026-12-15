@@ -535,10 +535,31 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
   return true;
 }
 
+// Game Vault: memory faults the game's code makes (each one is a whole Windows
+// exception): all, on watched pages (GPU data the game writes), MMIO, first
+// touch of lazily committed memory; and the time spent in here.
+static std::atomic<uint64_t> gv_av_[5];
+void GvTakeFaultStats(uint64_t out[5]) {
+  for (int i = 0; i < 5; ++i) out[i] = gv_av_[i].exchange(0);
+}
+namespace {
+struct GvAvTimer {
+  LARGE_INTEGER t0;
+  GvAvTimer() { QueryPerformanceCounter(&t0); }
+  ~GvAvTimer() {
+    LARGE_INTEGER t1;
+    QueryPerformanceCounter(&t1);
+    gv_av_[4] += uint64_t(t1.QuadPart - t0.QuadPart);
+  }
+};
+}  // namespace
+
 bool MMIOHandler::HandleAccessViolation(Exception* ex) {
   if (ex->code() != Exception::Code::kAccessViolation) {
     return false;
   }
+  ++gv_av_[0];
+  GvAvTimer gv_av_timer;
   Exception::AccessViolationOperation operation =
       ex->access_violation_operation();
   if (operation != Exception::AccessViolationOperation::kRead &&
@@ -608,11 +629,13 @@ bool MMIOHandler::HandleAccessViolation(Exception* ex) {
     // Game Vault: a watch on a page with memory. The callback knows from its own page table whether the watch is
     // still there (as on Linux and macOS), without asking Windows twice under the lock.
     if (access_violation_callback_ && GvPageHasMemory(ex->fault_address(), uint64_t(virtual_membase_))) {
+      ++gv_av_[1];
       return access_violation_callback_(std::move(lock), access_violation_callback_context_, fault_host_address,
                                         is_write, ex);
     }
     if (GameVaultCommitOnTouch(ex->fault_address(), uint64_t(virtual_membase_),
                                uint64_t(physical_membase_))) {
+      ++gv_av_[3];
       return true;
     }
 #endif
@@ -636,6 +659,7 @@ bool MMIOHandler::HandleAccessViolation(Exception* ex) {
 #endif
   }
 
+  ++gv_av_[2];  // MMIO
   auto rip = ex->pc();
   auto p = reinterpret_cast<const uint8_t*>(rip);
   DecodedLoadStore decoded_load_store;

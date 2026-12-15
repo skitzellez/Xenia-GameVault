@@ -132,6 +132,12 @@ DEFINE_transient_path(target, "",
                       "General");
 
 namespace xe {
+namespace cpu {
+void GvTakeFaultStats(uint64_t out[5]);  // mmio_handler.cc
+}  // namespace cpu
+}  // namespace xe
+
+namespace xe {
 namespace gpu {
 namespace d3d12 {
 void GameVaultTakeSubmitStats(uint64_t out[9]);
@@ -415,6 +421,42 @@ class CpuSampler {
       if (got) samples_[i].push_back(spot);
     }
   }
+  // The exported function at or before pc in its module (e.g. ntdll's), with
+  // the distance: names the system code the game's code ends up in.
+  std::string NearestExport(HMODULE module, uint64_t pc) {
+    auto& table = exports_[uint64_t(module)];
+    if (table.empty()) {
+      const auto* base = reinterpret_cast<const uint8_t*>(module);
+      const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+      const auto* nt =
+          reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+      const auto& dir =
+          nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+      if (dir.VirtualAddress && dir.Size) {
+        const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+            base + dir.VirtualAddress);
+        const auto* names =
+            reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+        const auto* ords =
+            reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+        const auto* funcs =
+            reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+        for (uint32_t n = 0; n < exp->NumberOfNames; ++n) {
+          table.emplace_back(funcs[ords[n]],
+                             reinterpret_cast<const char*>(base + names[n]));
+        }
+      }
+      std::sort(table.begin(), table.end());
+      if (table.empty()) table.emplace_back(0u, std::string("?"));
+    }
+    const uint32_t rva = uint32_t(pc - uint64_t(module));
+    auto it = std::upper_bound(
+        table.begin(), table.end(), std::make_pair(rva, std::string("\xff")));
+    if (it == table.begin()) return "?";
+    --it;
+    return fmt::format("{}+{:X}", it->second, rva - it->first);
+  }
+  std::map<uint64_t, std::vector<std::pair<uint32_t, std::string>>> exports_;
   std::string Xenia(uint64_t pc) const {
     // 16-byte steps: the line in Xenia's code, looked up in the .pdb on the PC
     return fmt::format("xenia +{:08X}", (pc - exe_base_) & ~uint64_t(15));
@@ -442,7 +484,25 @@ class CpuSampler {
             key = "game  (helper code)";
           }
         } else if (spot.caller == 1) {
-          key = "system, called by the game";
+          // Which system function the game's code called (module + offset,
+          // 64-byte steps; look it up in the module's symbols on the PC).
+          HMODULE module = nullptr;
+          if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(spot.pc), &module) &&
+              module) {
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(module, path, MAX_PATH);
+            const wchar_t* name = wcsrchr(path, L'\\');
+            key = fmt::format(
+                "system {}+{:X} {}, called by the game",
+                xe::path_to_utf8(std::filesystem::path(name ? name + 1 : path)),
+                (spot.pc - uint64_t(module)) & ~uint64_t(63),
+                NearestExport(module, spot.pc));
+          } else {
+            key = fmt::format("system {:X} (no module), called by the game",
+                              spot.pc & ~uint64_t(63));
+          }
         } else if (spot.caller) {
           key = "system, called from " + Xenia(spot.caller);
         } else {
@@ -3272,6 +3332,18 @@ void GameVaultXeniaApp::EmulatorThread() {
           GV_LIVE("Game Vault: sound {:.0f} frames/s, loudest {:.2f}",
                   double(sound_frames - last_sound_frames) / secs, sound_peak);
           last_sound_frames = sound_frames;
+        }
+        {
+          uint64_t av[5];
+          cpu::GvTakeFaultStats(av);
+          LARGE_INTEGER qpf;
+          QueryPerformanceFrequency(&qpf);
+          if (av[0]) {
+            GV_LIVE("Game Vault: memory faults {:.0f}/s (watched pages {:.0f}, "
+                    "MMIO {:.0f}, first touch {:.0f}), {:.1f} us each in Xenia",
+                    av[0] / secs, av[1] / secs, av[2] / secs, av[3] / secs,
+                    1e6 * double(av[4]) / double(qpf.QuadPart) / double(av[0]));
+          }
         }
         const auto pct = [secs](uint64_t ns) {
           return 100.0 * double(ns) / (secs * 1e9);
