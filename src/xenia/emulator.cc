@@ -15,7 +15,6 @@
 #include "xenia/config.h"
 
 #include <algorithm>
-#include <map>
 #include <cstring>
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
@@ -252,107 +251,6 @@ Emulator::Emulator(const std::filesystem::path& command_line,
 }
 
 Emulator::~Emulator() { Shutdown(); }
-
-#if XE_PLATFORM_WIN32
-// Game Vault (12-14 test): what stays committed after a restart's teardown, grouped by allocation, biggest first.
-// Compared between restarts it names the blocks that pile up (the old game's memory a restart never gives back).
-static void GvLogMemoryMap(const char* when) {
-  struct Group {
-    uintptr_t base;
-    uint64_t bytes;
-    uint32_t regions;
-    uint32_t type;
-    uint32_t protect;
-  };
-  std::vector<Group> groups;
-  uint64_t total_private = 0, total_mapped = 0, total_image = 0;
-  MEMORY_BASIC_INFORMATION info;
-  uintptr_t address = 0x10000;
-  while (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) == sizeof(info)) {
-    const uintptr_t next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-    if (info.State == MEM_COMMIT) {
-      if (info.Type == MEM_PRIVATE) total_private += info.RegionSize;
-      else if (info.Type == MEM_MAPPED) total_mapped += info.RegionSize;
-      else total_image += info.RegionSize;
-      if (info.Type != MEM_IMAGE) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(info.AllocationBase);
-        if (!groups.empty() && groups.back().base == base) {
-          groups.back().bytes += info.RegionSize;
-          ++groups.back().regions;
-        } else {
-          groups.push_back({base, info.RegionSize, 1, info.Type, info.Protect});
-        }
-      }
-    }
-    if (next <= address) break;
-    address = next;
-  }
-  std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.bytes > b.bytes; });
-  std::map<uint64_t, uint32_t> sizes;   // committed size (rounded to 64 KB) -> how many
-  for (const Group& g : groups) ++sizes[(g.bytes + 0xFFFF) >> 16];
-  XELOGI("Game Vault memory map {}: committed private {} MB, mapped {} MB, code {} MB, {} allocations", when,
-         total_private >> 20, total_mapped >> 20, total_image >> 20, groups.size());
-  std::string line;
-  for (size_t i = 0; i < groups.size() && i < 40; ++i) {
-    const Group& g = groups[i];
-    line += fmt::format(" {:X}:{}K{}{}", g.base, g.bytes >> 10, g.type == MEM_MAPPED ? "m" : "",
-                        g.regions > 1 ? fmt::format("/{}", g.regions) : std::string());
-    if ((i % 10) == 9) {
-      XELOGI("Game Vault memory map {} biggest:{}", when, line);
-      line.clear();
-    }
-  }
-  if (!line.empty()) XELOGI("Game Vault memory map {} biggest:{}", when, line);
-  line.clear();
-  uint32_t n = 0;
-  for (auto it = sizes.rbegin(); it != sizes.rend(); ++it) {
-    if (it->first < 4) break;   // only 256 KB and up
-    line += fmt::format(" {}Kx{}", it->first * 64, it->second);
-    if (++n % 16 == 0) {
-      XELOGI("Game Vault memory map {} sizes:{}", when, line);
-      line.clear();
-    }
-  }
-  if (!line.empty()) XELOGI("Game Vault memory map {} sizes:{}", when, line);
-}
-
-// Game Vault (12-14 test): live heap blocks by size after a restart's teardown (all process heaps). The sizes whose
-// count grows from one restart to the next are the objects a game session never deletes.
-#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
-extern "C" __declspec(dllimport) BOOL WINAPI HeapWalk(HANDLE heap, LPPROCESS_HEAP_ENTRY entry);
-#endif
-static void GvLogHeapSizes(const char* when) {
-  HANDLE heaps[64];
-  const DWORD heap_count = GetProcessHeaps(64, heaps);
-  std::map<uint64_t, std::pair<uint64_t, uint64_t>> by_size;   // block size -> (count, bytes)
-  uint64_t busy = 0, blocks = 0;
-  for (DWORD h = 0; h < heap_count && h < 64; ++h) {
-    if (!HeapLock(heaps[h])) continue;
-    PROCESS_HEAP_ENTRY entry = {};
-    while (HeapWalk(heaps[h], &entry)) {
-      if (!(entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)) continue;
-      auto& slot = by_size[entry.cbData];
-      ++slot.first;
-      slot.second += entry.cbData;
-      busy += entry.cbData;
-      ++blocks;
-    }
-    HeapUnlock(heaps[h]);
-  }
-  std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(by_size.begin(), by_size.end());
-  std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
-  XELOGI("Game Vault heap {}: {} heaps, {} MB in {} blocks", when, heap_count, busy >> 20, blocks);
-  std::string line;
-  for (size_t i = 0; i < top.size() && i < 48; ++i) {
-    line += fmt::format(" {}Bx{}={}K", top[i].first, top[i].second.first, top[i].second.second >> 10);
-    if ((i % 12) == 11) {
-      XELOGI("Game Vault heap {} sizes:{}", when, line);
-      line.clear();
-    }
-  }
-  if (!line.empty()) XELOGI("Game Vault heap {} sizes:{}", when, line);
-}
-#endif
 
 // Game Vault: app memory after each teardown step (a game that restarts itself keeps what is not freed; 12-14)
 std::function<uint64_t()> gv_app_memory_mb;
@@ -1750,10 +1648,6 @@ void Emulator::RelaunchTitle(const std::string& host_path,
     EjectXboxGame();
   }
   GV_TEARDOWN_LOG("RelaunchTitle: old game gone");
-#if XE_PLATFORM_WIN32
-  GvLogMemoryMap("after teardown");
-  GvLogHeapSizes("after teardown");
-#endif
   SetupAgain();
   GV_TEARDOWN_LOG("RelaunchTitle: set up again");
   if (const X_STATUS result = SetupSubsystems(); XFAILED(result)) {

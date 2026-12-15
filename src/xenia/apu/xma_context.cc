@@ -41,7 +41,13 @@ namespace apu {
 
 XmaContext::XmaContext() = default;
 
-XmaContext::~XmaContext() {}
+XmaContext::~XmaContext() {
+  // Game Vault 12-14: the packet (and its 128 KB buffer) was never freed; with in-process restarts that added
+  // 320 x 128 KB per restart (each context type's own destructor frees its codec context and frame first).
+  if (av_packet_) {
+    av_packet_free(&av_packet_);
+  }
+}
 
 void XmaContext::DumpRaw(AVFrame* frame, int id) {
   FILE* outfile =

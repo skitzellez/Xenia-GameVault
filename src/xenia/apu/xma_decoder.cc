@@ -54,6 +54,10 @@ extern "C" {
 // do this, it's likely they are either passing the context to XAudio or
 // using the XMA* functions.
 
+DEFINE_bool(gv_free_xma_contexts, true,
+            "Game Vault: free the 320 XMA decoders when a game stops. A game that restarts itself in-process leaked "
+            "them (about 200 MB each time) until the Series S ran out of memory. false = the old way (testing only).",
+            "APU");
 DEFINE_bool(ffmpeg_verbose, false, "Verbose FFmpeg output (debug and above)",
             "APU");
 
@@ -105,7 +109,7 @@ XmaDecoder::XmaDecoder(cpu::Processor* processor)
 
 XmaDecoder::~XmaDecoder() {
   // ~AudioSystem calls Shutdown first, which stops the worker. Should it still run, leave the contexts to it.
-  if (worker_thread_) {
+  if (worker_thread_ || !cvars::gv_free_xma_contexts) {
     return;
   }
   for (XmaContext*& context : contexts_) {
