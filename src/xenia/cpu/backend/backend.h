@@ -19,9 +19,12 @@
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/backend/machine_info.h"
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/cpu/thread_debug_info.h"
 
 namespace xe {
 namespace cpu {
+class Breakpoint;
+class Function;
 class GuestFunction;
 class Module;
 class Processor;
@@ -76,6 +79,16 @@ class Backend {
 
   virtual std::unique_ptr<GuestFunction> CreateGuestFunction(
       Module* module, uint32_t address) = 0;
+
+  // Game Vault: Xenia's debugger hooks, kept for the Processor this fork still
+  // uses (Edge's x64 backend no longer has them; nothing on the Xbox steps).
+  virtual uint64_t CalculateNextHostInstruction(ThreadDebugInfo* thread_info,
+                                                uint64_t current_pc) {
+    return 0;
+  }
+  virtual void InstallBreakpoint(Breakpoint* breakpoint) {}
+  virtual void InstallBreakpoint(Breakpoint* breakpoint, Function* fn) {}
+  virtual void UninstallBreakpoint(Breakpoint* breakpoint) {}
 
   // ctx points to the start of a ppccontext, ctx - page_allocation_granularity
   // up until the start of ctx may be used by the backend to store whatever data
