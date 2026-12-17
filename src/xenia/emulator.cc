@@ -2230,23 +2230,6 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return true;
   }
 
-  xe::ui::CrashReport report;
-  report.heading = "The game has crashed";
-  report.description =
-      "Emulation has been paused. Copy the details or attach the log when "
-      "reporting this crash.";
-
-  report.details.emplace_back("Exception", exception_str);
-  report.details.emplace_back(
-      "Address", fmt::format("0x{:08X} in {}", guest_pc, function_str));
-  report.details.emplace_back(
-      "Return address",
-      fmt::format("0x{:08X}", static_cast<uint32_t>(context->lr)));
-  report.details.emplace_back("Thread", thread_str);
-
-  report.dump = std::move(crash_dump);
-
-  ShowCrashDialog(std::move(report));
   GetXboxLiveAPI()->DeleteAllSessionsByMac();
   kernel_state()->xam_state()->StopPeriodicMaintenance();
 

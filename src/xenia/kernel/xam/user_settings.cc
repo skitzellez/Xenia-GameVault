@@ -8,14 +8,56 @@
  */
 
 extern "C" {
-#include "third_party/FFmpeg/libavutil/base64.h"
 }
 
 #include "xenia/kernel/xam/user_settings.h"
 
+#include <cstring>
+#include <string>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+
+namespace {
+// Plain base64 (the FFmpeg build in the Xbox app has no libavutil base64).
+constexpr char kGvBase64Chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string GvBase64Encode(const uint8_t* data, size_t size) {
+  std::string out;
+  out.reserve((size + 2) / 3 * 4);
+  for (size_t i = 0; i < size; i += 3) {
+    uint32_t v = uint32_t(data[i]) << 16;
+    if (i + 1 < size) v |= uint32_t(data[i + 1]) << 8;
+    if (i + 2 < size) v |= data[i + 2];
+    out.push_back(kGvBase64Chars[(v >> 18) & 63]);
+    out.push_back(kGvBase64Chars[(v >> 12) & 63]);
+    out.push_back(i + 1 < size ? kGvBase64Chars[(v >> 6) & 63] : '=');
+    out.push_back(i + 2 < size ? kGvBase64Chars[v & 63] : '=');
+  }
+  return out;
+}
+
+// Returns the decoded size, or -1 on a bad character.
+int GvBase64Decode(std::vector<uint8_t>& out, const std::string& in) {
+  out.clear();
+  uint32_t v = 0;
+  int bits = 0;
+  for (const char c : in) {
+    if (c == '=') break;
+    const char* p = std::strchr(kGvBase64Chars, c);
+    if (!p || !c) return -1;
+    v = (v << 6) | uint32_t(p - kGvBase64Chars);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(uint8_t((v >> bits) & 0xFF));
+    }
+  }
+  return int(out.size());
+}
+}  // namespace
 
 namespace xe {
 namespace kernel {
@@ -146,31 +188,13 @@ std::vector<uint8_t> UserSetting::Serialize() const {
 std::optional<std::string> UserSetting::SerializeToBase64() const {
   const auto setting_data = Serialize();
 
-  const uint32_t size = static_cast<uint32_t>(setting_data.size());
-  const uint32_t out_size = AV_BASE64_SIZE(size);
-
-  std::vector<char> serialized_data(out_size);
-
-  const char* out = av_base64_encode(serialized_data.data(), out_size,
-                                     setting_data.data(), size);
-
-  if (!out) {
-    return std::nullopt;
-  }
-
-  const std::string base64_out = std::string(serialized_data.data());
-
-  return base64_out;
+  return GvBase64Encode(setting_data.data(), setting_data.size());
 }
 
 std::optional<UserSetting> UserSetting::DeserializeBase64(std::string base64) {
-  const std::uint32_t size = static_cast<uint32_t>(base64.size());
-  const std::uint32_t decode_size = AV_BASE64_DECODE_SIZE(size);
+  std::vector<uint8_t> setting_out;
 
-  std::vector<uint8_t> setting_out(decode_size);
-
-  const int out_decode_size =
-      av_base64_decode(setting_out.data(), base64.c_str(), decode_size);
+  const int out_decode_size = GvBase64Decode(setting_out, base64);
 
   if (out_decode_size < 0) {
     return std::nullopt;

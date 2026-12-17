@@ -116,6 +116,7 @@ class UserTracker {
   bool GetUserSetting(uint64_t xuid, uint32_t title_id, uint32_t setting_id,
                       X_USER_PROFILE_SETTING* setting_ptr,
                       uint32_t& extended_data_address) const;
+
   std::pair<uint32_t, uint32_t> GetUserSubscriptionData(
       UserProfile* user) const;
 
@@ -130,7 +131,6 @@ class UserTracker {
 
   // Titles
   void AddTitleToPlayedList();
-  void AddTitleToPlayedList(uint64_t xuid);
   void RemoveTitleFromPlayedList(uint64_t xuid, uint32_t title_id);
   std::vector<TitleInfo> GetPlayedTitles(uint64_t xuid) const;
   std::optional<TitleInfo> GetUserTitleInfo(uint64_t xuid,
@@ -167,6 +167,7 @@ class UserTracker {
                           UserSettingId setting_id, int32_t difference);
   std::optional<UserSetting> GetGpdSetting(UserProfile* user, uint32_t title_id,
                                            uint32_t setting_id) const;
+  uint32_t GetUserPreferenceData(UserProfile* user) const;
 
   void AddTitleToPlayedList(uint64_t xuid);
   void AddDefaultProperties(uint64_t xuid);

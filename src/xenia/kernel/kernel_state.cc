@@ -53,6 +53,10 @@ DECLARE_string(cl);
 
 DECLARE_int32(network_mode);
 
+namespace {
+constexpr std::chrono::milliseconds kDeferredOverlappedDelayMillis(25);
+}  // namespace
+
 namespace xe {
 namespace kernel {
 
@@ -126,7 +130,7 @@ KernelState::~KernelState() {
   // A reclaimed fiber or a pending wait can keep a socket past the table reset
   // so its host socket closes here.
   for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
-    socket->Abandon();
+    socket->Close();
   }
 
   // Delete all objects.
@@ -1296,6 +1300,16 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
   }
 }
 
+// Completes for the thread that started the request, from another thread.
+void KernelState::SetOverlappedCompletion(uint32_t overlapped_ptr,
+                                          X_RESULT result,
+                                          uint32_t extended_error,
+                                          uint32_t length,
+                                          X_HANDLE thread_handle) {
+  CompleteOverlappedEx(overlapped_ptr, result, extended_error, length,
+                       thread_handle);
+}
+
 void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr,
                                               X_RESULT result) {
   // TODO(gibbed): there are games that check 'length' of overlapped as
@@ -1365,7 +1379,8 @@ void KernelState::CompleteOverlappedDeferredEx(
   // XUserReadStats, a stale XamEnumerate completion then signalled it before
   // the results were written.
   const uint64_t request_id = ++next_deferred_overlapped_request_id_;
-  deferred_overlapped_requests_[overlapped_ptr] = {request_id, false, false};
+  deferred_overlapped_requests_[overlapped_ptr] = {
+      request_id, false, false, XThread::GetCurrentThreadHandle()};
 
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
   const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
@@ -1431,10 +1446,12 @@ bool KernelState::CancelOverlapped(uint32_t overlapped_ptr, bool wait) {
 
   // Not started yet, drop it from the dispatch queue by completing it now.
   if (!it->second.running) {
+    const X_HANDLE thread_handle = it->second.thread_handle;
     deferred_overlapped_requests_.erase(it);
 
     SetOverlappedCompletion(overlapped_ptr, X_ERROR_CANCELLED,
-                            X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED), 0);
+                            X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED), 0,
+                            thread_handle);
     return true;
   }
 

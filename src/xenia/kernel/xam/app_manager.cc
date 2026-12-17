@@ -65,7 +65,8 @@ X_HRESULT AppManager::DispatchMessageAsync(uint32_t app_id, uint32_t message,
   }
   App* app = it->second;
   if (!overlapped_ptr) {
-    return app->DispatchMessageSync(message, buffer_ptr, buffer_length);
+    return app->ExecuteDispatchMessage(message, buffer_ptr, buffer_length,
+                                       nullptr);
   }
 
   // A title can depend on the request staying pending for a while after this
@@ -88,9 +89,11 @@ X_HRESULT AppManager::DispatchMessageAsync(uint32_t app_id, uint32_t message,
   kernel_state()->CompleteOverlappedDeferredEx(
       [app, message, copy_ptr, buffer_length](uint32_t& extended_error,
                                               uint32_t& length) -> X_RESULT {
-        const X_HRESULT result =
-            app->DispatchMessageSync(message, copy_ptr, buffer_length);
-        extended_error = result;
+        uint32_t app_extended_error = 0;
+        const X_HRESULT result = app->ExecuteDispatchMessage(
+            message, copy_ptr, buffer_length, &app_extended_error);
+        // Xbox Live apps give their own extended error; others give none.
+        extended_error = app_extended_error ? app_extended_error : result;
         // Some titles take a nonzero length as failure.
         length = result ? 0xFFFFFFFF : 0;
         return result;

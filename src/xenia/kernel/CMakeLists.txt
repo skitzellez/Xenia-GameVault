@@ -32,6 +32,10 @@ if(LINUX)
     udev
   )
 endif()
+if(XENIA_BUILD_UWP)
+  # Game Vault: the Mozilla CA bundle for curl's mbedTLS (no system store reachable through curl on Xbox)
+  target_link_libraries(xenia-kernel PRIVATE cacert)
+endif()
 
 xe_target_defaults(xenia-kernel)
 

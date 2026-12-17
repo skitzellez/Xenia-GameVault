@@ -14,10 +14,11 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/xam/user_profile.h"
 
-#include <algorithm>
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/stb/stb_image.h"
+#if !XE_PLATFORM_WINRT
 #include "xenia/app/discord/discord_presence.h"
+#endif
 #include "xenia/base/threading.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
@@ -27,12 +28,18 @@
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
-#include "xenia/kernel/xconfig.h"
 #include "xenia/ui/imgui_host_notification.h"
 
 DECLARE_int32(discord_presence_user_index);
 
+#if XE_PLATFORM_WINRT
+// Game Vault (Xbox app): no Discord client on the console.
+namespace cvars {
+constexpr bool discord = false;
+}  // namespace cvars
+#else
 DECLARE_bool(discord);
+#endif
 
 namespace xe {
 namespace kernel {
@@ -742,13 +749,6 @@ void UserTracker::UpdateSpaInfo(SpaInfo* spa_info) {
     return;
   }
 
-  // First, ensure the title is added to all tracked users' played lists
-  // This creates the necessary GPD entries before we try to update them
-  for (const uint64_t xuid : tracked_xuids_) {
-    AddTitleToPlayedList(xuid);
-  }
-
-  // Now update existing GPD files with latest SPA data
   UpdateProfileGpd();
   UpdateTitleGpdFile();
   UpdateMissingAchievemntsIcons();
@@ -1203,7 +1203,7 @@ void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
   }
 
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
-  if (!user || !spa_data_) {
+  if (!user) {
     return;
   }
 
@@ -1241,7 +1241,7 @@ std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
   }
 
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
-  if (!user || !spa_data_) {
+  if (!user) {
     return std::nullopt;
   }
 
@@ -1414,10 +1414,10 @@ bool UserTracker::UpdateUserIcon(uint64_t xuid,
   XTileType icon_type = XTileType::kGameIcon;
 
   if (std::pair<uint16_t, uint16_t>(width, height) == kProfileIconSize) {
-    icon_type = XTileType::kPersonalGamerTile;
+    icon_type = XTileType::kGamerTile;
   } else if (std::pair<uint16_t, uint16_t>(width, height) ==
              kProfileIconSizeSmall) {
-    icon_type = XTileType::kPersonalGamerTileSmall;
+    icon_type = XTileType::kGamerTileSmall;
   } else {
     return false;
   }
@@ -1756,7 +1756,9 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
       }
     }
 
+#if !XE_PLATFORM_WINRT
     xe::discord::DiscordPresence::Update();
+#endif
   }
 
   const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();

@@ -980,6 +980,8 @@ bool xeDrawProfileContent(xe::ui::ImGuiDrawer* imgui_drawer,
                           uint64_t* selected_xuid) {
   const ImVec2 start_position = ImGui::GetCursorPos();
 
+  const bool is_signed_in = user_index != XUserIndexAny;
+
   // Calculate the size for the selectable based on icon + text
   const float text_height = ImGui::GetTextLineHeight() * 3;  // 3 lines of text
   const ImVec2 content_size =
@@ -1317,7 +1319,7 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
       ImGui::CloseCurrentPopup();
     }
 
-    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
+    ImGui::PushFont(nullptr);
 
     const bool max_friends = kernel_state()->friends_manager()->GetFriendsCount(
                                  profile->xuid()) >= X_ONLINE_MAX_FRIENDS;
@@ -1476,7 +1478,7 @@ bool xeDrawFriendsContent(
                              ImGuiWindowFlags_NoCollapse |
                                  ImGuiWindowFlags_AlwaysAutoResize |
                                  ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
-    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
+    ImGui::PushFont(nullptr);
 
     if (!args.add_friend_args.add_friend_open &&
         !args.add_friend_args.search_filter_context_open &&
@@ -1836,7 +1838,7 @@ bool xeDrawSessionsContent(
                              ImGuiWindowFlags_NoCollapse |
                                  ImGuiWindowFlags_AlwaysAutoResize |
                                  ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
-    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
+    ImGui::PushFont(nullptr);
 
     if (ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceRight, false)) {
       ImGui::CloseCurrentPopup();
@@ -2489,14 +2491,12 @@ dword_result_t XamShowGamerCardUIForXUID_entry(dword_t user_index,
       return X_ERROR_ACCESS_DENIED;
     }
 
-    kernel_state()->xam_state()->SetUIActive(true);
-
     auto close = [](ui::GamercardFromXUIDUI* dialog) -> void {};
 
     const Emulator* emulator = kernel_state()->emulator();
     xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
     return xeXamDispatchDialogAsync<ui::GamercardFromXUIDUI>(
-        [&]() { return new ui::GamercardFromXUIDUI(imgui_drawer, xuid, user); },
+        new ui::GamercardFromXUIDUI(imgui_drawer, xuid, user),
         close);
   }
 
@@ -2537,7 +2537,7 @@ dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
   auto close = [](ui::FriendsUI* dialog) -> void {};
 
   return xeXamDispatchDialogAsync<ui::FriendsUI>(
-      [&]() { return new ui::FriendsUI(imgui_drawer, user); }, close);
+        new ui::FriendsUI(imgui_drawer, user), close);
 }
 DECLARE_XAM_EXPORT1(XamShowFriendsUI, kUserProfiles, kImplemented);
 
@@ -2575,7 +2575,7 @@ dword_result_t XamShowCommunitySessionsUI_entry(dword_t user_index,
   auto close = [](ui::ShowCommunitySessionsUI* dialog) -> void {};
 
   return xeXamDispatchDialogAsync<ui::ShowCommunitySessionsUI>(
-      [&]() { return new ui::ShowCommunitySessionsUI(imgui_drawer, user); },
+        new ui::ShowCommunitySessionsUI(imgui_drawer, user),
       close);
 }
 DECLARE_XAM_EXPORT1(XamShowCommunitySessionsUI, kUserProfiles, kImplemented);

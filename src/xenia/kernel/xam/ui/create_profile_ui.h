@@ -33,7 +33,8 @@ struct CreateProfileUIArgs {
 
 class CreateProfileUI final : public XamDialog {
  public:
-  CreateProfileUI(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator)
+  CreateProfileUI(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
+                  bool with_migration = false)
       : XamDialog(imgui_drawer), emulator_(emulator) {
     create_profile_args_.migration = with_migration;
     Initialize();
@@ -49,6 +50,7 @@ class CreateProfileUI final : public XamDialog {
   void Initialize();
 
   Emulator* emulator_;
+  CreateProfileUIArgs create_profile_args_ = {};
 };
 
 void ApplyNewProfileDefaults(KernelState* kernel_state, uint64_t xuid,

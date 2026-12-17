@@ -232,8 +232,8 @@ UserProfile* ProfileManager::GetProfileLive(const uint64_t xuid) const {
   return GetProfile(user_index);
 }
 
-UserProfile* ProfileManager::GetProfileLive(const uint64_t xuid) const {
-  uint8_t user_index = GetUserIndexAssignedToLiveProfile(xuid);
+UserProfile* ProfileManager::GetProfile(const uint64_t xuid) const {
+  uint8_t user_index = GetUserIndexAssignedToProfile(xuid);
 
   if (user_index >= XUserMaxUserCount) {
     return nullptr;
@@ -320,6 +320,47 @@ bool ProfileManager::LoadAccount(const uint64_t xuid) {
 
   accounts_.insert_or_assign(xuid, tmp_acct);
   return true;
+}
+
+std::vector<uint8_t> ProfileManager::GetAccountIcon(const uint64_t xuid,
+                                                    const XTileType tile_type) {
+  if (const auto profile = GetProfile(xuid); profile) {
+    const auto icon = profile->GetProfileIcon(tile_type);
+    return {icon.begin(), icon.end()};
+  }
+
+  if (!accounts_.contains(xuid) || !kTileFileNames.contains(tile_type)) {
+    return {};
+  }
+
+  if (!MountProfile(xuid)) {
+    return {};
+  }
+
+  const std::string guest_path = fmt::format(kDefaultMountFormat, xuid) +
+                                 ":\\" + kTileFileNames.at(tile_type);
+
+  std::vector<uint8_t> icon_data;
+
+  xe::vfs::File* file = nullptr;
+  xe::vfs::FileAction action = {};
+  const X_STATUS status = kernel_state_->file_system()->OpenFile(
+      nullptr, guest_path, xe::vfs::FileDisposition::kOpen,
+      xe::vfs::FileAccess::kFileReadData, false, true, &file, &action);
+
+  if (XSUCCEEDED(status) && file && file->entry()) {
+    icon_data.resize(file->entry()->size());
+
+    size_t bytes_read = 0;
+    file->ReadSync(std::span<uint8_t>(icon_data.data(), icon_data.size()), 0,
+                   &bytes_read);
+    file->Destroy();
+
+    icon_data.resize(bytes_read);
+  }
+
+  DismountProfile(xuid);
+  return icon_data;
 }
 
 bool ProfileManager::MountProfile(const uint64_t xuid, std::string mount_path) {
@@ -927,6 +968,8 @@ std::vector<ScannedTitleInfo> ProfileManager::ScanAllProfilesForTitles() const {
             });
 
   return result;
+}
+
 bool ProfileManager::ModifyAccount(
     const uint64_t xuid, X_XAMACCOUNTINFO& account,
     std::function<bool(X_XAMACCOUNTINFO& account)> action) {

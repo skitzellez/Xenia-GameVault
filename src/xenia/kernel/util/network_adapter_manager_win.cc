@@ -274,7 +274,11 @@ int32_t NetworkAdapterManager::GetBestInterfaceIfIndex() {
   const in_addr destAddr = ip_to_in_addr("8.8.8.8");
 
   DWORD bestIfIndex = 0;
-  DWORD result = GetBestInterface(destAddr.S_un.S_addr, &bestIfIndex);
+  // GetBestInterfaceEx is the form UWP (Xbox) apps may call.
+  sockaddr_in dest = {};
+  dest.sin_family = AF_INET;
+  dest.sin_addr = destAddr;
+  DWORD result = GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&dest), &bestIfIndex);
 
   if (result != NO_ERROR) {
     XELOGI("Error finding best interface: {}", result);

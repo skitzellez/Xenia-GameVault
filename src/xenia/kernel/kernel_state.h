@@ -500,10 +500,12 @@ class KernelState {
     uint64_t id;
     bool running;
     bool cancelled;
+    X_HANDLE thread_handle;  // the thread that started it (gets the APC)
   };
 
   void SetOverlappedCompletion(uint32_t overlapped_ptr, X_RESULT result,
-                               uint32_t extended_error, uint32_t length);
+                               uint32_t extended_error, uint32_t length,
+                               X_HANDLE thread_handle);
 
   std::unordered_map<uint32_t, DeferredOverlappedRequest>
       deferred_overlapped_requests_;

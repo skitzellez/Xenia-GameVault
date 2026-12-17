@@ -11,7 +11,7 @@
 
 #include "xenia/base/platform.h"
 
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_WINRT
 // Generated from third_party/cacert/cacert.pem (third_party/CMakeLists.txt).
 extern "C" const unsigned char xe_cacert_pem[];
 extern "C" const size_t xe_cacert_pem_size;
@@ -22,7 +22,7 @@ namespace kernel {
 namespace util {
 
 CURLcode SetCurlCABundle(CURL* curl) {
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_WINRT
   curl_blob blob = {};
   blob.data = const_cast<unsigned char*>(xe_cacert_pem);
   blob.len = xe_cacert_pem_size;

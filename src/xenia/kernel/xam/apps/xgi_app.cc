@@ -424,12 +424,6 @@ X_HRESULT XgiApp::HandleMessage(uint32_t message, uint32_t buffer_ptr,
       if (!session) {
         return X_E_INVALIDARG;
       }
-      // Arbitrated peer networking needs the multiplayer privilege, which only
-      // Live users hold.
-      if (flags & SessionFlags::PEER_NETWORK &&
-          flags & SessionFlags::ARBITRATION && !live) {
-        return 0x80155201;  // X_ONLINE_E_SESSION_INSUFFICIENT_PRIVILEGES
-      }
 
       const auto result = session->CreateSession(
           data->user_index, data->num_slots_public, data->num_slots_private,

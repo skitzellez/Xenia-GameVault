@@ -296,19 +296,6 @@ X_HRESULT XLiveBaseApp::ExecuteDispatchMessage(uint32_t message,
       XELOGD("XPresenceUnsubscribe({:08X}, {:08X})", buffer_ptr, buffer_length);
       return XPresenceUnsubscribe(buffer_ptr, buffer_length);
     }
-    case 0x0005800E: {
-      // XUserMuteListQuery. The buffer ends in the result code and
-      // buffer_length holds the address of the BOOL result. No mute list is
-      // kept so nobody is muted.
-      if (buffer_ptr) {
-        xe::store_and_swap<uint32_t>(buffer + 0x10, X_ERROR_SUCCESS);
-      }
-      if (buffer_length) {
-        xe::store_and_swap<uint32_t>(memory_->TranslateVirtual(buffer_length),
-                                     0);
-      }
-      return X_E_SUCCESS;
-    }
     case 0x00058020: {
       XELOGD("XFriendsCreateEnumerator({:08X}, {:08X})", buffer_ptr,
              buffer_length);
@@ -847,30 +834,6 @@ X_HRESULT XLiveBaseApp::XOnlineGetServiceInfo(uint32_t serviceid,
   for (const auto& service_info : services->ServicesResults()) {
     if (service_info.id == serviceid) {
       *service_info_ptr = service_info;
-    }
-    case 0x00058017: {
-      XELOGD("UserFindUsers({:08X}, {:08X})", buffer_ptr, buffer_length);
-      return X_E_SUCCESS;
-    }
-    case 0x00058035: {
-      // Fixes Xbox Live error for 513107D9
-      // Required for 534507D4
-      XELOGD("XLiveBaseUnk58035({:08X}, {:08X}) unimplemented", buffer_ptr,
-             buffer_length);
-      return X_E_SUCCESS;
-    }
-    case 0x00050036: {
-      XELOGD("XOnlineQuerySearch({:08X}, {:08X}) unimplemented", buffer_ptr,
-             buffer_length);
-      return X_E_SUCCESS;
-    }
-    case 0x00050009: {
-      // XStorageDownloadToMemory. There is no storage server so no file is
-      // ever found. Success would leave the title's buffer unfilled and
-      // 434D083D parses that as its server setup file.
-      XELOGD("XStorageDownloadToMemory({:08X}, {:08X})", buffer_ptr,
-             buffer_length);
-      return 0x8015C004;  // X_ONLINE_E_STORAGE_FILE_NOT_FOUND
     }
   }
 

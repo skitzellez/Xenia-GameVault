@@ -241,7 +241,7 @@ std::queue<std::string> AttributeStringFormatter::GetPresenceFormatSpecifiers()
       std::wstring(attribute_string_.begin(), attribute_string_.end());
 
   while (std::regex_search(attribute_string, match,
-                           format_specifier_replace_fragment_regex_)) {
+                           FormatSpecifierReplaceFragmentRegex())) {
     for (const auto& presence : match) {
       const std::wstring u16presence = presence.str();
 

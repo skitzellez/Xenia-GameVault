@@ -1184,7 +1184,8 @@ bool GvLoadState(Emulator* emulator, const std::filesystem::path& path,
     } else if (object->type == uint32_t(kernel::XObject::Type::Timer)) {
       restored = kernel::XTimer::GvRestore(emulator->kernel_state(), &stream);
     } else if (object->type == uint32_t(kernel::XObject::Type::Session)) {
-      restored = kernel::XSession::GvRestore(emulator->kernel_state(), &stream);
+      // Online sessions (Xbox Live code from Xenia Netplay) are not kept in save states: they live on the server.
+      restored = nullptr;
     } else {
       restored = kernel::XObject::Restore(emulator->kernel_state(), kernel::XObject::Type(object->type), &stream);
     }
@@ -1220,10 +1221,6 @@ bool GvLoadState(Emulator* emulator, const std::filesystem::path& path,
   for (auto& [object, record] : kept) {
     if (object->type() == kernel::XObject::Type::File) {
       static_cast<kernel::XFile*>(object)->set_position(record->file_position);
-    }
-    if (object->type() == kernel::XObject::Type::Session && record->restorable && !record->blob.empty()) {
-      ByteStream stream(record->blob.data(), record->blob.size());
-      static_cast<kernel::XSession*>(object)->GvApply(&stream);
     }
   }
   for (auto& object : table->GetAllObjects()) {

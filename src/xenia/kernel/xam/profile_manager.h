@@ -123,6 +123,8 @@ class ProfileManager {
 
   bool ConvertToOfflineProfile(const uint64_t xuid);
 
+  std::vector<uint8_t> GetAccountIcon(const uint64_t xuid,
+                                      const XTileType tile_type);
   bool MountProfile(const uint64_t xuid, std::string mount_path = "");
   bool DismountProfile(const uint64_t xuid);
 

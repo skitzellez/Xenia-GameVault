@@ -501,16 +501,16 @@ dword_result_t NetDll_WSAWaitForMultipleEvents_entry(dword_t num_events,
   const uint32_t wait_type =
       wait_all ? X_KWAIT_REASON::WaitAll : X_KWAIT_REASON::WaitAny;
 
-  const auto timeout_ticks = XObject::MsToTimeoutTicks(timeout);
+  // INFINITE (0xFFFFFFFF) waits forever; otherwise a relative time in 100 ns units.
   uint64_t timeout_wait =
-      timeout_ticks ? static_cast<uint64_t>(*timeout_ticks) : 0;
-  uint64_t* timeout_ptr = timeout_ticks ? &timeout_wait : nullptr;
+      static_cast<uint64_t>(int64_t(-10000) * int64_t(timeout));
+  uint64_t* timeout_ptr = timeout == UINT32_MAX ? nullptr : &timeout_wait;
 
   X_STATUS result = 0;
 
   while (true) {
     result = xboxkrnl::xeNtWaitForMultipleObjectsEx(
-        num_events, events, wait_type, X_KPROCESSOR_MODE::UserMode, alertable,
+        num_events, events, wait_type, 1 /* UserMode */, alertable,
         timeout_ptr);
 
     if (XFAILED(result)) {

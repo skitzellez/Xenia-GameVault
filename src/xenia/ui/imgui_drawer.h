@@ -42,6 +42,13 @@ using IconsData = std::map<uint32_t, std::span<const uint8_t>>;
 
 constexpr ImVec2 default_image_icon_size = ImVec2(64.f, 64.f);
 
+// Dialog buttons for the Xbox Live screens (from Xenia Netplay).
+ImVec2 DialogButtonSize();
+// Right-aligns the next `count` dialog buttons on this line.
+void RightAlignDialogButtons(int count);
+// Green when primary, grey otherwise.
+bool DialogButton(const char* label, bool primary);
+
 class ImGuiDrawer : public WindowInputListener, public UIDrawer {
  public:
   ImGuiDrawer(Window* window, size_t z_order);
@@ -96,9 +103,6 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   }
   ImmediateTexture* GetLoadingTileIcon() { return loading_tile_icon_.get(); }
 
-  // For PushFont(nullptr, size). style.FontSizeBase changes with each PushFont.
-  float GetFontSize() const { return font_size_; }
-  float GetTitleFontSize() const { return font_size_ + kTitleFontSizeIncrease; }
 
   bool HasOpenDialogs() const { return !dialogs_.empty(); }
   void LoadInputSystem(hid::InputSystem* input_system);

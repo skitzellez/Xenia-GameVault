@@ -490,9 +490,21 @@ add_library(mbedtls STATIC
   mbedtls/library/sha512.c
 )
 target_include_directories(mbedtls PUBLIC mbedtls/include mbedtls-xenia)
+if(XENIA_BUILD_UWP)
+  # Game Vault: the Xbox app takes all of mbedTLS (its default config, a superset of the crypto modules above) so
+  # curl has TLS for Xbox Live services: curl's Schannel is not available to UWP apps.
+  file(GLOB _xe_mbedtls_all CONFIGURE_DEPENDS mbedtls/library/*.c)
+  target_sources(mbedtls PRIVATE ${_xe_mbedtls_all})
+  set_source_files_properties(${_xe_mbedtls_all} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  target_link_libraries(mbedtls PUBLIC bcrypt)
+  target_compile_definitions(mbedtls PUBLIC
+    "MBEDTLS_CONFIG_FILE=\"xenia_mbedtls_tls_config.h\""
+  )
+else()
 target_compile_definitions(mbedtls PUBLIC
   "MBEDTLS_CONFIG_FILE=\"xenia_mbedtls_config.h\""
 )
+endif()
 
 # ==============================================================================
 # miniaudio (header-only)
@@ -1551,7 +1563,21 @@ if(WIN32 OR LINUX)
   set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
   set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
 
-  if(WIN32)
+  if(XENIA_BUILD_UWP)
+    # Game Vault: UWP apps have no Schannel in curl; TLS through the in-tree mbedTLS (all of it, above).
+    set(SHARE_LIB_OBJECT OFF)
+    set(HAVE_WIN32_WINNT "")
+    set(CURL_USE_SCHANNEL OFF CACHE BOOL "" FORCE)
+    set(CURL_WINDOWS_SSPI OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_WOLFSSL OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_MBEDTLS ON CACHE BOOL "" FORCE)
+    set(MBEDTLS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mbedtls/include CACHE PATH "" FORCE)
+    set(MBEDTLS_LIBRARY mbedtls CACHE STRING "" FORCE)
+    set(MBEDX509_LIBRARY mbedtls CACHE STRING "" FORCE)
+    set(MBEDCRYPTO_LIBRARY mbedtls CACHE STRING "" FORCE)
+    set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)
+    set(CURL_CA_PATH "none" CACHE STRING "" FORCE)
+  elseif(WIN32)
     # Only the static library is built, so skip the shared object target.
     set(SHARE_LIB_OBJECT OFF)
     # curl compiles a test file on every configure to read _WIN32_WINNT, only
@@ -1588,7 +1614,7 @@ if(WIN32 OR LINUX)
   unset(BUILD_TESTING)
 endif()
 
-if(LINUX)
+if(LINUX OR XENIA_BUILD_UWP)
   # ============================================================================
   # cacert (Mozilla CA bundle from https://curl.se/docs/caextract.html)
   # ============================================================================
@@ -1617,4 +1643,6 @@ set(UPNPC_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
 set(UPNPC_NO_INSTALL ON CACHE BOOL "" FORCE)
+# Game Vault: Windows 10 headers; miniupnp's XP default (0x0501) breaks the winsock headers in UWP builds.
+set(MINIUPNPC_TARGET_WINDOWS_VERSION "0x0A00" CACHE STRING "" FORCE)
 add_subdirectory(miniupnp/miniupnpc EXCLUDE_FROM_ALL)
