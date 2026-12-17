@@ -16,6 +16,9 @@
 #include "third_party/libcurl/include/curl/curl.h"
 // clang-format on
 
+#include <chrono>
+#include <thread>
+
 #include "xenia/base/async.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -467,9 +470,51 @@ void XLiveAPI::clearXnaddrCache() {
   macAddressCache.clear();
 }
 
-// Request data from the server
+// GV: the public server sometimes answers 503 for a moment, e.g. 12-17
+// POST /v1/players at game start: the player was never registered, so every
+// session it hosted was refused ("Player not found"). Busy answers are tried
+// again, up to 3 times, 1 s then 2 s apart. A POST whose connection failed is
+// not repeated: the server may have done it already.
+namespace {
+constexpr int kLiveTries = 3;
+bool LiveServerBusy(uint64_t http_code) {
+  return http_code == 429 || http_code == 502 || http_code == 503 ||
+         http_code == 504;
+}
+}  // namespace
+
 std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
                                                       uint32_t timeout) {
+  for (int attempt = 1;; ++attempt) {
+    auto response = GetOnce(endpoint, timeout);
+    const uint64_t code = response ? response->StatusCode() : 0;
+    if (attempt >= kLiveTries || !(code == 0 || LiveServerBusy(code))) {
+      return response;
+    }
+    XELOGW("XLiveAPI::Get: server answered {}, trying again ({} of {})", code,
+           attempt + 1, kLiveTries);
+    std::this_thread::sleep_for(std::chrono::seconds(attempt));
+  }
+}
+
+std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
+                                                       const uint8_t* data,
+                                                       size_t data_size) {
+  for (int attempt = 1;; ++attempt) {
+    auto response = PostOnce(endpoint, data, data_size);
+    const uint64_t code = response ? response->StatusCode() : 0;
+    if (attempt >= kLiveTries || !LiveServerBusy(code)) {
+      return response;
+    }
+    XELOGW("XLiveAPI::Post: server answered {}, trying again ({} of {})", code,
+           attempt + 1, kLiveTries);
+    std::this_thread::sleep_for(std::chrono::seconds(attempt));
+  }
+}
+
+// Request data from the server
+std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::GetOnce(std::string endpoint,
+                                                          uint32_t timeout) {
   response_data chunk = {};
   CURL* curl_handle = curl_easy_init();
   CURLcode result;
@@ -529,9 +574,8 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
 }
 
 // Send data to the server
-std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
-                                                       const uint8_t* data,
-                                                       size_t data_size) {
+std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::PostOnce(
+    std::string endpoint, const uint8_t* data, size_t data_size) {
   response_data chunk = {};
   CURL* curl_handle = curl_easy_init();
   CURLcode result;

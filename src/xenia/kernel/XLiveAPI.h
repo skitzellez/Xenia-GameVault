@@ -337,6 +337,12 @@ class XLiveAPI {
 
   static std::unique_ptr<HTTPResponseObjectJSON> Get(
       const std::string endpoint, const uint32_t timeout = 0);
+  // GV: one try each; Get and Post retry these when the server is busy.
+  static std::unique_ptr<HTTPResponseObjectJSON> GetOnce(
+      const std::string endpoint, const uint32_t timeout);
+  std::unique_ptr<HTTPResponseObjectJSON> PostOnce(const std::string endpoint,
+                                                   const uint8_t* data,
+                                                   size_t data_size);
 
   std::unique_ptr<HTTPResponseObjectJSON> Post(const std::string endpoint,
                                                const uint8_t* data,
