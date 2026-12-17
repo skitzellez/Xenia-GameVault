@@ -43,7 +43,9 @@ DEFINE_string(systemlink_transport, "tunnel",
               "to other Xenia instances on this LAN and is the better choice "
               "for Xenia-to-Xenia play. \"kai\" goes through an XLink Kai "
               "engine, which reaches Xbox 360 consoles and players over the "
-              "internet. \"off\" turns System Link off for every title. While "
+              "internet. \"online\" goes through the Game Vault relay to the "
+              "other Game Vault players of the same game over the internet. "
+              "\"off\" turns System Link off for every title. While "
               "systemlink_cross_platform is on, titles with cross-platform "
               "System Link use the local network in place of the tunnel or "
               "Kai.",
@@ -68,6 +70,15 @@ DEFINE_string(systemlink_kai_engine, "127.0.0.1",
 DEFINE_int32(systemlink_tunnel_port, 36020,
              "UDP port of the System Link tunnel, the same on every instance.",
              "Network");
+DEFINE_string(systemlink_online_relay, "138.197.207.229:36030",
+              "IPv4 address and UDP port of the Game Vault relay for the "
+              "\"online\" transport.",
+              "Network");
+DEFINE_string(systemlink_online_room, "",
+              "Private room for the \"online\" transport: only players with "
+              "the same room (and game) see each other. Empty is the game's "
+              "open room.",
+              "Network");
 DEFINE_string(systemlink_tunnel_address, "255.255.255.255",
               "Where the System Link tunnel sends: the LAN broadcast address "
               "or the IPv4 address of one other instance.",
@@ -153,8 +164,31 @@ std::optional<uint32_t> ParseAddress(const std::string& text) {
   return address.to_uint();
 }
 
+// "a.b.c.d:port" to a host-order endpoint.
+std::optional<net::secure::UdpEndpoint> ParseEndpoint(const std::string& text) {
+  const size_t colon = text.rfind(':');
+  if (colon == std::string::npos) {
+    XELOGE("System Link: \"{}\" has no port", text);
+    return std::nullopt;
+  }
+  const auto address = ParseAddress(text.substr(0, colon));
+  int port = 0;
+  for (char c : text.substr(colon + 1)) {
+    if (c < '0' || c > '9' || port > 0xFFFF) {
+      port = 0;
+      break;
+    }
+    port = port * 10 + (c - '0');
+  }
+  if (!address || port <= 0 || port > 0xFFFF) {
+    XELOGE("System Link: \"{}\" is not an address and port", text);
+    return std::nullopt;
+  }
+  return net::secure::UdpEndpoint{*address, uint16_t(port)};
+}
+
 std::unique_ptr<net::secure::PacketTransport> OpenTransport(
-    const net::secure::Mac& mac) {
+    const net::secure::Mac& mac, uint32_t title_id) {
   const std::string& name = cvars::systemlink_transport;
   std::string error;
   std::unique_ptr<net::secure::PacketTransport> transport;
@@ -177,6 +211,30 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
     }
     transport = net::secure::OpenUdpTunnelTransport(
         mac, uint16_t(port), {{*destination, uint16_t(port)}}, error);
+  } else if (name == "online") {
+    const auto relay = ParseEndpoint(cvars::systemlink_online_relay);
+    if (!relay) {
+      return nullptr;
+    }
+    // One room per game; a private room adds its name. Only letters and
+    // digits go in, at most 16.
+    std::string room = fmt::format("{:08X}", title_id);
+    std::string extra;
+    for (char c : cvars::systemlink_online_room) {
+      if (extra.size() < 16 && ((c >= '0' && c <= '9') ||
+                                (c >= 'A' && c <= 'Z') ||
+                                (c >= 'a' && c <= 'z'))) {
+        extra += c;
+      }
+    }
+    if (!extra.empty()) {
+      room += "-" + extra;
+    }
+    transport = net::secure::OpenRelayTransport(mac, *relay, room, error);
+    if (transport) {
+      XELOGI("System Link: online through the Game Vault relay, room {}",
+             extra.empty() ? std::string("open") : std::string("private"));
+    }
   } else {
     XELOGE("System Link: unknown transport \"{}\"", name);
     return nullptr;
@@ -291,7 +349,8 @@ std::unique_ptr<net::SystemLink> CreateSystemLink(KernelState* kernel_state,
     association.cross_platform.emplace();
     transport = OpenCrossPlatformTransport(*association.cross_platform, port);
   } else {
-    transport = OpenTransport(kernel_state->xconfig()->mac_address());
+    transport = OpenTransport(kernel_state->xconfig()->mac_address(),
+                              execution->title_id);
   }
   if (!transport) {
     return nullptr;

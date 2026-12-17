@@ -277,12 +277,24 @@ class UdpTunnelTransport final : public PacketTransport {
     return socket_.Open(0, port, true, error);
   }
 
+  // Relay mode: this socket gets its own port, and |hello| goes to every
+  // destination now and then every kHelloMs.
+  bool OpenRelay(std::vector<uint8_t> hello, std::string& error) {
+    hello_ = std::move(hello);
+    if (!socket_.Open(0, 0, false, error)) {
+      return false;
+    }
+    SayHello();
+    return true;
+  }
+
   Mac identity() const override { return mac_; }
   uint32_t mtu() const override { return kMtu; }
   bool healthy() const override { return healthy_; }
 
   int Send(std::span<const uint8_t> frame) override {
     RefreshTargets();
+    SayHello();
     out_.assign(kTag.begin(), kTag.end());
     out_.insert(out_.end(), frame.begin(), frame.end());
     if (frame.size() >= kEthernetHeaderSize) {
@@ -314,9 +326,14 @@ class UdpTunnelTransport final : public PacketTransport {
       if (now >= deadline) {
         return false;
       }
+      SayHello();
+      uint32_t wait_ms = uint32_t(deadline - now);
+      if (!hello_.empty()) {
+        wait_ms = std::min<uint32_t>(wait_ms, kHelloMs);
+      }
       std::span<const uint8_t> data;
       udp::endpoint sender;
-      auto ec = socket_.ReceiveFor(data, sender, uint32_t(deadline - now));
+      auto ec = socket_.ReceiveFor(data, sender, wait_ms);
       if (!ec || Transient(*ec)) {
         continue;
       }
@@ -364,6 +381,28 @@ class UdpTunnelTransport final : public PacketTransport {
 
  private:
   static constexpr std::string_view kTag = "XESL";
+  static constexpr uint64_t kHelloMs = 4000;
+
+  // Send and Receive run on different threads, so the time is atomic.
+  void SayHello() {
+    if (hello_.empty()) {
+      return;
+    }
+    const uint64_t now = Now();
+    uint64_t due = next_hello_.load();
+    if (now < due || !next_hello_.compare_exchange_strong(due, now + kHelloMs)) {
+      return;
+    }
+    if (hello_targets_.empty()) {
+      for (const auto& destination : destinations_) {
+        hello_targets_.push_back(ToAsio(destination));
+      }
+    }
+    for (const auto& target : hello_targets_) {
+      socket_.SendTo(hello_, target);
+    }
+  }
+
   static constexpr size_t kPeerLimit = 256;
   // A MAC quiet for this long at an address no longer shares it, which is how
   // a restarted instance's old MAC looks.
@@ -430,6 +469,9 @@ class UdpTunnelTransport final : public PacketTransport {
   Mac mac_;
   std::vector<UdpEndpoint> destinations_;
   std::vector<udp::endpoint> targets_;
+  std::vector<uint8_t> hello_;
+  std::vector<udp::endpoint> hello_targets_;
+  std::atomic<uint64_t> next_hello_{0};
   uint64_t next_refresh_ = 0;
   // Where and when each peer was last heard.
   std::map<Mac, Heard> peers_;
@@ -610,6 +652,21 @@ std::unique_ptr<PacketTransport> OpenUdpTunnelTransport(
   auto transport =
       std::make_unique<UdpTunnelTransport>(mac, std::move(destinations));
   if (!transport->Open(port, error)) {
+    return nullptr;
+  }
+  return transport;
+}
+
+std::unique_ptr<PacketTransport> OpenRelayTransport(const Mac& mac,
+                                                    UdpEndpoint relay,
+                                                    const std::string& room,
+                                                    std::string& error) {
+  // "GVHL", protocol 1, then the room name.
+  std::vector<uint8_t> hello = {'G', 'V', 'H', 'L', 1};
+  hello.insert(hello.end(), room.begin(), room.end());
+  auto transport = std::make_unique<UdpTunnelTransport>(
+      mac, std::vector<UdpEndpoint>{relay});
+  if (!transport->OpenRelay(std::move(hello), error)) {
     return nullptr;
   }
   return transport;
