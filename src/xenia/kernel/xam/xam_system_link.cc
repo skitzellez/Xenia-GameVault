@@ -43,7 +43,7 @@ DEFINE_string(systemlink_transport, "tunnel",
               "to other Xenia instances on this LAN and is the better choice "
               "for Xenia-to-Xenia play. \"kai\" goes through an XLink Kai "
               "engine, which reaches Xbox 360 consoles and players over the "
-              "internet. \"online\" goes through the Game Vault relay to the "
+              "internet. \"linkplay\" (Link Play) goes through the Game Vault relay to the "
               "other Game Vault players of the same game over the internet. "
               "\"off\" turns System Link off for every title. While "
               "systemlink_cross_platform is on, titles with cross-platform "
@@ -70,12 +70,12 @@ DEFINE_string(systemlink_kai_engine, "127.0.0.1",
 DEFINE_int32(systemlink_tunnel_port, 36020,
              "UDP port of the System Link tunnel, the same on every instance.",
              "Network");
-DEFINE_string(systemlink_online_relay, "138.197.207.229:36030",
+DEFINE_string(systemlink_linkplay_relay, "138.197.207.229:36030",
               "IPv4 address and UDP port of the Game Vault relay for the "
-              "\"online\" transport.",
+              "\"linkplay\" transport.",
               "Network");
-DEFINE_string(systemlink_online_room, "",
-              "Private room for the \"online\" transport: only players with "
+DEFINE_string(systemlink_linkplay_room, "",
+              "Private room for the \"linkplay\" transport: only players with "
               "the same room (and game) see each other. Empty is the game's "
               "open room.",
               "Network");
@@ -211,8 +211,8 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
     }
     transport = net::secure::OpenUdpTunnelTransport(
         mac, uint16_t(port), {{*destination, uint16_t(port)}}, error);
-  } else if (name == "online") {
-    const auto relay = ParseEndpoint(cvars::systemlink_online_relay);
+  } else if (name == "linkplay") {
+    const auto relay = ParseEndpoint(cvars::systemlink_linkplay_relay);
     if (!relay) {
       return nullptr;
     }
@@ -220,7 +220,7 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
     // digits go in, at most 16.
     std::string room = fmt::format("{:08X}", title_id);
     std::string extra;
-    for (char c : cvars::systemlink_online_room) {
+    for (char c : cvars::systemlink_linkplay_room) {
       if (extra.size() < 16 && ((c >= '0' && c <= '9') ||
                                 (c >= 'A' && c <= 'Z') ||
                                 (c >= 'a' && c <= 'z'))) {
@@ -232,7 +232,7 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
     }
     transport = net::secure::OpenRelayTransport(mac, *relay, room, error);
     if (transport) {
-      XELOGI("System Link: online through the Game Vault relay, room {}",
+      XELOGI("System Link: Link Play through the Game Vault relay, room {}",
              extra.empty() ? std::string("open") : std::string("private"));
     }
   } else {

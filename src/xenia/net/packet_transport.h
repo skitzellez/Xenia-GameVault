@@ -60,7 +60,7 @@ std::unique_ptr<PacketTransport> OpenUdpTunnelTransport(
     const Mac& mac, uint16_t port, std::vector<UdpEndpoint> destinations,
     std::string& error);
 
-// Game Vault online play: sends every frame to the Game Vault relay at |relay|
+// Game Vault Link Play (System Link over the internet, not Xbox Live): sends every frame to the Game Vault relay at |relay|
 // and receives what the relay passes on from the other players in |room|. A
 // hello every few seconds keeps this player in the room and keeps the
 // router's way back open, so nothing needs to be forwarded at home.

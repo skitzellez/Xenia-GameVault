@@ -995,9 +995,9 @@ static void ApplyGameVaultSettings(const std::string_view title_id) {
       {"Console", "user_language",
        [&](const toml::node* n) { return int_in(n, {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 16}); }},
       {"Network", "systemlink_transport",
-       [&](const toml::node* n) { return text_in(n, {"tunnel", "kai", "online", "off"}); }},
-      // Private online room: letters and digits only, at most 16 (the relay address itself is never taken from here)
-      {"Network", "systemlink_online_room",
+       [&](const toml::node* n) { return text_in(n, {"tunnel", "kai", "linkplay", "off"}); }},
+      // Private Link Play room: letters and digits only, at most 16 (the relay address itself is never taken from here)
+      {"Network", "systemlink_linkplay_room",
        [](const toml::node* n) {
          auto v = n->value<std::string>();
          return v && v->size() <= 16 &&
