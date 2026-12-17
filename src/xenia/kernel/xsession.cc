@@ -14,6 +14,9 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/xsession.h"
+#include "xenia/kernel/xam/xam_net_link.h"
+#include "xenia/kernel/xam/xam_system_link.h"
+#include "xenia/net/system_link.h"
 #include "xenia/ui/imgui_host_notification.h"
 
 DECLARE_bool(upnp);
@@ -103,7 +106,8 @@ X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
 
   // Hosting a system link session registers its key with XNet.
   if (HasSessionFlag(static_cast<SessionFlags>(flags), HOST) &&
-      IsSystemlinkSession() && !xam::IsXNetInitialized()) {
+      IsSystemlinkSession() && !xam::linkpath::Active() &&
+      !xam::IsXNetInitialized()) {
     return X_ONLINE_E_SESSION_REGISTER_KEY_FAILED;
   }
 
@@ -147,6 +151,15 @@ X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
     JoinExistingSession(SessionInfo_ptr);
   }
 
+  // Game Vault: a game not on Xbox Live plays System Link through the released path (xam_net_link.cc): its session
+  // key and host address come from System Link, as in Xenia for Game Vault 1.1.8.643.
+  if (xam::linkpath::Active() && (flags & PEER_NETWORK)) {
+    const X_RESULT linked = LinkPathKey(SessionInfo_ptr, HasSessionFlag((SessionFlags)flags, HOST));
+    if (linked != X_ERROR_SUCCESS) {
+      return linked;
+    }
+  }
+
   local_details_.GameType =
       user_tracker->GetGameTypeValue(user_profile->xuid());
   local_details_.GameMode =
@@ -166,6 +179,29 @@ X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
 
   user_tracker->AddOwnedSession(user_profile->xuid(), handle());
 
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::LinkPathKey(XSESSION_INFO* info, bool host) {
+  auto link = xam::GetSystemLink(kernel_state_);
+  if (!link) {
+    return X_ERROR_SUCCESS;
+  }
+  auto& id = *reinterpret_cast<net::KeyId*>(info->sessionID.ab);
+  auto& key = *reinterpret_cast<net::Key*>(info->keyExchangeKey.ab);
+  if (host) {
+    net::SystemLink::CreateKey(id, key, link->cross_platform());
+    std::memcpy(&info->hostAddress, link->identity().data(), sizeof(XNADDR));
+    session_id_ = XNKIDtoUint64(&info->sessionID);
+  }
+  // The title may have registered the key itself.
+  const uint32_t error = link->RegisterKey(id, key);
+  if (error && error != net::kWsaAlready) {
+    XELOGW("XSession: System Link refused the session key, error {}", error);
+    return 0x8015520D;
+  }
+  linkpath_link_ = link;
+  linkpath_key_ = id;
   return X_ERROR_SUCCESS;
 }
 
@@ -283,6 +319,13 @@ X_RESULT XSession::DeleteSession(XGI_SESSION_STATE* state) {
   }
 
   state_ |= STATE_FLAGS_DELETED;
+
+  if (linkpath_key_) {   // Game Vault: the System Link key LinkPathKey registered
+    if (auto link = linkpath_link_.lock()) {
+      link->UnregisterKey(*linkpath_key_);
+    }
+    linkpath_key_.reset();
+  }
 
   if (IsHost() && IsXboxLiveSession()) {
     kernel_state()->GetXboxLiveAPI()->DeleteSession(session_id_);

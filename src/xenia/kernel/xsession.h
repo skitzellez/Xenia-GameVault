@@ -16,6 +16,14 @@
 #include "xenia/kernel/xam/user_property.h"
 #include "xenia/kernel/xnet.h"
 #include "xenia/kernel/xobject.h"
+#include "xenia/net/xnet_secure.h"
+
+#include <memory>
+#include <optional>
+
+namespace xe::net {
+class SystemLink;
+}  // namespace xe::net
 
 namespace xe {
 namespace kernel {
@@ -239,6 +247,11 @@ class XSession : public XObject {
   };
 
  private:
+  // Game Vault: System Link's session key and host address (games not on Xbox Live, xam_net_link.cc)
+  X_RESULT LinkPathKey(XSESSION_INFO* info, bool host);
+  std::weak_ptr<net::SystemLink> linkpath_link_;
+  std::optional<net::KeyId> linkpath_key_;
+
   void PrintSessionDetails();
   void PrintSessionType(SessionFlags flags);
 

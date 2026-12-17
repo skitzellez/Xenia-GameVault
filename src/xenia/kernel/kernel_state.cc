@@ -34,6 +34,7 @@
 #include "xenia/kernel/xnotifylistener.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xsocket.h"
+#include "xenia/kernel/xam/xam_net_link.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/ui/imgui_host_notification.h"
@@ -129,8 +130,13 @@ KernelState::~KernelState() {
 
   // A reclaimed fiber or a pending wait can keep a socket past the table reset
   // so its host socket closes here.
-  for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
-    socket->Close();
+  // (Game Vault: a game not on Xbox Live made the released System Link path's sockets, xam_net_link.cc)
+  if (xam::linkpath::Active()) {
+    xam::linkpath::AbandonSockets(this);
+  } else {
+    for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
+      socket->Close();
+    }
   }
 
   // Delete all objects.
