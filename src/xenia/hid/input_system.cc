@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <fstream>
+#include <deque>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -553,6 +554,39 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
            return driver->GetInputType() == InputType::Keyboard;
          }));
     return connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+  // Game Vault test presses as keystrokes too: menus that read XInputGetKeystroke (Duke Nukem 3D's title) never
+  // saw them in the state. Each change of a pressed button gives a key down or key up for player 1.
+  if (user_index == 0 || user_index == 0xFF) {
+    static uint16_t gv_last = 0;
+    static std::deque<std::pair<uint16_t, uint16_t>> gv_keys;  // virtual key, flags
+    const uint16_t now_buttons = GvPressButtonsNow();
+    if (now_buttons != gv_last) {
+      static const std::pair<uint16_t, uint16_t> kPad[] = {
+          {X_INPUT_GAMEPAD_A, 0x5800},          {X_INPUT_GAMEPAD_B, 0x5801},
+          {X_INPUT_GAMEPAD_X, 0x5802},          {X_INPUT_GAMEPAD_Y, 0x5803},
+          {X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0x5804}, {X_INPUT_GAMEPAD_LEFT_SHOULDER, 0x5805},
+          {X_INPUT_GAMEPAD_DPAD_UP, 0x5810},    {X_INPUT_GAMEPAD_DPAD_DOWN, 0x5811},
+          {X_INPUT_GAMEPAD_DPAD_LEFT, 0x5812},  {X_INPUT_GAMEPAD_DPAD_RIGHT, 0x5813},
+          {X_INPUT_GAMEPAD_START, 0x5814},      {X_INPUT_GAMEPAD_BACK, 0x5815},
+          {X_INPUT_GAMEPAD_LEFT_THUMB, 0x5816}, {X_INPUT_GAMEPAD_RIGHT_THUMB, 0x5817}};
+      for (const auto& [mask, vk] : kPad) {
+        if ((now_buttons ^ gv_last) & mask) {
+          gv_keys.push_back({vk, uint16_t((now_buttons & mask) ? X_INPUT_KEYSTROKE_KEYDOWN
+                                                                : X_INPUT_KEYSTROKE_KEYUP)});
+        }
+      }
+      gv_last = now_buttons;
+    }
+    if (!gv_keys.empty()) {
+      std::memset(out_keystroke, 0, sizeof(X_INPUT_KEYSTROKE));
+      out_keystroke->virtual_key = gv_keys.front().first;
+      out_keystroke->flags = gv_keys.front().second;
+      out_keystroke->user_index = 0;
+      gv_keys.pop_front();
+      return X_ERROR_SUCCESS;
+    }
   }
 
   bool any_connected = false;
