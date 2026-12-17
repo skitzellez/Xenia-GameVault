@@ -17,6 +17,7 @@
 #include "windowed_app_context_uwp.h"
 
 #include "third_party/imgui/imgui.h"
+#include "xenia/ui/imgui_drawer.h"
 
 #include "xenia/apu/xaudio2/xaudio2_audio_system.h"
 #include "xenia/base/clock.h"
@@ -339,6 +340,12 @@ void UWP::UpdateImGuiIO() {
       }
     }
     UWP::g_key_buffer.clear();
+  }
+
+  // Game Vault: Xenia's dialogs read the controller themselves (ImGuiDrawer::UpdateGamepads); only typed letters
+  // come from here then.
+  if (xe::ui::ImGuiDrawer::gv_dialogs_read_pad.load(std::memory_order_relaxed)) {
+    return;
   }
 
   const auto selected = PollUIController();

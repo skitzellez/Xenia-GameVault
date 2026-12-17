@@ -10,6 +10,7 @@
 #ifndef XENIA_UI_IMGUI_DRAWER_H_
 #define XENIA_UI_IMGUI_DRAWER_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -132,6 +133,14 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   void ResetFrameTimeIfIdle();
   void DetachIfLastWindowRemoved();
   void UpdateGamepads();
+
+ public:
+  // Game Vault: true while Xenia's dialogs (the in-game menu, message and text boxes) read the controller here.
+  // The Xbox app's own controller feed (UWP::UpdateImGuiIO) then stays out: two feeds that saw the A button a
+  // moment apart made one held A into many presses (the Gamertag box went Save, then Resume, at once).
+  static inline std::atomic<bool> gv_dialogs_read_pad{false};
+
+ private:
 
   std::optional<ImGuiKey> VirtualKeyToImGuiKey(VirtualKey vkey);
 

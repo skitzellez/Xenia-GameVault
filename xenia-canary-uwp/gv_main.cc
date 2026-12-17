@@ -1751,6 +1751,17 @@ class GameMenu final : public ui::ImGuiDialog {
                      ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_AlwaysAutoResize);
     button_ = ImVec2(-FLT_MIN, 58.0f * scale);
+    if (hold_guard_ && frames_ > page_frame_ + 2 && !AcceptKeyDown()) {
+      hold_guard_ = false;
+    }
+    // While waiting the held keys belong to the menu itself, so no button or text box takes them (buttons stay
+    // focusable, unlike disabled ones).
+    if (hold_guard_) {
+      const ImGuiID owner = ImGui::GetID("##gv_hold_guard");
+      for (ImGuiKey key : {ImGuiKey_GamepadFaceDown, ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}) {
+        ImGui::SetKeyOwner(key, owner, ImGuiInputFlags_LockThisFrame);
+      }
+    }
     switch (page_) {
       case Page::kMain:
         DrawMain(scale);
@@ -1821,6 +1832,14 @@ class GameMenu final : public ui::ImGuiDialog {
   void Show(Page page) {
     page_ = page;
     page_frame_ = frames_ + 1;
+    hold_guard_ = true;
+  }
+  // Game Vault: the A (or Enter) that picked a page item is still down when the next page shows; held a moment
+  // longer it pressed the new page's first button too (Gamertag: Save, then the main page's Resume, back in the
+  // game; owner 2026-12-16 "you have to press it very softly"). A page takes A only after A is let go.
+  static bool AcceptKeyDown() {
+    return ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) || ImGui::IsKeyDown(ImGuiKey_Enter) ||
+           ImGui::IsKeyDown(ImGuiKey_KeypadEnter) || ImGui::IsKeyDown(ImGuiKey_Space);
   }
   void Title(const char* text, float scale) {
     ImGui::SetWindowFontScale(1.6f * scale);
@@ -2481,6 +2500,7 @@ class GameMenu final : public ui::ImGuiDialog {
   std::array<char, 16> gamertag_buf_{};
   std::string gamertag_message_;
   bool typing_ = false;
+  bool hold_guard_ = true;
   int base_player_ = 0;
   std::vector<GvInfinityEntry> base_list_;
   GvAchievementList achievements_;   // the running game's, read when the menu opens

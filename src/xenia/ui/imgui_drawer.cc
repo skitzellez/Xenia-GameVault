@@ -646,6 +646,7 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
     style.ScaleAllSizes(combined_scale);
   }
 
+  gv_dialogs_read_pad.store(!dialogs_.empty() && input_system_ != nullptr, std::memory_order_relaxed);
   if (!dialogs_.empty()) {
     UpdateGamepads();
   }
