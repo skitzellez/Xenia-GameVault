@@ -117,7 +117,11 @@ X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
       kernel_state_->memory()->TranslateVirtual<XSESSION_INFO*>(
           session_info_ptr);
 
-  GenerateIdentityExchangeKey(&SessionInfo_ptr->keyExchangeKey);
+  // Game Vault: on the System Link path a joining console keeps the host's key from the search (LinkPathKey makes
+  // the host's own), as in 1.1.8.643; a new random key here broke the join handshake.
+  if (!xam::linkpath::Active()) {
+    GenerateIdentityExchangeKey(&SessionInfo_ptr->keyExchangeKey);
+  }
   PrintSessionType((SessionFlags)flags);
 
   xe::be<uint64_t>* Nonce_ptr =
