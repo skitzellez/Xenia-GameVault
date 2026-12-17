@@ -43,6 +43,7 @@
 #include "xenia/hid/input_driver.h"
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/guest_scheduler.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
@@ -70,6 +71,12 @@
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/vfs/xbe_metadata.h"
 #include "xenia/vfs/xex_metadata.h"
+
+#if XE_PLATFORM_WIN32
+#include "xenia/kernel/util/network_adapter_manager_win.h"
+#elif XE_PLATFORM_LINUX
+#include "xenia/kernel/util/network_adapter_manager_linux.h"
+#endif
 
 #if XE_ARCH_AMD64
 #include "xenia/cpu/backend/x64/x64_backend.h"
@@ -187,6 +194,7 @@ DECLARE_int32(console_type);
 #if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
 extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
 #endif
+DECLARE_bool(upnp);
 
 namespace xe {
 using namespace xe::literals;
@@ -198,6 +206,7 @@ Emulator::Emulator(const std::filesystem::path& command_line,
     : on_launch(),
       on_terminate(),
       on_exit(),
+      on_presence_change(),
       command_line_(command_line),
       storage_root_(storage_root),
       content_root_(content_root),
@@ -224,6 +233,16 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       XELOGI("Higher priority class request: Successful. New priority: {}",
              cvars::priority_class);
     }
+  }
+
+  xbox_live_api_ = std::make_unique<kernel::XLiveAPI>();
+  network_adapter_manager_ = std::make_unique<kernel::NetworkAdapterManager>();
+  upnp_ = std::make_unique<kernel::UPnP>();
+
+  network_adapter_manager_->Initialize();
+
+  if (cvars::upnp) {
+    upnp_->Initialize();
   }
 
 #if XE_PLATFORM_WIN32 == 1 && !XE_PLATFORM_WINRT  // (no first-run message box on the Xbox)
@@ -305,6 +324,9 @@ void Emulator::Shutdown() {
   export_resolver_.reset();
   memory_.reset();
   GV_TEARDOWN_LOG("Emulator::Shutdown: memory freed");
+
+  upnp_.reset();
+  network_adapter_manager_.reset();
 
   ExceptionHandler::Uninstall(Emulator::ExceptionCallbackThunk, this);
 
@@ -1414,6 +1436,21 @@ X_STATUS Emulator::InstallContentPackage(
   return error_code;
 }
 
+void Emulator::DumpXLast() {
+  if (game_info_database_) {
+    if (game_info_database_->GetXLast()) {
+      const std::string title_ver =
+          title_version().empty() ? "" : " - " + title_version();
+      const std::string filename =
+          fmt::format("{:08X}{}.xml", title_id(), title_ver);
+
+      game_info_database_->GetXLast()->Dump(storage_root() / filename);
+    } else {
+      XELOGI("XLast data not found");
+    }
+  }
+}
+
 void Emulator::Pause() {
   if (paused_) {
     return;
@@ -2192,6 +2229,28 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     DivertToThunk(ex, &HaltCrashedFiberThunk);
     return true;
   }
+
+  xe::ui::CrashReport report;
+  report.heading = "The game has crashed";
+  report.description =
+      "Emulation has been paused. Copy the details or attach the log when "
+      "reporting this crash.";
+
+  report.details.emplace_back("Exception", exception_str);
+  report.details.emplace_back(
+      "Address", fmt::format("0x{:08X} in {}", guest_pc, function_str));
+  report.details.emplace_back(
+      "Return address",
+      fmt::format("0x{:08X}", static_cast<uint32_t>(context->lr)));
+  report.details.emplace_back("Thread", thread_str);
+
+  report.dump = std::move(crash_dump);
+
+  ShowCrashDialog(std::move(report));
+  GetXboxLiveAPI()->DeleteAllSessionsByMac();
+  kernel_state()->xam_state()->StopPeriodicMaintenance();
+
+  // Now suspend ourself (we should be a guest thread).
   current_thread->Suspend(nullptr);
 
   // We should not arrive here!
@@ -2497,6 +2556,10 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
         std::make_unique<kernel::util::GameInfoDatabase>(db.get());
     kernel_state_->xam_state()->LoadSpaInfo(db.get());
 
+    kernel_state_->xam_state()->user_tracker()->AddTitleToPlayedList();
+    kernel_state_->xam_state()->user_tracker()->ClearProperties();
+    kernel_state_->xam_state()->user_tracker()->AddDefaultContexts();
+
     if (game_info_database_->IsValid()) {
       title_name_ = game_info_database_->GetTitleName(static_cast<XLanguage>(
           kernel_state_->xconfig()->ReadSetting<uint32_t>(
@@ -2663,6 +2726,25 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
                                        module->hash().value());
     }
   }
+
+  if (cvars::upnp) {
+    upnp_->Start();
+  }
+
+  // 565507E0, and 415607F2 don't call XNetStartup or WSAStartup.
+  // Initialize server connection ourself.
+  // Titles can still be logged into Xbox-Live even if network layer isn't
+  // initialized.
+  // Initialize before title calls any XNet functions that depend on XNADDR e.g.
+  // NetDll_XNetGetTitleXnAddr
+  kernel_state()->GetXboxLiveAPI()->Init();
+
+  kernel_state()->xam_state()->StartPeriodicMaintenance();
+
+  // Resume the main thread now.
+  // If the debugger has requested a suspend this will just decrement the
+  // suspend count without resuming it until the debugger wants.
+  main_thread_->Resume();
 
   return X_STATUS_SUCCESS;
 }

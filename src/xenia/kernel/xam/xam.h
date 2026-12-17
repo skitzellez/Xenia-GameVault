@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "xenia/base/byte_order.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/string.h"
 #include "xenia/xbox.h"
 
@@ -38,6 +39,12 @@ struct X_XAMACCOUNTINFO {
     kLanguageMask = 0x3E000000,
 
     kParentalControlEnabled = 0x1000000,
+  };
+
+  enum AccountXboxLiveServiceProvider {
+    LiveDisabled = 0,
+    ProductionNet = make_fourcc("PROD"),
+    PartnerNet = make_fourcc("PART")
   };
 
   enum AccountSubscriptionTier {
@@ -99,6 +106,10 @@ struct X_XAMACCOUNTINFO {
     return static_cast<XLanguage>((cached_user_flags & kLanguageMask) >> 25);
   }
 
+  AccountXboxLiveServiceProvider GetXboxLiveServiceProvider() const {
+    return static_cast<AccountXboxLiveServiceProvider>(network_id.get());
+  }
+
   std::string GetGamertagString() const {
     return xe::to_utf8(xe::string_util::read_u16string_and_swap(gamertag));
   }
@@ -131,6 +142,11 @@ struct X_XAMACCOUNTINFO {
         cached_user_flags |
         (static_cast<uint32_t>(sub_tier) << 20) & kSubscriptionTierMask;
   }
+
+  void SetXboxLiveServiceProvider(
+      AccountXboxLiveServiceProvider service_provider) {
+    network_id = static_cast<uint32_t>(service_provider);
+  }
 };
 static_assert_size(X_XAMACCOUNTINFO, 0x17C);
 
@@ -138,9 +154,14 @@ static_assert_size(X_XAMACCOUNTINFO, 0x17C);
 #define X_USER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY 0x00000002
 
 #define X_USER_INFO_FLAG_LIVE_ENABLED 0x00000001
+#define X_USER_INFO_FLAG_GUEST 0x00000002
 
 #define X_USER_XUID_OFFLINE 0x00000001
 #define X_USER_XUID_ONLINE 0x00000002
+#define X_USER_XUID_GUEST 0x00000004
+
+#define X_UI_FLAGS_LOCALSIGNIN 0x00000001
+#define X_UI_FLAGS_ONLINEENABLED 0x00000002
 
 #define MAX_FIRSTNAME_SIZE 64
 #define MAX_LASTNAME_SIZE 64
@@ -347,6 +368,38 @@ enum class UserLogonFlags : uint32_t {
     - 0x00000025 NXE
     - 0x00000014 Blades OOBE profile creation
   */
+};
+
+enum XPrivilege : uint32_t {
+  XPRIVILEGE_SESSIONS = 189,
+  XPRIVILEGE_BROADCAST = 190,
+  XPRIVILEGE_VIEW_FRIENDS_LIST = 197,
+  XPRIVILEGE_GAME_DVR = 198,
+  XPRIVILEGE_SHARE_KINECT_CONTENT = 199,
+  XPRIVILEGE_MULTIPLAYER_PARTIES = 203,
+  XPRIVILEGE_COMMUNICATION_VOICE_INGAME = 205,
+  XPRIVILEGE_COMMUNICATION_VOICE_SKYPE = 206,
+  XPRIVILEGE_CLOUD_GAMING_MANAGE_SESSION = 207,
+  XPRIVILEGE_CLOUD_GAMING_JOIN_SESSION = 208,
+  XPRIVILEGE_CLOUD_SAVED_GAMES = 209,
+  XPRIVILEGE_SHARE_CONTENT = 211,
+  XPRIVILEGE_UNSAFE_PROGRAMMING = 212,
+  XPRIVILEGE_PREMIUM_CONTENT = 214,
+  XPRIVILEGE_SUBSCRIPTION_CONTENT = 219,
+  XPRIVILEGE_SOCIAL_NETWORK_SHARING = 220,
+  XPRIVILEGE_PII_ACCESS = 221,
+  XPRIVILEGE_PREMIUM_VIDEO = 224,
+  XPRIVILEGE_VIDEO_COMMUNICATIONS = 235,
+  XPRIVILEGE_PURCHASE_CONTENT = 245,
+  XPRIVILEGE_USER_CREATED_CONTENT_FRIENDS_ONLY = 246,
+  XPRIVILEGE_USER_CREATED_CONTENT = 247,
+  XPRIVILEGE_PROFILE_VIEWING_FRIENDS_ONLY = 248,
+  XPRIVILEGE_PROFILE_VIEWING = 249,
+  XPRIVILEGE_COMMUNICATIONS_FRIENDS_ONLY = 251,
+  XPRIVILEGE_COMMUNICATIONS = 252,
+  XPRIVILEGE_MULTIPLAYER_ENABLED_BY_TIER = 253,
+  XPRIVILEGE_MULTIPLAYER_SESSIONS = 254,
+  XPRIVILEGE_ADD_FRIEND = 255,
 };
 
 enum class UserContextDevice : uint32_t {

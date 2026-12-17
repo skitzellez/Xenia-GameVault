@@ -7,12 +7,19 @@
  ******************************************************************************
  */
 
+#include <algorithm>
+#include <ranges>
+#include <vector>
+
 #include "xenia/emulator.h"
 #include "xenia/kernel/xam/user_profile.h"
 
 #include <algorithm>
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/stb/stb_image.h"
+#include "xenia/app/discord/discord_presence.h"
+#include "xenia/base/threading.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/user_data.h"
@@ -21,6 +28,11 @@
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
 #include "xenia/kernel/xconfig.h"
+#include "xenia/ui/imgui_host_notification.h"
+
+DECLARE_int32(discord_presence_user_index);
+
+DECLARE_bool(discord);
 
 namespace xe {
 namespace kernel {
@@ -36,7 +48,14 @@ bool UserTracker::AddUser(uint64_t xuid) {
 
   if (spa_data_) {
     AddTitleToPlayedList(xuid);
+    AddDefaultProperties(xuid);
+    AddDefaultContexts(xuid);
   }
+
+  if (kernel_state()->emulator()->is_title_open()) {
+    StartPeriodicMaintenance(xuid);
+  }
+
   return true;
 }
 
@@ -104,6 +123,13 @@ bool UserTracker::UnlockAchievement(uint64_t xuid, uint32_t achievement_id) {
 
   gpd_achievement->flags = gpd_achievement->flags |
                            static_cast<uint32_t>(AchievementFlags::kAchieved);
+
+  if (user->IsSignedInToLive()) {
+    gpd_achievement->flags =
+        gpd_achievement->flags |
+        static_cast<uint32_t>(AchievementFlags::kAchievedOnline);
+  }
+
   gpd_achievement->unlock_time = Clock::QueryGuestSystemTime();
 
   UpdateSettingValue(xuid, kDashboardID, UserSettingId::XPROFILE_GAMERCARD_CRED,
@@ -219,6 +245,370 @@ void UserTracker::RemoveTitleFromPlayedList(uint64_t xuid, uint32_t title_id) {
   FlushUserData(xuid);
 }
 
+void UserTracker::AddDefaultProperties() {
+  if (!spa_data_) {
+    return;
+  }
+
+  for (const uint64_t xuid : tracked_xuids_) {
+    AddDefaultProperties(xuid);
+  }
+}
+
+void UserTracker::ClearProperties() {
+  for (const uint64_t xuid : tracked_xuids_) {
+    auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+    if (!user) {
+      continue;
+    }
+
+    std::lock_guard prop_lock(user->prop_mutex);
+    user->properties_.clear();
+  }
+}
+
+void UserTracker::AddDefaultProperties(uint64_t xuid) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  const std::u16string gamertag = user->account_info_.gamertag;
+
+  Property PUID =
+      Property(XPROPERTY_GAMER_PUID,
+               static_cast<int64_t>(user->account_info_.GetOnlineXUID()));
+  Property GAMER_HOST_NAME = Property(XPROPERTY_GAMER_HOSTNAME, gamertag);
+  Property GAMER_NAME = Property(XPROPERTY_GAMERNAME, gamertag);
+
+  const auto gamercard_zone =
+      GetSetting(user, kDashboardID,
+                 static_cast<uint32_t>(UserSettingId::XPROFILE_GAMERCARD_ZONE));
+
+  const auto gamercard_rep =
+      GetSetting(user, kDashboardID,
+                 static_cast<uint32_t>(UserSettingId::XPROFILE_GAMERCARD_REP));
+
+  Property GAMER_ZONE = Property(
+      XPROPERTY_GAMER_ZONE,
+      gamercard_zone ? std::get<int32_t>(gamercard_zone->get_host_data()) : 0);
+  Property GAMER_RATING = Property(
+      XPROPERTY_GAMER_RATING,
+      gamercard_rep ? gamercard_rep->get_data()->data.f32.get() : 0.0f);
+  Property GAMER_COUNTRY = Property(XPROPERTY_GAMER_COUNTRY,
+                                    static_cast<int32_t>(user->GetCountry()));
+  Property GAMER_LANGUAGE = Property(XPROPERTY_GAMER_LANGUAGE,
+                                     static_cast<int32_t>(user->GetLanguage()));
+  Property PLATFORM_TYPE = Property(
+      XPROPERTY_PLATFORM_TYPE, static_cast<int32_t>(PLATFORM_TYPE::Xbox360));
+  Property GAMER_MU = Property(XPROPERTY_GAMER_MU,
+                               static_cast<double>(X_STATS_SKILL_MU_DEFAULT));
+  Property GAMER_SIGMA = Property(
+      XPROPERTY_GAMER_SIGMA, static_cast<double>(X_STATS_SKILL_SIGMA_DEFAULT));
+
+  // Required
+  // 4D5308AB XMAT doesn't mark this as a matchmaking property but expects it
+  // for discovering sessions.
+  AddProperty(xuid, &GAMER_HOST_NAME);
+
+  // Required
+  // 58410AC2 sets this manually
+  AddProperty(xuid, &PUID);
+
+  AddProperty(xuid, &GAMER_NAME);
+  AddProperty(xuid, &GAMER_RATING);
+  AddProperty(xuid, &GAMER_ZONE);
+  AddProperty(xuid, &GAMER_COUNTRY);
+  AddProperty(xuid, &GAMER_LANGUAGE);
+  AddProperty(xuid, &GAMER_MU);
+  AddProperty(xuid, &GAMER_SIGMA);
+  AddProperty(xuid, &PLATFORM_TYPE);
+}
+
+void UserTracker::AddDefaultContexts() {
+  if (!spa_data_) {
+    return;
+  }
+
+  for (const uint64_t xuid : tracked_xuids_) {
+    AddDefaultContexts(xuid);
+  }
+}
+
+void UserTracker::AddDefaultContexts(uint64_t xuid) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  const auto& contexts = spa_data_->GetPropertyBag()->contexts;
+
+  {
+    std::lock_guard prop_lock(user->prop_mutex);
+
+    user->default_contexts_ =
+        std::set<uint32_t>(contexts.cbegin(), contexts.cend());
+  }
+
+  Property GAME_MODE = Property(XCONTEXT_GAME_MODE, static_cast<uint32_t>(0));
+  Property GAME_TYPE = Property(XCONTEXT_GAME_TYPE, static_cast<uint32_t>(0));
+
+  // System contexts can be missing from the SPA.
+  AddProperty(xuid, &GAME_TYPE);
+  AddProperty(xuid, &GAME_MODE);
+
+  for (const uint32_t context_id : contexts) {
+    const auto context = spa_data_->GetContext(context_id);
+
+    Property default_context =
+        Property(context_id, context ? context->default_value.get() : 0u);
+
+    AddProperty(xuid, &default_context);
+  }
+}
+
+std::u16string UserTracker::GetContextLocalizedString(uint64_t xuid,
+                                                      uint32_t id) const {
+  const auto context = GetProperty(xuid, id);
+
+  if (!context) {
+    return u"";
+  }
+
+  if (id == XCONTEXT_GAME_MODE) {
+    return GetContextGameModeLocalizedString(xuid);
+  }
+
+  if (id == XCONTEXT_PRESENCE) {
+    auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+    if (!user) {
+      return u"";
+    }
+
+    return user->GetPresenceString();
+  }
+
+  std::u16string localized_string = u"";
+
+  if (kernel_state()->emulator()->game_info_database()->HasXLast()) {
+    util::XLast* xlast =
+        kernel_state()->emulator()->game_info_database()->GetXLast();
+
+    util::XLastContextsQuery* context_query = xlast->GetContextsQuery();
+
+    std::optional<std::uint32_t> context_value_string =
+        context_query->GetContextValueStringID(id,
+                                               context->get_data()->data.u32);
+
+    if (context_value_string.has_value()) {
+      XLanguage desired_language = static_cast<XLanguage>(
+          kernel_state()->xconfig()->ReadSetting<uint32_t>(
+              XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
+      localized_string = xlast->GetLocalizedString(context_value_string.value(),
+                                                   desired_language);
+    }
+  }
+
+  return localized_string;
+}
+
+std::u16string UserTracker::GetContextGameModeLocalizedString(
+    uint64_t xuid) const {
+  const auto context = GetProperty(xuid, XCONTEXT_GAME_MODE);
+
+  if (!context) {
+    return u"";
+  }
+
+  std::u16string localized_string = u"";
+
+  if (kernel_state()->emulator()->game_info_database()->HasXLast()) {
+    util::XLast* xlast =
+        kernel_state()->emulator()->game_info_database()->GetXLast();
+
+    util::XLastGameModeQuery* gamemode_query = xlast->GetGameModeQuery();
+
+    std::optional<std::uint32_t> gamemode_value_string =
+        gamemode_query->GetGameModeStringID(context->get_data()->data.u32);
+
+    if (gamemode_value_string.has_value()) {
+      XLanguage desired_language = static_cast<XLanguage>(
+          kernel_state()->xconfig()->ReadSetting<uint32_t>(
+              XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
+      localized_string = xlast->GetLocalizedString(
+          gamemode_value_string.value(), desired_language);
+    }
+  }
+
+  return localized_string;
+}
+
+std::u16string UserTracker::GetContextDescription(uint64_t xuid,
+                                                  uint32_t id) const {
+  const auto& context_data = spa_data_->GetContext(id);
+  if (!context_data) {
+    return u"";
+  }
+
+  std::set<std::u16string, CaseInsensitive> context_strings = {};
+
+  auto insert_tidy_string =
+      [&context_strings](const std::u16string& entry) mutable {
+        if (entry.empty()) {
+          return;
+        }
+
+        std::u16string tidy_entry = entry;
+        std::ranges::replace(tidy_entry, u'_', u' ');
+
+        context_strings.emplace(tidy_entry);
+      };
+
+  switch (id) {
+    case XCONTEXT_PRESENCE: {
+      auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+      if (!user) {
+        return u"";
+      }
+
+      insert_tidy_string(user->GetPresenceString());
+    } break;
+    case XCONTEXT_GAME_MODE: {
+      insert_tidy_string(GetContextGameModeLocalizedString(xuid));
+    } break;
+    default: {
+      uint16_t string_id = context_data->string_id;
+
+      if (string_id == std::numeric_limits<uint16_t>::max()) {
+        return u"";
+      }
+
+      insert_tidy_string(GetContextLocalizedString(xuid, id));
+
+      if (kernel_state()->emulator()->game_info_database()->HasXLast()) {
+        auto context_query = kernel_state()
+                                 ->emulator()
+                                 ->game_info_database()
+                                 ->GetXLast()
+                                 ->GetContextsQuery();
+
+        std::optional<std::string> friendly_name =
+            context_query->GetContextFriendlyName(context_data->id);
+
+        if (friendly_name.has_value()) {
+          insert_tidy_string(xe::to_utf16(friendly_name.value()));
+        }
+      }
+    } break;
+  }
+
+  if (context_strings.empty()) {
+    return u"";
+  }
+
+  std::u16string context_desc = u"";
+
+  for (uint32_t index = 1; const auto& desc : context_strings) {
+    if (desc.empty()) {
+      continue;
+    }
+
+    context_desc.append(desc);
+
+    if (index != context_strings.size()) {
+      context_desc.append(u", ");
+    }
+
+    index++;
+  }
+
+  if (!context_desc.empty()) {
+    std::string context_desc_fmt =
+        fmt::format("Context: {:08X} - {}", context_data->id.get(),
+                    xe::to_utf8(context_desc));
+
+    context_desc = xe::to_utf16(context_desc_fmt);
+  }
+
+  return context_desc;
+}
+
+std::u16string UserTracker::GetPropertyDescription(uint32_t id) const {
+  std::set<std::u16string, CaseInsensitive> property_strings = {};
+
+  auto insert_tidy_string =
+      [&property_strings](const std::u16string& entry) mutable {
+        if (entry.empty()) {
+          return;
+        }
+
+        std::u16string tidy_entry = entry;
+        std::ranges::replace(tidy_entry, u'_', u' ');
+
+        property_strings.emplace(tidy_entry);
+      };
+
+  const auto& property_data = spa_data_->GetProperty(id);
+  if (!property_data) {
+    return u"";
+  }
+
+  uint16_t string_id = property_data->string_id;
+
+  if (string_id == std::numeric_limits<uint16_t>::max()) {
+    return u"";
+  }
+
+  if (kernel_state()->emulator()->game_info_database()->HasXLast()) {
+    util::XLast* xlast =
+        kernel_state()->emulator()->game_info_database()->GetXLast();
+
+    XLanguage desired_language =
+        static_cast<XLanguage>(kernel_state()->xconfig()->ReadSetting<uint32_t>(
+            XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
+    std::u16string localized_string =
+        xlast->GetLocalizedString(property_data->string_id, desired_language);
+
+    insert_tidy_string(localized_string);
+
+    const auto property_query = xlast->GetPropertiesQuery();
+
+    std::optional<std::string> friendly_name =
+        property_query->GetPropertyFriendlyName(property_data->id);
+
+    if (friendly_name.has_value()) {
+      insert_tidy_string(xe::to_utf16(friendly_name.value()));
+    }
+  }
+
+  std::u16string property_desc = u"";
+
+  for (uint32_t index = 1; const auto& desc : property_strings) {
+    if (desc.empty()) {
+      continue;
+    }
+
+    property_desc.append(desc);
+
+    if (index != property_strings.size()) {
+      property_desc.append(u", ");
+    }
+
+    index++;
+  }
+
+  std::string property_desc_fmt =
+      fmt::format("Property: {:08X} - {}", property_data->id.get(),
+                  xe::to_utf8(property_desc));
+
+  property_desc = xe::to_utf16(property_desc_fmt);
+
+  return property_desc;
+}
+
 // Privates
 bool UserTracker::IsUserTracked(uint64_t xuid) const {
   return tracked_xuids_.contains(xuid);
@@ -264,7 +654,7 @@ std::optional<TitleInfo> UserTracker::GetUserTitleInfo(
 }
 
 std::vector<TitleInfo> UserTracker::GetPlayedTitles(uint64_t xuid) const {
-  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  auto user = kernel_state()->xam_state()->GetUserProfileAny(xuid);
   if (!user) {
     return {};
   }
@@ -428,7 +818,7 @@ void UserTracker::UpdateProfileGpd() {
 
 std::vector<Achievement> UserTracker::GetUserTitleAchievements(
     uint64_t xuid, uint32_t title_id) const {
-  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  auto user = kernel_state()->xam_state()->GetUserProfileAny(xuid);
   if (!user) {
     return {};
   }
@@ -485,13 +875,30 @@ void UserTracker::AddProperty(const uint64_t xuid, const Property* property) {
 
   if (property->IsContext()) {
     const auto context_data = spa_data_->GetContext(property_id.value);
-    if (!context_data) {
-      return;
+    if (UserData::is_system_property(property_id.value)) {
+      if (!context_data) {
+        XELOGD("{}: System Context {:08X} not in SPA - Adding anyway!",
+               __func__, property_id.value);
+      }
+    } else {
+      if (!context_data) {
+        return;
+      }
     }
   } else {
     const auto property_data = spa_data_->GetProperty(property_id.value);
-    if (!property_data) {
-      return;
+
+    // 534507D4 doesn't include system properties in SPA therefore we must
+    // always add system properties
+    if (UserData::is_system_property(property_id.value)) {
+      if (!property_data) {
+        XELOGD("{}: System Property {:08X} not in SPA - Adding anyway!",
+               __func__, property_id.value);
+      }
+    } else {
+      if (!property_data) {
+        return;
+      }
     }
   }
 
@@ -543,11 +950,11 @@ X_STATUS UserTracker::GetProperty(const uint64_t xuid, uint32_t* property_size,
   return X_E_SUCCESS;
 }
 
-const Property* UserTracker::GetProperty(const uint64_t xuid,
-                                         const uint32_t id) const {
+std::optional<Property> UserTracker::GetProperty(const uint64_t xuid,
+                                                 const uint32_t id) const {
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
   if (!user) {
-    return nullptr;
+    return std::nullopt;
   }
 
   std::lock_guard prop_lock(user->prop_mutex);
@@ -558,10 +965,11 @@ const Property* UserTracker::GetProperty(const uint64_t xuid,
       });
 
   if (entry == user->properties_.cend()) {
-    return nullptr;
+    return std::nullopt;
   }
 
-  return &(*entry);
+  // Return a copy, properties_ may be modified once prop_mutex is released.
+  return *entry;
 }
 
 std::optional<UserSetting> UserTracker::GetGpdSetting(
@@ -593,6 +1001,24 @@ std::optional<UserSetting> UserTracker::GetSetting(UserProfile* user,
   }
 
   return UserSetting::GetDefaultSetting(setting_id);
+}
+
+std::vector<UserSettingId> UserTracker::GetSettingIds(UserProfile* user,
+                                                      uint32_t title_id) const {
+  const auto gpd = user->GetGpd(title_id);
+  if (!gpd) {
+    return {};
+  }
+
+  const auto settings_ids_view =
+      gpd->GetSettingIds() | std::views::transform([](uint32_t id) {
+        return static_cast<xam::UserSettingId>(id);
+      });
+
+  const std::vector<xam::UserSettingId> settings_ids(settings_ids_view.begin(),
+                                                     settings_ids_view.end());
+
+  return settings_ids;
 }
 
 bool UserTracker::GetUserSetting(uint64_t xuid, uint32_t title_id,
@@ -639,6 +1065,138 @@ std::pair<uint32_t, uint32_t> UserTracker::GetUserSubscriptionData(
   return data;
 }
 
+uint32_t UserTracker::GetUserPreferenceData(UserProfile* user) const {
+  uint32_t data;
+  if (const auto setting = GetSetting(
+          user, kDashboardID,
+          static_cast<uint32_t>(UserSettingId::XPROFILE_USER_PREFERENCES))) {
+    data = std::get<int32_t>(setting->get_host_data());
+  } else {
+    data = 0;
+  }
+
+  return data;
+}
+
+X_HRESULT UserTracker::ReadUserPreference(uint64_t xuid, uint32_t mask,
+                                          uint32_t& value) const {
+  const auto written_bit = GetUserPreferenceWrittenBit(mask);
+  if (!written_bit) {
+    return X_E_INVALIDARG;
+  }
+
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return X_E_NO_SUCH_USER;
+  }
+
+  value = GetUserPreferenceData(user) & mask;
+
+  if (*written_bit) {
+    if ((value & *written_bit) != *written_bit) {
+      return static_cast<X_HRESULT>(1);  // S_FALSE
+    }
+    value &= ~*written_bit;
+  }
+
+  return X_E_SUCCESS;
+}
+
+X_HRESULT UserTracker::WriteUserPreference(uint64_t xuid, uint32_t mask,
+                                           uint32_t value) {
+  const auto written_bit = GetUserPreferenceWrittenBit(mask);
+  if (!written_bit) {
+    return X_E_INVALIDARG;
+  }
+
+  if ((mask | value) != mask || (value & *written_bit)) {
+    return X_E_INVALIDARG;
+  }
+
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return X_E_NO_SUCH_USER;
+  }
+
+  const uint32_t preferences = GetUserPreferenceData(user);
+  const uint32_t new_preferences = (preferences & ~mask) | value | *written_bit;
+
+  const UserSetting setting(UserSettingId::XPROFILE_USER_PREFERENCES,
+                            static_cast<int32_t>(new_preferences));
+
+  UpsertSetting(xuid, kDashboardID, &setting);
+
+  const uint8_t user_index = kernel_state()
+                                 ->xam_state()
+                                 ->profile_manager()
+                                 ->GetUserIndexAssignedToProfile(xuid);
+
+  if (user_index < XUserMaxUserCount) {
+    kernel_state()->BroadcastNotification(
+        kXNotificationSystemProfileSettingChanged, 1 << user_index);
+  }
+
+  return X_E_SUCCESS;
+}
+
+X_RESULT UserTracker::CheckUserPrivilege(uint32_t user_index,
+                                         uint32_t privilege_type,
+                                         bool& is_granted) const {
+  is_granted = false;
+
+  const auto xam_state = kernel_state()->xam_state();
+
+  if (user_index == XUserIndexAny) {
+    // Every user signed in to Live must hold the privilege, local users are
+    // skipped.
+    bool is_user_signed_in = false;
+    bool is_user_signed_in_to_live = false;
+
+    for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+      if (!xam_state->IsUserSignedIn(i)) {
+        continue;
+      }
+
+      is_user_signed_in = true;
+
+      if (!xam_state->GetUserProfile(i)->IsSignedInToLive()) {
+        continue;
+      }
+
+      is_user_signed_in_to_live = true;
+
+      const X_RESULT result = CheckUserPrivilege(i, privilege_type, is_granted);
+
+      if (!is_granted) {
+        return result;
+      }
+    }
+
+    if (is_user_signed_in_to_live) {
+      return X_ERROR_SUCCESS;
+    }
+
+    return is_user_signed_in ? X_ERROR_NOT_LOGGED_ON : X_ERROR_NO_SUCH_USER;
+  }
+
+  if (user_index >= XUserMaxUserCount) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  if (!xam_state->IsUserSignedIn(user_index)) {
+    return X_ERROR_NO_SUCH_USER;
+  }
+
+  if (!xam_state->GetUserProfile(user_index)->IsSignedInToLive()) {
+    return X_ERROR_NOT_LOGGED_ON;
+  }
+
+  is_granted = privilege_type >= XPRIVILEGE_SESSIONS &&
+               privilege_type <= XPRIVILEGE_ADD_FRIEND;
+
+  return X_ERROR_SUCCESS;
+}
+
 void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
   if (!IsUserTracked(xuid)) {
     return;
@@ -649,16 +1207,18 @@ void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
     return;
   }
 
-  const auto& context_data = spa_data_->GetContext(id);
-  if (!context_data) {
+  if (!spa_data_->GetPropertyBag()->contexts.contains(id)) {
     return;
   }
 
-  if (value > context_data->max_value) {
+  const auto& context_data = spa_data_->GetContext(id);
+  if (value > (context_data ? context_data->max_value.get() : 0u)) {
     return;
   }
 
   std::lock_guard prop_lock(user->prop_mutex);
+
+  user->default_contexts_.erase(id);
 
   const auto entry = std::ranges::find_if(
       user->properties_, [id](const Property& property_data) {
@@ -685,8 +1245,7 @@ std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
     return std::nullopt;
   }
 
-  const auto& context_data = spa_data_->GetContext(id);
-  if (!context_data) {
+  if (!spa_data_->GetPropertyBag()->contexts.contains(id)) {
     return std::nullopt;
   }
 
@@ -703,6 +1262,35 @@ std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
   }
 
   return entry->get_data()->data.u32;
+}
+
+bool UserTracker::IsDefaultContext(uint64_t xuid, uint32_t id) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return false;
+  }
+
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  return user->default_contexts_.contains(id);
+}
+
+uint32_t UserTracker::GetContextValue(uint64_t xuid, uint32_t id) const {
+  const auto context = GetProperty(xuid, id);
+
+  if (context) {
+    return context->get_data()->data.u32.get();
+  }
+
+  return 0;
+}
+
+uint32_t UserTracker::GetGameModeValue(uint64_t xuid) const {
+  return GetContextValue(xuid, XCONTEXT_GAME_MODE);
+}
+
+uint32_t UserTracker::GetGameTypeValue(uint64_t xuid) const {
+  return GetContextValue(xuid, XCONTEXT_GAME_TYPE);
 }
 
 std::vector<AttributeKey> UserTracker::GetUserContextIds(uint64_t xuid) const {
@@ -794,7 +1382,7 @@ void UserTracker::UpsertSetting(uint64_t xuid, uint32_t title_id,
     return;
   }
 
-  // Sometimes games like to ignore providing expicitly title_id, so we need to
+  // Sometimes games like to ignore providing explicitly title_id, so we need to
   // check it.
   if (!title_id) {
     title_id = spa_data_ ? spa_data_->title_id() : kernel_state()->title_id();
@@ -838,6 +1426,104 @@ bool UserTracker::UpdateUserIcon(uint64_t xuid,
   return true;
 }
 
+void UserTracker::UpdateGamerpicSetting(uint64_t xuid, uint32_t title_id,
+                                        uint32_t big_tile_id,
+                                        uint32_t small_tile_id) {
+  std::u16string gamerpic_key = xe::to_utf16(
+      fmt::format("{:08X}{:08X}{:08X}", title_id, big_tile_id, small_tile_id));
+
+  const uint32_t gamerpic_key_size =
+      static_cast<uint32_t>(string_util::size_in_bytes(gamerpic_key, true));
+
+  const uint32_t gamerpic_key_address =
+      kernel_state()->memory()->SystemHeapAlloc(gamerpic_key_size);
+
+  char16_t* gamerpic_key_ptr =
+      kernel_state()->memory()->TranslateVirtual<char16_t*>(
+          gamerpic_key_address);
+
+  string_util::copy_and_swap_truncating(gamerpic_key_ptr, gamerpic_key,
+                                        gamerpic_key_size);
+
+  const uint8_t user_index =
+      kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(xuid);
+
+  const uint32_t gamerpic_key_id =
+      static_cast<uint32_t>(xam::UserSettingId::XPROFILE_GAMERCARD_PICTURE_KEY);
+
+  xam::X_USER_PROFILE_SETTING setting_data = {};
+  setting_data.user_index = user_index;
+  setting_data.setting_id = gamerpic_key_id;
+  setting_data.data.type = xam::X_USER_DATA_TYPE::WSTRING;
+  setting_data.data.data.unicode.size = gamerpic_key_size;
+  setting_data.data.data.unicode.ptr = gamerpic_key_address;
+
+  const xam::UserSetting setting = xam::UserSetting(&setting_data);
+
+  kernel_state()->memory()->SystemHeapFree(gamerpic_key_address);
+
+  kernel_state()->xam_state()->user_tracker()->UpsertSetting(xuid, kDashboardID,
+                                                             &setting);
+
+  kernel_state()->BroadcastNotification(
+      kXNotificationSystemProfileSettingChanged, (1 << user_index) & 0xF);
+}
+
+bool UserTracker::UpdateUserGamerpic(uint64_t xuid, uint32_t title_id,
+                                     uint32_t big_tile_id,
+                                     uint32_t small_tile_id,
+                                     std::vector<uint8_t> small_gamerpic_icon,
+                                     std::vector<uint8_t> big_gamerpic_icon) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return false;
+  }
+
+  if (big_gamerpic_icon.empty() || small_gamerpic_icon.empty()) {
+    return false;
+  }
+
+  bool updated_big_tile = UpdateUserIcon(
+      xuid, {big_gamerpic_icon.data(), big_gamerpic_icon.size()});
+
+  bool updated_small_tile = UpdateUserIcon(
+      xuid, {small_gamerpic_icon.data(), small_gamerpic_icon.size()});
+
+  if (!updated_big_tile || !updated_small_tile) {
+    return false;
+  }
+
+  UpdateGamerpicSetting(xuid, title_id, big_tile_id, small_tile_id);
+
+  return true;
+}
+
+std::optional<xam::GamerPictureKey> UserTracker::GetUserGamerpicSetting(
+    uint64_t xuid) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return std::nullopt;
+  }
+
+  const uint32_t setting_id =
+      static_cast<uint32_t>(xam::UserSettingId::XPROFILE_GAMERCARD_PICTURE_KEY);
+
+  const std::optional<UserSetting> gamerpic_setting =
+      GetGpdSetting(user, xe::kernel::kDashboardID, setting_id);
+
+  if (!gamerpic_setting.has_value()) {
+    return std::nullopt;
+  }
+
+  const std::string gamerpic_key_data =
+      xe::to_utf8(std::get<std::u16string>(gamerpic_setting->get_host_data()));
+
+  const xam::GamerPictureKey gamerpic_key =
+      *reinterpret_cast<const xam::GamerPictureKey*>(gamerpic_key_data.c_str());
+
+  return gamerpic_key;
+}
+
 std::span<const uint8_t> UserTracker::GetIcon(uint64_t xuid, uint32_t title_id,
                                               XTileType tile_type,
                                               uint64_t tile_id) const {
@@ -879,6 +1565,10 @@ std::span<const uint8_t> UserTracker::GetIcon(uint64_t xuid, uint32_t title_id,
     case XTileType::kLocalGamerTileSmall:
     case XTileType::kPersonalGamerTile:
     case XTileType::kPersonalGamerTileSmall:
+    case XTileType::kAvatarGamerTile:
+    case XTileType::kAvatarGamerTileSmall:
+    case XTileType::kGamerTileByImageId:
+    case XTileType::kGamerTileByKey:
       return user->GetProfileIcon(tile_type);
 
     default:
@@ -917,6 +1607,387 @@ void UserTracker::RefreshTitleSummary(uint64_t xuid, uint32_t title_id) {
   title_data->gamerscore_earned = title_gpd->GetGamerscore();
 
   user->WriteGpd(kDashboardID);
+}
+
+uint32_t UserTracker::GetLogonState() const {
+  const NETWORK_MODE network_state =
+      static_cast<NETWORK_MODE>(cvars::network_mode);
+
+  // What status do we return if we're not connected to any network?
+  // if (network_state == NETWORK_MODE::OFFLINE) {
+  //   return X_ONLINE_E_LOGON_NO_NETWORK_CONNECTION;
+  // }
+
+  return network_state == NETWORK_MODE::XBOXLIVE
+             ? X_ONLINE_S_LOGON_CONNECTION_ESTABLISHED
+             : X_ONLINE_S_LOGON_DISCONNECTED;
+}
+
+bool UserTracker::LoggedInToLive() const {
+  return GetLogonState() == X_ONLINE_S_LOGON_CONNECTION_ESTABLISHED;
+}
+
+void UserTracker::AddOwnedSession(uint64_t xuid,
+                                  uint32_t session_handle) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  auto object =
+      kernel_state()->object_table()->LookupObject<XSession>(session_handle);
+  if (!object) {
+    return;
+  }
+
+  user->AddOwnedSession(object);
+}
+
+void UserTracker::RemoveOwnedSession(uint64_t xuid,
+                                     uint32_t session_handle) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  const auto sessions = user->GetOwnedSessions();
+
+  const auto& session_obj_ref =
+      std::find_if(sessions.cbegin(), sessions.cend(),
+                   [session_handle](object_ref<XSession> object) {
+                     return object->handle() == session_handle;
+                   });
+
+  if (session_obj_ref == sessions.cend()) {
+    return;
+  }
+
+  user->RemoveOwnedSession(*session_obj_ref);
+}
+
+bool UserTracker::HasOwnedSessions(uint64_t xuid) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return false;
+  }
+
+  return user->GetOwnedSessions().size();
+}
+
+void UserTracker::CleanupOwnedSessions(uint64_t xuid) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  for (const auto& session : user->GetOwnedSessions()) {
+    RemoveOwnedSession(xuid, session->handle());
+  }
+}
+
+// Should periodic maintenance be per-user or all users?
+void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
+  if (!kernel_state()->emulator()->is_title_open()) {
+    return;
+  }
+
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  const auto presence_manager = kernel_state()->presence_manager();
+
+  const bool updated_presence_string =
+      presence_manager->UpdateLocalPresence(user->xuid());
+
+  // Update discord rich presence before checking live state.
+  if (updated_presence_string) {
+    const std::u16string updated_presence = user->GetPresenceString();
+
+    XELOGI("Periodic Maintenance (Presence): {} - {}", user->name(),
+           xe::to_utf8(updated_presence));
+
+    const uint32_t user_index =
+        kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(
+            xuid);
+
+    if (cvars::discord_presence_user_index == user_index) {
+      kernel_state()->emulator()->on_presence_change(
+          kernel_state()->emulator()->title_name(), updated_presence);
+    }
+  }
+
+  const uint32_t user_index =
+      kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(xuid);
+
+  // Discord invites
+  if (cvars::discord && cvars::discord_presence_user_index == user_index &&
+      HasOwnedSessions(xuid)) {
+    const auto valid_session = user->FindValidInviteSession();
+
+    if (valid_session.has_value()) {
+      const auto& session = valid_session.value();
+
+      const XSESSION_LOCAL_DETAILS cached_session_details =
+          user->GetDiscordInviteSessionDetails();
+      const XSESSION_LOCAL_DETAILS session_details =
+          session->GetSessionDetails();
+
+      if (cached_session_details != session_details) {
+        const XSESSION_INFO session_info = session->GetSessionInfo();
+        const uint32_t party_size = session->GetMembersCount();
+        const uint32_t party_max = session->GetTotalMaxSlots();
+
+        kernel_state()->emulator()->on_session_change(
+            &session_info, party_size, party_max, user->GetOnlineXUID());
+        user->SetDiscordInviteSessionDetails(session_details);
+      }
+    } else {
+      const XSESSION_LOCAL_DETAILS cached_session_details =
+          user->GetDiscordInviteSessionDetails();
+      const XSESSION_LOCAL_DETAILS empty_session_details = {};
+
+      // Reset cached session details since there is no longer a valid invite
+      // session available.
+      if (cached_session_details != empty_session_details) {
+        kernel_state()->emulator()->on_session_change(nullptr, 0, 0, 0);
+        user->SetDiscordInviteSessionDetails(empty_session_details);
+      }
+    }
+
+    xe::discord::DiscordPresence::Update();
+  }
+
+  const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+  // If we are in offline mode then don't try connecting to backend.
+  if (cvars::network_mode == NETWORK_MODE::OFFLINE) {
+    return;
+  }
+
+  // Check heartbeat every 10s.
+  const auto heartbeat_modulo = 10s / periodic_maintenance_interval_;
+
+  if (iteration_count == 0) {
+    backend_avalability_ = xbox_live_api->Heartbeat();
+  }
+
+  if (!(iteration_count % heartbeat_modulo)) {
+    if (xbox_live_api->Heartbeat()) {
+      // Refresh connection.
+      if (!xbox_live_api->IsConnectedToServer() && !backend_avalability_) {
+        if (xbox_live_api->SelectNetworkMode(cvars::network_mode)) {
+          if (LoggedInToLive()) {
+            new xe::ui::HostNotificationWindow(
+                kernel_state()->emulator()->imgui_drawer(),
+                "Connected to Xbox Live", "Xbox Live", 0);
+          } else {
+            new xe::ui::HostNotificationWindow(
+                kernel_state()->emulator()->imgui_drawer(),
+                "Xbox Live is now available", "Xbox Live", 0);
+          }
+        }
+
+        backend_avalability_ = true;
+      }
+    } else {
+      if (xbox_live_api->IsConnectedToServer() && backend_avalability_) {
+        const NETWORK_MODE current_mode =
+            static_cast<NETWORK_MODE>(cvars::network_mode);
+
+        if (xbox_live_api->SelectNetworkMode(NETWORK_MODE::LAN)) {
+          if (current_mode == NETWORK_MODE::XBOXLIVE) {
+            new xe::ui::HostNotificationWindow(
+                kernel_state()->emulator()->imgui_drawer(),
+                "Disconnected from Xbox Live", "Xbox Live", 0);
+          } else {
+            new xe::ui::HostNotificationWindow(
+                kernel_state()->emulator()->imgui_drawer(),
+                "Xbox Live is unavailable", "Xbox Live", 0);
+          }
+
+          backend_avalability_ = false;
+        }
+      }
+    }
+  }
+
+  if (!xbox_live_api->IsConnectedToServer()) {
+    return;
+  }
+
+  // 58410826 doesn't initialize presence, but we still want to update presence
+  // information. We want to synchronize for friends UI which is part of Guide
+  // which is independent of game.
+  //
+  // Possibly it's due to not distinguishing between X_ONLINE_FRIEND and
+  // X_ONLINE_PRESENCE?
+
+  //  Check every 3nd iteration to reduce backend requests.
+  if (!(iteration_count % 3)) {
+    presence_manager->SyncPresence(xuid);
+  }
+
+  if (updated_presence_string) {
+    presence_manager->UpdateXboxLiveLocalUsersPresence({user->xuid()});
+  }
+
+  // Keep hosted sessions alive on the backend every 5 minutes.
+  // TODO(Adrian): Deprecate once we can detect user logoff better.
+  const auto session_heartbeat_modulo = 5min / periodic_maintenance_interval_;
+  const bool send_session_heartbeat =
+      !(iteration_count % session_heartbeat_modulo);
+
+  if (HasOwnedSessions(xuid)) {
+    for (const auto& session : user->GetOwnedSessions()) {
+      // 1. Check we are host of the session, only the host sends properties to
+      // the backend.
+      // 2. Check session is created so we have a valid session id and ensure
+      // session is already created on backend before updating properties.
+      // 3. Check if session has live features we don't want to POST properties
+      // for offline session.
+      if (session->IsHost() && session->IsCreated() &&
+          session->IsXboxLiveSession()) {
+        if (send_session_heartbeat) {
+          xbox_live_api->SessionHeartbeat(session->GetSessionID(),
+                                          user->GetOnlineXUID());
+        }
+
+        std::vector<Property> properties;
+
+        {
+          std::lock_guard prop_lock(user->prop_mutex);
+          properties = user->properties_;
+        }
+
+        if (session->GetCachedLiveProperties() == properties) {
+          continue;
+        }
+
+        if (xbox_live_api->SessionPropertiesSet(session->GetSessionID(),
+                                                user->xuid())) {
+          session->CacheLiveProperties(properties);
+        }
+      }
+    }
+  }
+}
+
+void UserTracker::StartPeriodicMaintenance(uint64_t xuid) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  const auto user_index = kernel_state()
+                              ->xam_state()
+                              ->profile_manager()
+                              ->GetUserIndexAssignedToProfile(xuid);
+
+  // TODO(Adrian):
+  // Netplay doesn't support multiple local profiles too well.
+  // We only register user index 0 on backend therefore start periodic
+  // maintenance only for that user for now.
+  if (user_index > 0) {
+    XELOGI(fmt::format("Skip Starting Periodic Maintenance for {:016X}", xuid));
+    return;
+  }
+
+  if (user->GetPeriodicMaintenanceTask()) {
+    return;
+  }
+
+  auto run = [iteration_count = size_t(0), xuid]() mutable {
+    kernel_state()->xam_state()->user_tracker()->PeriodicMaintenance(
+        xuid, iteration_count);
+    iteration_count++;
+  };
+
+  XELOGD(fmt::format("Started Periodic Maintenance:: {:016X}", xuid));
+
+  auto periodic_task = xe::threading::PeriodicCallback::CreateRepeating(
+      periodic_maintenance_interval_, run,
+      fmt::format("Periodic Maintenance: {}", user->name()).c_str());
+
+  user->SetPeriodicMaintenanceTask(std::move(periodic_task));
+}
+
+void UserTracker::StopPeriodicMaintenance(uint64_t xuid) const {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  if (user->GetPeriodicMaintenanceTask()) {
+    XELOGD(fmt::format("Stopped Periodic Maintenance: {:016X}", xuid));
+    user->SetPeriodicMaintenanceTask({});
+  }
+}
+
+void UserTracker::SetupDefaultProfileSettings(uint64_t xuid) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  // Only settings missing from the dashboard GPD are written.
+  const std::vector<UserSetting> settings = {
+      // Int32
+      {UserSettingId::XPROFILE_PERMISSIONS, int32_t(0)},
+      {UserSettingId::XPROFILE_AIM_SENSITIVITY_YAXIS, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMERCARD_ZONE, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMERCARD_REGION, int32_t(user->GetCountry())},
+      {UserSettingId::XPROFILE_GAMERCARD_CRED, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMERCARD_HAS_VISION, int32_t(0)},
+      {UserSettingId::XPROFILE_OPTION_VOICE_MUTED, int32_t(0)},
+      {UserSettingId::XPROFILE_OPTION_VOICE_VOLUME, int32_t(100)},
+      {UserSettingId::XPROFILE_GAMER_CONTROL_SENSITIVITY, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_PREFERRED_COLOR_FIRST, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_PREFERRED_COLOR_SECOND, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_ACTION_AUTO_AIM, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_ACTION_AUTO_CENTER, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_RACE_CAMERA_LOCATION, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_RACE_BRAKE_CONTROL, int32_t(0)},
+      {UserSettingId::XPROFILE_GAMER_RACE_ACCELERATOR_CONTROL, int32_t(0)},
+      {UserSettingId::XPROFILE_MESSENGER_SIGNUP_STATE, int32_t(1)},
+      {UserSettingId::XPROFILE_MESSENGER_AUTO_SIGNIN, int32_t(0)},
+      {UserSettingId::XPROFILE_SAVE_WINDOWS_LIVE_PASSWORD, int32_t(1)},
+      {UserSettingId::XPROFILE_FRIENDSAPP_SHOW_BUDDIES, int32_t(1)},
+      {UserSettingId::XPROFILE_TENURE_LEVEL, int32_t(0)},
+      {UserSettingId::XPROFILE_TENURE_MILESTONE, int32_t(0)},
+      {UserSettingId::XPROFILE_SUBSCRIPTION_TYPE_LENGTH_IN_MONTHS, int32_t(0)},
+      {UserSettingId::XPROFILE_SUBSCRIPTION_PAYMENT_TYPE, int32_t(0)},
+      {UserSettingId::XPROFILE_USER_PREFERENCES, int32_t(3)},
+      {UserSettingId::XPROFILE_XBOXONE_GAMERSCORE, int32_t(0)},
+      {UserSettingId::WEB_EMAIL_FORMAT, int32_t(2)},
+
+      // u16string
+      {UserSettingId::XPROFILE_GAMERCARD_MOTTO, std::u16string()},
+      {UserSettingId::XPROFILE_GAMERCARD_USER_LOCATION, std::u16string()},
+      {UserSettingId::XPROFILE_GAMERCARD_USER_NAME, std::u16string()},
+      {UserSettingId::XPROFILE_GAMERCARD_USER_URL, std::u16string()},
+      {UserSettingId::XPROFILE_GAMERCARD_USER_BIO, std::u16string()},
+
+      // Float
+      {UserSettingId::XPROFILE_GAMERCARD_REP, float(0)},
+
+      // Binary
+      {UserSettingId::XPROFILE_VIDEO_METADATA, std::vector<uint8_t>()},
+      {UserSettingId::XPROFILE_GAMERCARD_PARTY_ADDR, std::vector<uint8_t>()},
+      {UserSettingId::XPROFILE_GAMERCARD_PARTY_INFO, std::vector<uint8_t>()},
+      {UserSettingId::XPROFILE_UNK_61180050, std::vector<uint8_t>()},
+
+      // Datetime
+      {UserSettingId::XPROFILE_TENURE_NEXT_MILESTONE_DATE, int64_t(0)},
+      {UserSettingId::XPROFILE_LAST_LIVE_SIGNIN, int64_t(0)},
+  };
+
+  for (const auto& setting : settings) {
+    if (!GetGpdSetting(user, kDashboardID, setting.get_setting_id())) {
+      UpsertSetting(xuid, kDashboardID, &setting);
+    }
+  }
 }
 
 }  // namespace xam

@@ -7,7 +7,11 @@
  ******************************************************************************
  */
 
+#include <memory>
+
 #include "xenia/kernel/xam/ui/signin_ui.h"
+
+#include "xenia/kernel/XLiveAPI.h"
 
 namespace xe {
 namespace kernel {
@@ -16,20 +20,33 @@ namespace ui {
 
 SigninUI::SigninUI(xe::ui::ImGuiDrawer* imgui_drawer,
                    ProfileManager* profile_manager, uint32_t last_used_slot,
-                   uint32_t users_needed)
+                   uint32_t users_needed, uint32_t flags)
     : XamDialog(imgui_drawer),
       profile_manager_(profile_manager),
       last_user_(last_used_slot),
       users_needed_(users_needed),
-      title_("Sign In") {}
+      flags_(flags),
+      title_("Sign In") {
+  if (flags_ & X_UI_FLAGS_ONLINEENABLED) {
+    title_ = "Sign In - Xbox Live Enabled Profiles";
+  }
+
+  const auto gamerpic_key = CreateProfileUI::GetDefaultGamerPictureKey();
+
+  if (gamerpic_key.has_value()) {
+    create_profile_args_.gamerpic_key = gamerpic_key;
+    create_profile_args_.downloaded_gamerpics =
+        kernel_state()->GetXboxLiveAPI()->DownloadCompleteGamerpic(
+            gamerpic_key.value());
+  }
+}
 
 void SigninUI::OnDraw(ImGuiIO& io) {
   bool first_draw = false;
   if (!has_opened_) {
     ImGui::OpenPopup(title_.c_str());
     has_opened_ = true;
-    first_draw = true;
-    ReloadProfiles(true);
+    ReloadProfiles(true, flags_);
   }
 
   // Center the window on screen
@@ -150,8 +167,8 @@ void SigninUI::OnDraw(ImGuiIO& io) {
       const auto account = profile_manager_->GetAccount(xuid);
 
       if (slot != XUserIndexAny && account) {
-        xeDrawProfileContent(imgui_drawer(), xuid, slot, account, nullptr, {},
-                             {}, nullptr);
+        xeDrawProfileContent(imgui_drawer(), xuid, slot, account,
+                             LoadProfileIcon(xuid), {}, {}, nullptr);
       }
 
       ImGui::EndGroup();
@@ -169,41 +186,10 @@ void SigninUI::OnDraw(ImGuiIO& io) {
     }
     ImGui::Spacing();
 
-    if (creating_profile_) {
-      if (ImGui::BeginPopupModal("Create Profile", nullptr,
-                                 ImGuiWindowFlags_NoCollapse |
-                                     ImGuiWindowFlags_AlwaysAutoResize |
-                                     ImGuiWindowFlags_HorizontalScrollbar)) {
-        if (first_draw) {
-          ImGui::SetKeyboardFocusHere();
-        }
-
-        ImGui::TextUnformatted("Gamertag:");
-        if (ImGui::InputText("##Gamertag", gamertag_, sizeof(gamertag_))) {
-          valid_gamertag_ =
-              profile_manager_->IsGamertagValid(std::string(gamertag_));
-        }
-
-        ImGui::BeginDisabled(!valid_gamertag_);
-        if (ImGui::Button("Create")) {
-          profile_manager_->CreateProfile(std::string(gamertag_), false);
-          std::ranges::fill(gamertag_, '\0');
-          ImGui::CloseCurrentPopup();
-          creating_profile_ = false;
-          ReloadProfiles(false);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-
-        if (ImGui::Button("Cancel")) {
-          std::ranges::fill(gamertag_, '\0');
-          ImGui::CloseCurrentPopup();
-          creating_profile_ = false;
-        }
-
-        ImGui::EndPopup();
-      } else {
-        creating_profile_ = false;
+    if (create_profile_args_.dialog_open) {
+      if (!xeDrawCreateProfile(imgui_drawer(), kernel_state()->emulator(),
+                               create_profile_args_)) {
+        ReloadProfiles(false, flags_);
       }
     }
 
@@ -239,13 +225,35 @@ void SigninUI::OnDraw(ImGuiIO& io) {
   ImGui::PopStyleColor(14);
 }
 
-void SigninUI::ReloadProfiles(bool first_draw) {
+const xe::ui::ImmediateTexture* SigninUI::LoadProfileIcon(uint64_t xuid) {
+  if (const auto it = profile_icons_.find(xuid); it != profile_icons_.end()) {
+    return it->second.get();
+  }
+
+  const auto icon =
+      profile_manager_->GetAccountIcon(xuid, XTileType::kGamerTile);
+
+  auto& texture = profile_icons_[xuid];
+  if (!icon.empty()) {
+    texture = imgui_drawer()->LoadImGuiIcon(icon);
+  }
+
+  return texture.get();
+}
+
+void SigninUI::ReloadProfiles(bool first_draw, uint32_t flags) {
   auto profile_manager = kernel_state()->xam_state()->profile_manager();
   auto profiles = profile_manager->GetAccounts();
 
   profile_data_.clear();
   for (auto& [xuid, account] : *profiles) {
-    profile_data_.push_back({xuid, account.GetGamertagString()});
+    if (flags_ & X_UI_FLAGS_ONLINEENABLED) {
+      if (account.IsLiveEnabled()) {
+        profile_data_.push_back({xuid, account.GetGamertagString()});
+      }
+    } else {
+      profile_data_.push_back({xuid, account.GetGamertagString()});
+    }
   }
 
   if (first_draw) {

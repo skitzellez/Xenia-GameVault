@@ -22,6 +22,7 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam.h"
+#include "xenia/kernel/xam/xam_live_hive.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xam/xam_ui.h"
@@ -104,100 +105,147 @@ dword_result_t XamGetOnlineSchema_entry() {
 }
 DECLARE_XAM_EXPORT1(XamGetOnlineSchema, kNone, kImplemented);
 
+template <typename Query>
+static uint32_t CompleteLiveHiveQuery(Query query, uint32_t overlapped_ptr) {
+  if (!overlapped_ptr) {
+    return query();
+  }
+
+  kernel_state()->CompleteOverlappedDeferredEx(
+      [query](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+        extended_error = query();
+        length = 0;
+        return X_ERROR_SUCCESS;
+      },
+      overlapped_ptr);
+
+  return X_E_PENDING;
+}
+
+static uint32_t QueryLiveHiveA(const char* name, char* value,
+                               uint32_t value_size, uint32_t overlapped_ptr) {
+  if (!name || !value || !value_size) {
+    return X_E_INVALIDARG;
+  }
+
+  auto query = [name = std::string(name), value, value_size]() -> uint32_t {
+    std::memset(value, 0, value_size);
+
+    const auto data = GetLiveHiveValue(name);
+
+    if (!data) {
+      XELOGI("Unknown Live hive value: {}", name);
+      return X_S_FALSE;
+    }
+
+    if (value_size < data->size() + 1) {
+      return X_E_INSUFFICIENT_BUFFER;
+    }
+
+    xe::string_util::copy_truncating(value, *data, value_size);
+
+    return X_E_SUCCESS;
+  };
+
+  return CompleteLiveHiveQuery(std::move(query), overlapped_ptr);
+}
+
+// value_size is in characters.
+static uint32_t QueryLiveHiveW(const char16_t* name, char16_t* value,
+                               uint32_t value_size, uint32_t overlapped_ptr) {
+  if (!name || !value || !value_size) {
+    return X_E_INVALIDARG;
+  }
+
+  const std::string native_name =
+      xe::to_utf8(xe::string_util::read_u16string_and_swap(name));
+
+  auto query = [native_name, value, value_size]() -> uint32_t {
+    std::memset(value, 0, value_size * sizeof(char16_t));
+
+    const auto data = GetLiveHiveValue(native_name);
+
+    if (!data) {
+      XELOGI("Unknown Live hive value: {}", native_name);
+      return X_S_FALSE;
+    }
+
+    const std::u16string data_u16 = xe::to_utf16(*data);
+
+    if (value_size < data_u16.size() + 1) {
+      return X_E_INSUFFICIENT_BUFFER;
+    }
+
+    xe::string_util::copy_and_swap_truncating(value, data_u16, value_size);
+
+    return X_E_SUCCESS;
+  };
+
+  return CompleteLiveHiveQuery(std::move(query), overlapped_ptr);
+}
+
 dword_result_t XamQueryLiveHiveA_entry(
     lpstring_t feature_name, lpstring_t value_ptr, dword_t value_buffer_size,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // See Netplay, create shared function for both XamQueryLiveHiveA and
-  // XamGetLiveHiveValueA
-  X_RESULT extended_error = 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
-  if (!feature_name || !value_ptr || !value_buffer_size) {
-    extended_error = X_E_INVALIDARG;
-  }
-
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediateEx(
-        overlapped_ptr, X_STATUS_SUCCESS, extended_error, 0);
-    return X_E_PENDING;
-  } else {
-    return extended_error;
-  }
+  return QueryLiveHiveA(feature_name, value_ptr, value_buffer_size,
+                        overlapped_ptr.guest_address());
 }
-DECLARE_XAM_EXPORT1(XamQueryLiveHiveA, kMisc, kStub);
-
-dword_result_t XamGetLiveHiveValueA_entry(
-    lpstring_t feature_name, lpstring_t value_ptr, dword_t value_buffer_size,
-    int_t unk, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // See Netplay
-  X_RESULT result = 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
-  if (!feature_name || !value_ptr || !value_buffer_size) {
-    result = X_E_INVALIDARG;
-  }
-
-  auto thread = kernel::XThread::GetCurrentThread();
-  auto ctx = thread->thread_state()->context();
-  auto type = xboxkrnl::xeKeGetCurrentProcessType(ctx);
-  if (unk == -1 && kernel_state()->emulator()->title_id() == kDashboardID &&
-      type == 2) {
-    return XamQueryLiveHiveA_entry(feature_name, value_ptr, value_buffer_size,
-                                   overlapped_ptr);
-  }
-
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr, result);
-    return X_ERROR_IO_PENDING;
-  } else {
-    return result;
-  }
-}
-DECLARE_XAM_EXPORT1(XamGetLiveHiveValueA, kMisc, kStub);
+DECLARE_XAM_EXPORT1(XamQueryLiveHiveA, kMisc, kImplemented);
 
 dword_result_t XamQueryLiveHiveW_entry(
     lpu16string_t feature_name, lpu16string_t value_ptr,
     dword_t value_buffer_size, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // See Netplay, create shared function for both XamQueryLiveHiveW and
-  // XamGetLiveHiveValueW
-  X_RESULT extended_error = 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
-  if (!feature_name || !value_ptr || !value_buffer_size) {
-    extended_error = X_E_INVALIDARG;
-  }
-
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediateEx(
-        overlapped_ptr, X_STATUS_SUCCESS, extended_error, 0);
-    return X_E_PENDING;
-  } else {
-    return extended_error;
-  }
+  return QueryLiveHiveW(feature_name, value_ptr, value_buffer_size,
+                        overlapped_ptr.guest_address());
 }
-DECLARE_XAM_EXPORT1(XamQueryLiveHiveW, kMisc, kStub);
+DECLARE_XAM_EXPORT1(XamQueryLiveHiveW, kMisc, kImplemented);
+
+dword_result_t XamGetLiveHiveValueA_entry(
+    lpstring_t feature_name, lpstring_t value_ptr, dword_t value_buffer_size,
+    dword_t unk, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  return QueryLiveHiveA(feature_name, value_ptr, value_buffer_size,
+                        overlapped_ptr.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamGetLiveHiveValueA, kMisc, kImplemented);
 
 dword_result_t XamGetLiveHiveValueW_entry(
     lpu16string_t feature_name, lpu16string_t value_ptr,
-    dword_t value_buffer_size, int_t unk,
+    dword_t value_buffer_size, dword_t unk,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // See Netplay
-  X_RESULT result = 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
-  if (!feature_name || !value_ptr || !value_buffer_size) {
-    result = X_E_INVALIDARG;
-  }
-
-  auto thread = kernel::XThread::GetCurrentThread();
-  auto ctx = thread->thread_state()->context();
-  auto type = xboxkrnl::xeKeGetCurrentProcessType(ctx);
-  if (unk == -1 && kernel_state()->emulator()->title_id() == kDashboardID &&
-      type == 2) {
-    return XamQueryLiveHiveW_entry(feature_name, value_ptr, value_buffer_size,
-                                   overlapped_ptr);
-  }
-
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr, result);
-    return X_ERROR_IO_PENDING;
-  } else {
-    return result;
-  }
+  return QueryLiveHiveW(feature_name, value_ptr, value_buffer_size,
+                        overlapped_ptr.guest_address());
 }
-DECLARE_XAM_EXPORT1(XamGetLiveHiveValueW, kMisc, kStub);
+DECLARE_XAM_EXPORT1(XamGetLiveHiveValueW, kMisc, kImplemented);
+
+dword_result_t XamGetErrorStringFromWebService_entry(
+    dword_t status_code_desc_address, dword_t buffer_size, dword_t status_code,
+    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (!status_code_desc_address || !buffer_size || !status_code) {
+    return X_E_INVALIDARG;
+  }
+
+  char16_t* status_code_desc_ptr =
+      kernel_state()->memory()->TranslateVirtual<char16_t*>(
+          status_code_desc_address);
+
+  auto run = [=](uint32_t& length, uint32_t& extended_error) -> X_RESULT {
+    length = 0;
+    extended_error = X_E_SUCCESS;
+
+    std::memset(status_code_desc_ptr, 0, buffer_size);
+
+    return X_E_SUCCESS;
+  };
+
+  if (!overlapped_ptr) {
+    uint32_t length, extended_error;
+    return run(length, extended_error);
+  }
+
+  kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+  return X_ERROR_IO_PENDING;
+}
+DECLARE_XAM_EXPORT1(XamGetErrorStringFromWebService, kMisc, kStub);
 
 dword_result_t keXamBuildResourceLocator(uint64_t module,
                                          const std::u16string& container,

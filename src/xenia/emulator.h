@@ -24,8 +24,11 @@
 #include "xenia/apu/audio_media_player.h"
 #include "xenia/base/delegate.h"
 #include "xenia/base/exception_handler.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/upnp.h"
 #include "xenia/kernel/util/game_info_database.h"
+#include "xenia/kernel/util/network_adapter_manager_interface.h"
 #include "xenia/kernel/util/xlast.h"
 #include "xenia/memory.h"
 #include "xenia/patcher/patcher.h"
@@ -237,6 +240,16 @@ class Emulator {
   kernel::util::GameInfoDatabase* game_info_database() const {
     return game_info_database_.get();
   }
+
+  kernel::NetworkAdapterManagerInterface* GetNetworkAdapterManager() {
+    return network_adapter_manager_.get();
+  }
+
+  kernel::UPnP* GetUPnP() { return upnp_.get(); }
+  void ShutdownUPnP() { upnp_.reset(); }
+
+  kernel::XLiveAPI* GetXboxLiveAPI() { return xbox_live_api_.get(); }
+
   // Bare-essentials init: memory, cpu, vfs, kernel state, input system shell.
   // Stores the subsystem factories but does not create graphics/audio or
   // attach input drivers — call SetupSubsystems for that, after any per-game
@@ -416,6 +429,25 @@ class Emulator {
   X_STATUS InstallContentPackage(const std::filesystem::path& path,
                                  ContentInstallEntry& installation_info);
 
+  X_STATUS ExtractContentPackage(const std::filesystem::path& path,
+                                 ContentInstallEntry& installation_info);
+
+  // Extract content of zar package to desired directory.
+  X_STATUS ExtractZarchivePackage(const std::filesystem::path& path,
+                                  const std::filesystem::path& extract_dir);
+
+  // Pack contents of a folder into a zar package.
+  X_STATUS CreateZarchivePackage(const std::filesystem::path& inputDirectory,
+                                 const std::filesystem::path& outputFile);
+
+  struct PackContext {
+    std::filesystem::path outputFilePath;
+    std::ofstream currentOutputFile;
+    bool hasError{false};
+  };
+
+  void DumpXLast();
+
   void Pause();
   void Resume();
   bool is_paused() const { return paused_; }
@@ -477,6 +509,10 @@ class Emulator {
   xe::Delegate<> on_title_name_change;
   xe::Delegate<> on_terminate;
   xe::Delegate<> on_exit;
+  xe::Delegate<const std::string_view, const std::u16string_view>
+      on_presence_change;
+  xe::Delegate<const kernel::XSESSION_INFO*, uint32_t, uint32_t, uint64_t>
+      on_session_change;
 
   // Fired as a relaunch or reset starts, while the title's threads still run.
   xe::Delegate<> on_title_closing;
@@ -588,6 +624,10 @@ class Emulator {
   std::optional<uint32_t> title_id_;  // Currently running title ID
   uint8_t current_disc_number_ = 0;
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
+  std::unique_ptr<kernel::NetworkAdapterManagerInterface>
+      network_adapter_manager_;
+  std::unique_ptr<kernel::UPnP> upnp_;
+  std::unique_ptr<kernel::XLiveAPI> xbox_live_api_;
 
   bool paused_;
   bool restoring_;

@@ -385,6 +385,9 @@ void ConfigVar<T>::RestoreConfigValueState(void* saved_state) {
 extern std::map<std::string, ICommandVar*>* CmdVars;
 extern std::map<std::string, IConfigVar*>* ConfigVars;
 
+extern bool updated;
+extern bool updated_arg_present;
+
 inline void AddConfigVar(IConfigVar* cv) {
   if (!ConfigVars) {
     ConfigVars = new std::map<std::string, IConfigVar*>;

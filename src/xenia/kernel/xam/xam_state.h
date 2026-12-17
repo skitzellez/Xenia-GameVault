@@ -16,6 +16,8 @@
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/app_manager.h"
 #include "xenia/kernel/xam/content_manager.h"
+#include "xenia/kernel/xam/friends_manager.h"
+#include "xenia/kernel/xam/presence_manager.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xam.h"
@@ -45,6 +47,8 @@ class XamState {
     return achievement_manager_.get();
   }
   ProfileManager* profile_manager() const { return profile_manager_.get(); }
+  FriendsManager* friends_manager() const { return friends_manager_.get(); }
+  PresenceManager* presence_manager() const { return presence_manager_.get(); }
 
   UserTracker* user_tracker() const { return user_tracker_.get(); }
   SpaInfo* spa_info() const { return spa_info_.get(); }
@@ -52,11 +56,19 @@ class XamState {
   UserProfile* GetUserProfile(uint32_t user_index) const;
   UserProfile* GetUserProfile(uint64_t xuid) const;
   UserProfile* GetUserProfileLive(uint64_t xuid) const;
+  UserProfile* GetUserProfileAny(uint64_t xuid) const;
+
+  uint8_t GetUserIndexAssignedToProfileFromXUID(uint64_t xuid) const;
 
   bool IsUserSignedIn(uint32_t user_index) const;
   bool IsUserSignedIn(uint64_t xuid) const;
 
   void LoadSpaInfo(const SpaInfo* info);
+
+  void StartPeriodicMaintenance() const;
+  void StopPeriodicMaintenance() const;
+
+  void OnTitleTerminated() const;
 
   void SetContentRegisterCallback(uint32_t callback);
 
@@ -85,6 +97,7 @@ class XamState {
   void LoadLanguageLocaleFallback();
   void LoadLanguageTypefacePatch();
   void LoadIptvServiceName();
+  void LoadOnlineFriends();
 
   KernelState* kernel_state_;
 
@@ -93,6 +106,8 @@ class XamState {
   std::unique_ptr<UserTracker> user_tracker_;
   std::unique_ptr<AchievementManager> achievement_manager_;
   std::unique_ptr<ProfileManager> profile_manager_;
+  std::unique_ptr<FriendsManager> friends_manager_;
+  std::unique_ptr<PresenceManager> presence_manager_;
 
   std::unique_ptr<SpaInfo> spa_info_;
 

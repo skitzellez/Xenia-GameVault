@@ -2,7 +2,7 @@
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
  ******************************************************************************
- * Copyright 2015 Ben Vanik. All rights reserved.                             *
+ * Copyright 2026 Xenia Canary. All rights reserved.                          *
  * Released under the BSD license - see LICENSE in the root for more details. *
  ******************************************************************************
  */
@@ -10,40 +10,81 @@
 #ifndef XENIA_KERNEL_XSOCKET_H_
 #define XENIA_KERNEL_XSOCKET_H_
 
-// Asio must be included before Windows headers to avoid macro conflicts
-#include <asio.hpp>
-
-#include <atomic>
 #include <cstring>
-#include <functional>
-#include <memory>
-#include <optional>
+#include <future>
+#include <map>
 #include <queue>
-#include <span>
+#include <set>
 #include <vector>
 
 #include "xenia/base/byte_order.h"
+#include "xenia/kernel/socket_transport.h"
 #include "xenia/kernel/xobject.h"
-#include "xenia/net/system_link.h"
 
 namespace xe {
 namespace kernel {
-
-class XEvent;
-
-enum class X_WSAError : uint32_t {
-  X_WSA_INVALID_PARAMETER = 0x0057,
-  X_WSA_IO_INCOMPLETE = 0x03E4,
-  X_WSA_IO_PENDING = 0x03E5,
-  X_WSAEFAULT = 0x271E,
-  X_WSAEINVAL = 0x2726,
-  X_WSAENOTSOCK = 0x2736,
-  X_WSAEMSGSIZE = 0x2738,
-  X_WSAENOTEMPTY = 0x2752,
-  X_WSANOTINITIALISED = 0x276D,
-  X_WSAECANCELLED = 0x2777,
-  X_WSAHOST_NOT_FOUND = 0x2AF9,
+// https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2
+enum X_WSA_ERROR : uint32_t {
+  X_WSA_NO_ERROR = 0,
+  X_WSA_INVALID_HANDLE = 6,
+  X_WSA_INVALID_PARAMETER = 87,
+  X_WSA_OPERATION_ABORTED = 995,
+  X_WSA_IO_INCOMPLETE = 996,
+  X_WSA_IO_PENDING = 997,
+  X_WSAEACCES = 10013,
+  X_WSAEFAULT = 10014,
+  X_WSAEINVAL = 10022,
+  X_WSAEWOULDBLOCK = 10035,
+  X_WSAEINPROGRESS = 10036,
+  X_WSAEALREADY = 10037,
+  X_WSAENOTSOCK = 10038,
+  X_WSAEMSGSIZE = 10040,
+  X_WSAENOPROTOOPT = 10042,
+  X_WSAEPROTONOSUPPORT = 10043,
+  X_WSAESOCKTNOSUPPORT = 10044,
+  X_WSAEAFNOSUPPORT = 10047,
+  X_WSAEADDRINUSE = 10048,
+  X_WSAEADDRNOTAVAIL = 10049,
+  X_WSAENETDOWN = 10050,
+  X_WSAECONNRESET = 10054,
+  X_WSAENOBUFS = 10055,
+  X_WSAEISCONN = 10056,
+  X_WSAENOTCONN = 10057,
+  X_WSAESHUTDOWN = 10058,
+  X_WSAETIMEDOUT = 10060,
+  X_WSAECONNREFUSED = 10061,
+  X_WSAEHOSTUNREACH = 10065,
+  X_WSASYSNOTREADY = 10091,
+  X_WSAVERNOTSUPPORTED = 10092,
+  X_WSANOTINITIALISED = 10093,
+  X_WSAECANCELLED = 10103,
+  X_WSASYSCALLFAILURE = 10107,
+  X_WSAHOST_NOT_FOUND = 11001,
+  X_WSATRY_AGAIN = 11002,
+  X_WSANO_DATA = 11004,
 };
+
+/*
+ * Option flags per-socket.
+ */
+#define SO_MARKINSECURE 0x5801   // bool TRUE for insecure
+#define SO_PRIVATE 0x5802        // bool TRUE for private
+#define SO_GRANTINSECURE 0x5803  // bool TRUE for insecure
+
+#define X_MSG_PARTIAL 0x8000
+
+#define X_FIONBIO 0x8004667E
+#define X_FIONREAD 0x4004667F
+
+#define X_FD_READ 0x01
+#define X_FD_WRITE 0x02
+#define X_FD_ACCEPT 0x08
+#define X_FD_CONNECT 0x10
+#define X_FD_CLOSE 0x20
+
+#define X_SOL_SOCKET 0xFFFF
+#define X_SO_BROADCAST 0x0020
+#define X_SO_LINGER 0x0080
 
 struct XSOCKADDR {
   xe::be<uint16_t> address_family;
@@ -51,69 +92,70 @@ struct XSOCKADDR {
 };
 static_assert_size(XSOCKADDR, 0x10);
 
-struct N_XSOCKADDR {
-  N_XSOCKADDR() {}
-  N_XSOCKADDR(const XSOCKADDR* other) { *this = *other; }
-  N_XSOCKADDR& operator=(const XSOCKADDR& other) {
-    address_family = other.address_family;
-    std::memcpy(sa_data, other.sa_data, xe::countof(sa_data));
-    return *this;
-  }
-
-  uint16_t address_family;
-  char sa_data[14];
-};
-
 struct XSOCKADDR_IN {
-  xe::be<uint16_t> sin_family;
+  xe::be<uint16_t> address_family;
+  xe::be<uint16_t> address_port;
+  in_addr address_ip;
+  char sa_zero[8];
 
-  // Always big-endian!
-  xe::be<uint16_t> sin_port;
-  xe::be<uint32_t> sin_addr;
-  // sin_zero is defined as __pad on Android, so prefixed here.
-  char x_sin_zero[8];
-};
-static_assert_size(XSOCKADDR_IN, 0x10);
+  const sockaddr to_host() const {
+    sockaddr sa = {};
+    std::memcpy(&sa, this, sizeof(sockaddr));
 
-// Xenia native sockaddr_in
-struct N_XSOCKADDR_IN {
-  N_XSOCKADDR_IN() {}
-  N_XSOCKADDR_IN(const XSOCKADDR_IN* other) { *this = *other; }
-  N_XSOCKADDR_IN& operator=(const XSOCKADDR_IN& other) {
-    sin_family = other.sin_family;
-    sin_port = other.sin_port;
-    sin_addr = other.sin_addr;
-    std::memset(x_sin_zero, 0, sizeof(x_sin_zero));
-
-    return *this;
+    sa.sa_family = xe::byte_swap(sa.sa_family);
+    // port is already in correct endianness
+    return sa;
   }
 
-  uint16_t sin_family;
-  xe::be<uint16_t> sin_port;
-  xe::be<uint32_t> sin_addr;
-  // sin_zero is defined as __pad on Android, so prefixed here.
-  char x_sin_zero[8];
+  void to_guest(const sockaddr* host) {
+    std::memcpy(this, host, sizeof(sockaddr));
+    address_family = host->sa_family;
+  }
 };
+
+struct XWSABUF {
+  xe::be<uint32_t> len;
+  xe::be<uint32_t> buf_ptr;
+};
+static_assert_size(XWSABUF, 0x8);
 
 struct XWSAOVERLAPPED {
-  xe::be<uint32_t> internal;       // STATUS_PENDING, then 0 or 0x8007xxxx
+  // STATUS_PENDING while pending, 0 once complete, or the error as an HRESULT
+  xe::be<uint32_t> internal;
   xe::be<uint32_t> internal_high;  // Bytes transferred
-  union {
-    struct {
-      xe::be<uint32_t> low;
-      xe::be<uint32_t> high;
-    } offset;  // must be named to avoid GCC error
-    xe::be<uint32_t> pointer;
-  };
+  xe::be<uint32_t> offset;         // Flags
+  xe::be<uint32_t> offset_high;
   xe::be<uint32_t> event_handle;
+};
+static_assert_size(XWSAOVERLAPPED, 0x14);
+
+struct X_LINGER {
+  xe::be<uint16_t> l_onoff;
+  xe::be<uint16_t> l_linger;
+};
+static_assert_size(X_LINGER, 0x4);
+
+struct WSASendToData {
+  std::shared_ptr<XWSABUF[]> buffers;
+  uint32_t num_buffers;
+  XSOCKADDR_IN* to;
+  XWSAOVERLAPPED* overlapped;
+};
+
+struct WSARecvFromData {
+  std::shared_ptr<XWSABUF> buffers;
+  uint32_t num_buffers;
+  xe::be<uint32_t>* num_bytes_recv;
+  xe::be<uint32_t>* flags;
+  XSOCKADDR_IN* from;
+  xe::be<uint32_t>* from_len;
+  XWSAOVERLAPPED* overlapped;
 };
 
 class XSocket : public XObject {
  public:
   static const XObject::Type kObjectType = XObject::Type::Socket;
 
-  // Note: These enum values use X_ prefix to avoid conflicts with Windows
-  // macros
   enum AddressFamily {
     X_AF_INET = 2,
   };
@@ -136,59 +178,64 @@ class XSocket : public XObject {
   XSocket(KernelState* kernel_state);
   ~XSocket();
 
-  // Returns the native socket handle for use with select() etc.
-  // Returns -1 if socket is not initialized.
-  uint64_t native_handle();
+  SocketTransport* transport() const { return transport_.get(); }
   uint16_t bound_port() const { return bound_port_; }
+  Protocol protocol() const { return proto_; }
+  bool is_bound() const { return bound_; }
+  bool is_vdp() const { return vdp_; }
+  std::string GetUPnPProtocol() const {
+    return proto_ == X_IPPROTO_TCP ? "TCP" : "UDP";
+  }
 
-  X_STATUS Initialize(AddressFamily af, Type type, Protocol proto);
-  X_STATUS Close();
-  // Closes without completing pending overlapped receives, whose memory may be
-  // gone.
-  void Abandon();
+  int Initialize(AddressFamily af, Type type, Protocol proto);
+  int Close();
 
-  X_STATUS GetOption(uint32_t level, uint32_t optname, void* optval_ptr,
-                     uint32_t* optlen);
-  X_STATUS SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
-                     uint32_t optlen);
-  X_STATUS IOControl(uint32_t cmd, uint8_t* arg_ptr);
+  int GetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+                uint32_t* optlen);
+  int SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+                uint32_t optlen);
+  int IOControl(uint32_t cmd, uint32_t* arg_ptr);
 
-  X_STATUS Connect(N_XSOCKADDR* name, int name_len);
-  X_STATUS Bind(N_XSOCKADDR_IN* name, int name_len);
-  X_STATUS Listen(int backlog);
-  X_STATUS GetSockName(N_XSOCKADDR_IN* name);
-  X_STATUS GetPeerName(N_XSOCKADDR_IN* name);
-  object_ref<XSocket> Accept(N_XSOCKADDR* name, int* name_len);
+  int Connect(const XSOCKADDR_IN* name, int name_len);
+  int Bind(const XSOCKADDR_IN* name, int name_len);
+  int Listen(int backlog);
+  int GetPeerName(XSOCKADDR_IN* name, socklen_t* name_len);
+  int GetSockName(XSOCKADDR_IN* name, socklen_t* name_len);
+  object_ref<XSocket> Accept(XSOCKADDR_IN* name, int* name_len);
   int Shutdown(int how);
 
   int Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags);
   int Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags);
 
   int RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
-               N_XSOCKADDR_IN* from, uint32_t* from_len);
-  int SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to,
+               XSOCKADDR_IN* from, socklen_t* from_len);
+  int SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, XSOCKADDR_IN* to,
              uint32_t to_len);
-  // Receives one datagram across |buffers|. An |overlapped| receive (System
-  // Link only) pends until the I/O thread completes it.
-  int WSARecvFrom(std::vector<std::span<uint8_t>> buffers, uint32_t flags,
-                  XSOCKADDR_IN* from, xe::be<uint32_t>* from_len,
-                  XWSAOVERLAPPED* overlapped);
-  bool IsOverlappedPending(const XWSAOVERLAPPED* overlapped) const;
 
-  // Associates the socket with an XEvent signaled on readiness for any of the
-  // requested Winsock FD_* flags. flags == 0 detaches.
-  int WSAEventSelect(object_ref<XEvent> event, uint32_t flags);
+  int WSAEventSelect(uint32_t event_handle, uint64_t native_event_handle,
+                     uint32_t flags);
+  // Called for every socket when the guest resets an event.
+  void EventReset(uint32_t event_handle);
 
-  // On the System Link LAN so there is no host handle to select on.
-  bool system_link() const {
-    return system_link_port_ != nullptr || system_link_stream_ != nullptr;
-  }
-  bool SystemLinkReadable() const;
-  bool SystemLinkWritable() const;
-  // A connect failed.
-  bool SystemLinkFailed() const;
+  int WSASendTo(XWSABUF* buffers, uint32_t num_buffers,
+                xe::be<uint32_t>* num_bytes_sent_ptr, uint32_t flags,
+                XSOCKADDR_IN* to_ptr, uint32_t to_len,
+                XWSAOVERLAPPED* overlapped_ptr);
 
-  uint32_t GetLastWSAError() const;
+  int WSARecvFrom(XWSABUF* buffers, uint32_t num_buffers,
+                  xe::be<uint32_t>* num_bytes_recv_ptr,
+                  xe::be<uint32_t>* flags_ptr, XSOCKADDR_IN* from_ptr,
+                  xe::be<uint32_t>* fromlen_ptr,
+                  XWSAOVERLAPPED* overlapped_ptr);
+
+  bool WSAGetOverlappedResult(XWSAOVERLAPPED* overlapped_ptr,
+                              xe::be<uint32_t>* bytes_transferred, bool wait,
+                              xe::be<uint32_t>* flags_ptr);
+
+  int WSACancelOverlappedIO();
+
+  static uint32_t XWSAGetLastError();
+  static void XWSASetLastError(uint32_t error);
 
   struct packet {
     // These values are in network byte order.
@@ -204,102 +251,76 @@ class XSocket : public XObject {
                    size_t len);
 
  private:
-  // Private constructor for accepted sockets
-  XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket);
   XSocket(KernelState* kernel_state,
-          std::unique_ptr<net::SystemLinkStream> stream);
+          std::unique_ptr<SocketTransport> transport);
+  std::unique_ptr<SocketTransport> transport_;
+  bool socket_closed_ = false;
 
-  // Retry shape for RunCooperatively. A connect reports progress through error
-  // codes a transfer never sees. Receive and send each pick a guest timeout
-  // while connect and accept wait without one.
-  enum class RetryMode { kReceive, kSend, kConnect, kAccept };
+  AddressFamily af_ = {};  // Address family
+  Type type_ = {};         // Type (DGRAM/Stream/etc)
+  Protocol proto_ = {};    // Protocol (TCP/UDP/etc)
+  bool vdp_ = false;       // VDP Protocol
+  bool secure_ = false;    // Secure socket (encrypted traffic)
 
-  // Runs |attempt| so the guest still sees a blocking call while the host
-  // thread stays free. On a fiber the socket goes non-blocking and we park
-  // between attempts, otherwise |attempt| just runs once.
-  void RunCooperatively(asio::error_code& ec, RetryMode mode,
-                        const std::function<void()>& attempt);
-  void SetHostNonBlocking(bool enable);
+  // Has a local address, either from bind or implicitly from connect, accept
+  // or the first send.
+  bool bound_ = false;
 
-  // UDP and VDP sockets bind on the System Link LAN when the title runs it.
-  // TCP sockets of such a title are System Link streams from the start.
-  bool UsesSystemLink() const;
-  X_STATUS BindSystemLink(uint32_t address, uint16_t port);
-  int SystemLinkReceive(uint8_t* buf, uint32_t buf_len, uint32_t flags,
-                        N_XSOCKADDR_IN* from, uint32_t* from_len);
-  int SystemLinkSend(const uint8_t* buf, uint32_t buf_len,
-                     const N_XSOCKADDR_IN* to);
-  // A blocking send returns once all of |buf| is queued.
-  int StreamSend(const uint8_t* buf, uint32_t buf_len);
-  X_STATUS StreamConnect(net::Endpoint destination);
-  object_ref<XSocket> StreamAccept(N_XSOCKADDR* name, int* name_len);
-  X_STATUS StreamGetOption(uint32_t level, uint32_t optname, void* optval_ptr,
-                           uint32_t* optlen);
-  // How long a System Link call waits on this thread.
-  uint32_t SystemLinkWait(RetryMode mode) const;
-  // SO_RCVTIMEO and SO_SNDTIMEO, which the retry loop enforces itself.
-  void KeepTimeout(uint32_t level, uint32_t optname, const void* optval_ptr,
-                   uint32_t optlen);
-  // Hooks the WSAEventSelect event and the overlapped receives up to the
-  // System Link port or stream. select_mutex_ held.
-  void ArmSystemLinkReady();
-
-  // Reads the local or remote address into xenia's own layout. Some hosts lay
-  // sockaddr_in out differently.
-  X_STATUS QueryName(bool peer, N_XSOCKADDR_IN* name);
-
-  // Socket storage - either TCP or UDP
-  std::optional<asio::ip::tcp::socket> tcp_socket_;
-  std::optional<asio::ip::udp::socket> udp_socket_;
-
-  // Acceptor for listening TCP sockets (created when Listen() is called)
-  std::optional<asio::ip::tcp::acceptor> acceptor_;
-
-  AddressFamily af_;    // Address family
-  Type type_;           // Type (DGRAM/Stream/etc)
-  Protocol proto_;      // Protocol (TCP/UDP/etc)
-  bool secure_ = true;  // Secure socket (encryption enabled)
-
-  bool bound_ = false;  // Explicitly bound to an IP address?
-  uint16_t bound_port_ = 0;
+  // Special exception for port!
+  // port is always stored in NBO (Network byte order).
+  // which is basically BE.
+  xe::be<uint16_t> bound_port_ = 0;
 
   bool broadcast_socket_ = false;
+  bool listening_ = false;
+  // Error from a connect that failed, reported again by listen.
+  uint32_t connect_error_ = 0;
+  bool shutdown_receive_ = false;
+  bool shutdown_send_ = false;
 
-  // The guest's own FIONBIO/WSAEventSelect choice, tracked separately from the
-  // socket's live flag because RunCooperatively toggles that one itself.
-  bool guest_non_blocking_ = false;
-  // Cooperative operations in flight, so the last one out restores blocking.
-  std::atomic<uint32_t> cooperative_io_depth_{0};
-  // SO_RCVTIMEO / SO_SNDTIMEO in ms, 0 for none. Enforced by RunCooperatively,
-  // since the host option has no effect on a non-blocking socket.
-  uint32_t recv_timeout_ms_ = 0;
-  uint32_t send_timeout_ms_ = 0;
-
-  // Last error code for this socket
-  mutable uint32_t last_error_ = 0;
+  uint32_t event_select_handle_ = 0;
+  // Passed on to the sockets accept returns.
+  uint64_t event_select_native_handle_ = 0;
+  uint32_t event_select_flags_ = 0;
 
   std::unique_ptr<xe::threading::Event> event_;
   std::mutex incoming_packet_mutex_;
   std::queue<uint8_t*> incoming_packets_;
 
-  std::mutex select_mutex_;
-  object_ref<XEvent> selected_event_;
-  uint32_t selected_event_flags_ = 0;
+  std::mutex send_socket_mutex_;
+  std::mutex receive_socket_mutex_;
 
-  // A socket of a title running System Link.
-  bool on_system_link_ = false;
-  std::unique_ptr<net::SystemLinkPort> system_link_port_;
-  std::unique_ptr<net::SystemLinkStream> system_link_stream_;
-  // SO_LINGER with a zero timeout so closing resets the connection.
-  bool linger_abort_ = false;
-  // Set by shutdown(SD_RECEIVE or SD_BOTH). Receives fail with WSAESHUTDOWN.
-  std::atomic<bool> receive_shutdown_{false};
-  // Overlapped receives, shared with the port's ready callback that completes
-  // them on the I/O thread.
-  struct OverlappedReceives;
-  std::shared_ptr<OverlappedReceives> overlapped_receives_;
-  // Set by connect(), where send() goes.
-  std::optional<net::Endpoint> system_link_peer_;
+  std::map<XWSAOVERLAPPED*, std::future<int32_t>> send_polling_tasks_;
+
+  // Only one overlapped receive can be pending, so only the latest is kept.
+  // An earlier one has finished and is read from its overlapped struct.
+  XWSAOVERLAPPED* receive_overlapped_ = nullptr;
+  std::future<int32_t> receive_task_;
+
+  bool ReceivePending() const {
+    return receive_task_.valid() &&
+           receive_task_.wait_for(std::chrono::seconds(0)) !=
+               std::future_status::ready;
+  }
+
+  std::atomic<bool> cancel_overlapped_ = false;
+  // Cancel only the pending receive or send.
+  std::atomic<bool> cancel_receive_ = false;
+  std::atomic<bool> cancel_send_ = false;
+
+  // Pending receives complete with WSAECANCELLED and sends with send_error.
+  int CancelOverlappedIO(uint32_t send_error);
+
+  void BindImplicitly();
+
+  int WSASelectWrite(bool wait, X_WSA_ERROR* error);
+
+  int PollWSASendTo(bool wait, WSASendToData send_async_data,
+                    uint32_t* num_bytes_sent);
+
+  int WSASelectRead(bool wait, X_WSA_ERROR* error);
+
+  int PollWSARecvFrom(bool wait, WSARecvFromData receive_async_data);
 };
 
 }  // namespace kernel

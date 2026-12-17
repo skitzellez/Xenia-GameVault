@@ -12,29 +12,52 @@
 
 #include "xenia/kernel/xam/xam_ui.h"
 
+#include <future>
+
 namespace xe {
 namespace kernel {
 namespace xam {
 namespace ui {
 
+struct CreateProfileUIArgs {
+  bool dialog_open = false;
+  bool migration = false;
+  char gamertag[16] = {};
+  bool live_enabled = true;
+  bool valid_gamertag = false;
+  std::shared_future<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>
+      downloaded_gamerpics;
+  std::unique_ptr<xe::ui::ImmediateTexture> big_gamerpic_texture;
+  std::optional<GamerPictureKey> gamerpic_key;
+};
+
 class CreateProfileUI final : public XamDialog {
  public:
   CreateProfileUI(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator)
       : XamDialog(imgui_drawer), emulator_(emulator) {
-    memset(gamertag_, 0, sizeof(gamertag_));
+    create_profile_args_.migration = with_migration;
+    Initialize();
   }
 
   ~CreateProfileUI() = default;
 
+  static std::optional<GamerPictureKey> GetDefaultGamerPictureKey();
+
  private:
   void OnDraw(ImGuiIO& io) override;
 
-  bool has_opened_ = false;
-  bool focus_set_ = false;
-  char gamertag_[16] = "";
-  bool valid_gamertag_ = false;
+  void Initialize();
+
   Emulator* emulator_;
 };
+
+void ApplyNewProfileDefaults(KernelState* kernel_state, uint64_t xuid,
+                             bool signed_in, CreateProfileUIArgs& args);
+
+void CreateProfileFromArgs(Emulator* emulator, CreateProfileUIArgs& args);
+
+bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
+                         CreateProfileUIArgs& args);
 
 }  // namespace ui
 }  // namespace xam

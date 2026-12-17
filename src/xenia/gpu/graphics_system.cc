@@ -19,6 +19,7 @@
 #include "xenia/config.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/ui/graphics_provider.h"
 #include "xenia/ui/window.h"
@@ -408,6 +409,11 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread(
 
   config::SaveConfig();
 
+  // Game Vault: leave the online sessions before Xenia ends (Xenia Netplay does the same).
+  if (kernel_state() && kernel_state()->GetXboxLiveAPI()) {
+    kernel_state()->GetXboxLiveAPI()->DeleteAllSessionsByMac();
+    kernel_state()->xam_state()->StopPeriodicMaintenance();
+  }
   xe::FatalError("Graphics device lost (probably due to an internal error)");
 }
 

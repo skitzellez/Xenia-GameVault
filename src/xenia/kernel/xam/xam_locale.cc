@@ -347,7 +347,7 @@ DECLARE_XAM_EXPORT1(XamGetLanguageLocaleString, kLocale, kImplemented);
 void XamGetOnlineLanguageAndCountry_entry(qword_t xuid,
                                           dword_t language_result_buffer,
                                           dword_t country_result_buffer) {
-  const auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  const auto user = kernel_state()->xam_state()->GetUserProfileAny(xuid);
   if (country_result_buffer) {
     uint8_t* country_buffer =
         kernel_memory()->TranslateVirtual<uint8_t*>(country_result_buffer);
@@ -696,7 +696,7 @@ pointer_result_t XamGetLanguageTypefacePatch_entry(dword_t language) {
 DECLARE_XAM_EXPORT1(XamGetLanguageTypefacePatch, kNone, kSketchy);
 
 dword_result_t XamGetCountry_entry() {
-  return kernel_state()->xconfig()->ReadSetting<uint32_t>(
+  return kernel_state()->xconfig()->ReadSetting<uint8_t>(
       XCONFIG_USER_CATEGORY,
       XCONFIG_USER_CATEGORY_ENTRIES::XCONFIG_USER_COUNTRY);
 }

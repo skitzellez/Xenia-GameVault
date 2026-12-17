@@ -48,6 +48,11 @@ class XEvent : public XObject {
   uint32_t cooperative_pulse_epoch() const override {
     return pulse_epoch_.load();
   }
+  uint64_t native_handle() const {
+    const uint64_t native_handle = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(event_->native_handle()));
+    return native_handle;
+  }
 
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return event_.get(); }

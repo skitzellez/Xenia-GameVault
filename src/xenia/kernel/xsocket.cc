@@ -2,1391 +2,1397 @@
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
  ******************************************************************************
- * Copyright 2013 Ben Vanik. All rights reserved.                             *
+ * Copyright 2026 Xenia Canary. All rights reserved.                          *
  * Released under the BSD license - see LICENSE in the root for more details. *
  ******************************************************************************
  */
 
-#include "xenia/kernel/xsocket.h"
+#include "src/xenia/kernel/xsocket.h"
 
-#include <algorithm>
 #include <cstring>
-#include <deque>
-#include <thread>
+#include <ranges>
 
-#include "xenia/base/clock.h"
-#include "xenia/base/logging.h"
-#include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
-#include "xenia/base/threading.h"
-#include "xenia/kernel/guest_scheduler.h"
+#include "xenia/kernel/host_transport.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/util/net_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
-#include "xenia/kernel/xam/xam_system_link.h"
-#include "xenia/kernel/xevent.h"
-#include "xenia/kernel/xthread.h"
-#include "xenia/net/xnet_tcp.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
+
+using namespace std::chrono_literals;
 
 namespace xe {
 namespace kernel {
-
-namespace {
-
-// Drives async_wait completions on a worker thread for the process lifetime.
-class IoContextRunner {
- public:
-  IoContextRunner() : work_(asio::make_work_guard(io_context_)) {
-    thread_ = std::thread([this]() {
-      xe::threading::set_name("Xenia Socket I/O");
-      io_context_.run();
-    });
-  }
-  ~IoContextRunner() {
-    work_.reset();
-    io_context_.stop();
-    if (thread_.joinable()) {
-      thread_.join();
-    }
-  }
-  asio::io_context& get() { return io_context_; }
-
- private:
-  asio::io_context io_context_;
-  asio::executor_work_guard<asio::io_context::executor_type> work_;
-  std::thread thread_;
-};
-
-}  // namespace
-
-// Shared io_context for all sockets
-static asio::io_context& GetIoContext() {
-  static IoContextRunner runner;
-  return runner.get();
-}
-
-namespace {
-
-// Spreads one datagram over the guest's buffers in order.
-void Scatter(std::span<const uint8_t> data,
-             std::vector<std::span<uint8_t>>& buffers) {
-  for (auto& buffer : buffers) {
-    const size_t size = std::min(buffer.size(), data.size());
-    std::memcpy(buffer.data(), data.data(), size);
-    data = data.subspan(size);
-  }
-}
-
-// MSG_PARTIAL, what the flags of a truncated datagram hold.
-constexpr uint32_t kMsgPartial = 0x8000;
-
-// The byte count and flags land first since a title may poll internal. A
-// failure is stored as its WSA error in 0x8007xxxx form.
-void CompleteOverlapped(XWSAOVERLAPPED* overlapped, uint32_t error,
-                        uint32_t bytes, uint32_t flags) {
-  overlapped->internal_high = bytes;
-  overlapped->offset.low = flags;
-  std::atomic_thread_fence(std::memory_order_release);
-  overlapped->internal = X_HRESULT_FROM_WIN32(error);
-}
-
-}  // namespace
-
-struct XSocket::OverlappedReceives {
-  struct Receive {
-    std::vector<std::span<uint8_t>> buffers;
-    XSOCKADDR_IN* from;
-    xe::be<uint32_t>* from_len;
-    XWSAOVERLAPPED* overlapped;
-    object_ref<XEvent> event;
-  };
-
-  explicit OverlappedReceives(net::SystemLinkPort* port) : port(port) {}
-
-  // mutex held.
-  bool Pending(const XWSAOVERLAPPED* overlapped) const {
-    return std::ranges::any_of(pending, [overlapped](const Receive& receive) {
-      return receive.overlapped == overlapped;
-    });
-  }
-
-  // Fills the pending receives in order while datagrams are queued.
-  void Complete() {
-    std::vector<object_ref<XEvent>> completed;
-    std::unique_lock lock(mutex);
-    while (port && !pending.empty()) {
-      Receive& receive = pending.front();
-      size_t size = 0;
-      for (const auto& buffer : receive.buffers) {
-        size += buffer.size();
-      }
-      std::vector<uint8_t> data(size);
-      net::Endpoint source;
-      uint32_t error = 0;
-      const int received = port->Receive(data, false, source, 0, error);
-      if (received < 0 && error == net::kWsaWouldBlock) {
-        break;
-      }
-      // A datagram too large for the buffers still fills them.
-      const bool truncated = received < 0 && error == net::kWsaMessageSize;
-      const bool filled = received >= 0 || truncated;
-      const size_t bytes = received >= 0 ? size_t(received) : filled ? size : 0;
-      if (filled) {
-        Scatter({data.data(), bytes}, receive.buffers);
-        if (receive.from) {
-          receive.from->sin_family = AF_INET;
-          receive.from->sin_addr = source.address;
-          receive.from->sin_port = source.port;
-          std::memset(receive.from->x_sin_zero, 0,
-                      sizeof(receive.from->x_sin_zero));
-        }
-        if (receive.from_len) {
-          *receive.from_len = sizeof(XSOCKADDR_IN);
-        }
-      }
-      CompleteOverlapped(receive.overlapped, received >= 0 ? 0 : error,
-                         static_cast<uint32_t>(bytes),
-                         truncated ? kMsgPartial : 0);
-      if (receive.event) {
-        completed.push_back(std::move(receive.event));
-      }
-      pending.pop_front();
-    }
-    lock.unlock();
-    // Waking a waiter takes scheduler locks, which must not nest in this one.
-    for (auto& event : completed) {
-      event->Set(0, false);
-    }
-  }
-
-  // Completes the pending receives with |error| and wakes their waiters. With
-  // |error| 0 the waiters are only woken.
-  void Drop(uint32_t error) {
-    std::deque<Receive> dropped;
-    {
-      std::lock_guard lock(mutex);
-      dropped.swap(pending);
-      // Under the lock so a receive never reads as pending once it has left
-      // the queue.
-      if (error) {
-        for (auto& receive : dropped) {
-          CompleteOverlapped(receive.overlapped, error, 0, 0);
-        }
-      }
-    }
-    for (auto& receive : dropped) {
-      if (receive.event) {
-        receive.event->Set(0, false);
-      }
-    }
-  }
-
-  // closesocket completes the pending receives as canceled since 4D5307EA
-  // polls internal rather than waiting on the event.
-  void Close(bool cancel) {
-    {
-      std::lock_guard lock(mutex);
-      port = nullptr;
-    }
-    Drop(cancel ? uint32_t(X_WSAError::X_WSAECANCELLED) : 0);
-  }
-
-  std::mutex mutex;
-  // Null once the socket closes.
-  net::SystemLinkPort* port;
-  std::deque<Receive> pending;
-};
 
 // Translate socket options to native
 // Note:
 // SO_DONTLINGER = ~SO_LINGER
 // SO_EXCLUSIVEADDRUSE = ~SO_REUSEADDR
-// TODO: Check SO_DONTLINGER and SO_EXCLUSIVEADDRUSE usage on linux
-const std::map<uint32_t, int> supported_socket_options = {
-    {0x0004, SO_REUSEADDR}, {0x0020, SO_BROADCAST}, {0x0080, SO_LINGER},
-    {0x1001, SO_SNDBUF},    {0x1002, SO_RCVBUF},    {0x1005, SO_SNDTIMEO},
-    {0x1006, SO_RCVTIMEO},  {~0x0080u, ~SO_LINGER}, {~0x0004u, ~SO_REUSEADDR}};
+// Linux has neither, so HostTransport emulates them.
+const std::map<uint32_t, uint32_t> supported_socket_options = {
+    {0x0004, SO_REUSEADDR},   {X_SO_BROADCAST, SO_BROADCAST},
+    {X_SO_LINGER, SO_LINGER}, {0x1001, SO_SNDBUF},
+    {0x1002, SO_RCVBUF},      {0x1005, SO_SNDTIMEO},
+    {0x1006, SO_RCVTIMEO},    {~X_SO_LINGER, ~SO_LINGER},
+    {~0x0004, ~SO_REUSEADDR}};
+
+// Socket options that can only be read
+const std::map<uint32_t, uint32_t> supported_get_socket_options = {
+    {0x0002, SO_ACCEPTCONN},
+    {0x0004, SO_REUSEADDR},
+    {X_SO_BROADCAST, SO_BROADCAST},
+    {X_SO_LINGER, SO_LINGER},
+    {0x1001, SO_SNDBUF},
+    {0x1002, SO_RCVBUF},
+    {0x1005, SO_SNDTIMEO},
+    {0x1006, SO_RCVTIMEO},
+    {0x1008, SO_TYPE},
+    {~X_SO_LINGER, ~SO_LINGER},
+    {~0x0004, ~SO_REUSEADDR}};
 
 // Translate socket TCP options to native
-const std::map<uint32_t, int> supported_tcp_options = {{0x0001, TCP_NODELAY}};
+const std::map<uint32_t, uint32_t> supported_tcp_options = {
+    {0x0001, TCP_NODELAY}};
+
+// Translate socket levels to native
+const std::map<uint32_t, uint32_t> supported_levels = {
+    {X_SOL_SOCKET, SOL_SOCKET}, {0x6, IPPROTO_TCP}};
 
 // Translate ioctl commands to native
 const std::map<uint32_t, uint32_t> supported_controls = {
-    {0x8004667E, FIONBIO}, {0x4004667F, FIONREAD}};
+    {X_FIONBIO, FIONBIO}, {X_FIONREAD, FIONREAD}};
 
-// Translate socket levels to native
-const std::map<uint32_t, int> supported_levels = {{0xFFFF, SOL_SOCKET},
-                                                  {0x6, IPPROTO_TCP}};
-
-// asio error_code -> Winsock WSAE* code. Guests look up by Winsock value;
-// returning raw POSIX errno makes recoverable errors look fatal (e.g. COD4
-// MP treats unrecognized recvfrom error as a hard init failure).
-uint32_t AsioErrorToWSAError(const asio::error_code& ec) {
-  if (!ec) {
-    return 0;
-  }
-  if (ec == asio::error::would_block || ec == asio::error::try_again) {
-    return 10035;  // WSAEWOULDBLOCK
-  }
-  if (ec == asio::error::in_progress) {
-    return 10036;  // WSAEINPROGRESS
-  }
-  if (ec == asio::error::already_started) {
-    return 10037;  // WSAEALREADY
-  }
-  if (ec == asio::error::not_socket) {
-    return 10038;  // WSAENOTSOCK
-  }
-  if (ec == asio::error::message_size) {
-    return 10040;  // WSAEMSGSIZE
-  }
-  if (ec == asio::error::no_protocol_option) {
-    return 10042;  // WSAENOPROTOOPT
-  }
-  if (ec == asio::error::address_family_not_supported) {
-    return 10047;  // WSAEAFNOSUPPORT
-  }
-  if (ec == asio::error::address_in_use) {
-    return 10048;  // WSAEADDRINUSE
-  }
-  if (ec == asio::error::network_down) {
-    return 10050;  // WSAENETDOWN
-  }
-  if (ec == asio::error::network_unreachable) {
-    return 10051;  // WSAENETUNREACH
-  }
-  if (ec == asio::error::network_reset) {
-    return 10052;  // WSAENETRESET
-  }
-  if (ec == asio::error::connection_aborted) {
-    return 10053;  // WSAECONNABORTED
-  }
-  if (ec == asio::error::connection_reset) {
-    return 10054;  // WSAECONNRESET
-  }
-  if (ec == asio::error::no_buffer_space) {
-    return 10055;  // WSAENOBUFS
-  }
-  if (ec == asio::error::already_connected) {
-    return 10056;  // WSAEISCONN
-  }
-  if (ec == asio::error::not_connected) {
-    return 10057;  // WSAENOTCONN
-  }
-  if (ec == asio::error::shut_down) {
-    return 10058;  // WSAESHUTDOWN
-  }
-  if (ec == asio::error::timed_out) {
-    return 10060;  // WSAETIMEDOUT
-  }
-  if (ec == asio::error::connection_refused) {
-    return 10061;  // WSAECONNREFUSED
-  }
-  if (ec == asio::error::host_unreachable) {
-    return 10065;  // WSAEHOSTUNREACH
-  }
-  if (ec == asio::error::access_denied) {
-    return 10013;  // WSAEACCES
-  }
-  if (ec == asio::error::fault) {
-    return 10014;  // WSAEFAULT
-  }
-  if (ec == asio::error::invalid_argument) {
-    return 10022;  // WSAEINVAL
-  }
-  if (ec == asio::error::operation_aborted) {
-    return 995;  // WSA_OPERATION_ABORTED
-  }
-  if (ec == asio::error::interrupted) {
-    return 10004;  // WSAEINTR
-  }
-  return static_cast<uint32_t>(ec.value());
+// UDP/VDP ports reserved by the system. Titles can't bind them.
+constexpr bool IsReservedDatagramPort(uint16_t port) {
+  return port == 68 || port == 1256 || port == 1900 || port == 3074 ||
+         (port >= 50000 && port <= 50100);
 }
 
-// The Winsock code of the last call that failed on a host socket.
-static uint32_t HostSocketError() {
-#if XE_PLATFORM_WIN32
-  const int host_error = WSAGetLastError();
-#else
-  const int host_error = errno;
-#endif  // XE_PLATFORM_WIN32
-  return AsioErrorToWSAError(
-      asio::error_code(host_error, asio::error::get_system_category()));
+// Datagram sockets can't send to ADDR_ANY (stream sockets ignore the
+// destination). The host may accept it.
+static bool IsAnyAddressDatagram(XSocket::Type type, const XSOCKADDR_IN* to) {
+  return type == XSocket::X_SOCK_DGRAM && to && !to->address_ip.s_addr;
 }
+
+// A socket bound to the selected interface can't reach 127.0.0.1, so traffic
+// for this machine goes to the interface's address instead.
+static void RouteLoopbackToBoundInterface(sockaddr* addr) {
+  sockaddr_in* addr_in = reinterpret_cast<sockaddr_in*>(addr);
+  const std::optional<in_addr> interface_addr = GetBoundInterfaceAddress();
+
+  if (interface_addr && addr_in->sin_addr.s_addr == xe::byte_swap(LOOPBACK)) {
+    addr_in->sin_addr = *interface_addr;
+  }
+}
+
+constexpr std::chrono::microseconds kOverlappedPollInterval = 10ms;
 
 XSocket::XSocket(KernelState* kernel_state)
-    : XObject(kernel_state, kObjectType) {}
-
-XSocket::XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket)
-    : XObject(kernel_state, kObjectType), tcp_socket_(std::move(socket)) {
-  af_ = AddressFamily::X_AF_INET;
-  type_ = Type::X_SOCK_STREAM;
-  proto_ = Protocol::X_IPPROTO_TCP;
-}
+    : XObject(kernel_state, kObjectType),
+      transport_(std::make_unique<HostTransport>()) {}
 
 XSocket::XSocket(KernelState* kernel_state,
-                 std::unique_ptr<net::SystemLinkStream> stream)
-    : XObject(kernel_state, kObjectType),
-      af_(AddressFamily::X_AF_INET),
-      type_(Type::X_SOCK_STREAM),
-      proto_(Protocol::X_IPPROTO_TCP),
-      bound_(true),
-      bound_port_(stream->port()),
-      on_system_link_(true),
-      system_link_stream_(std::move(stream)) {}
+                 std::unique_ptr<SocketTransport> transport)
+    : XObject(kernel_state, kObjectType), transport_(std::move(transport)) {}
 
 XSocket::~XSocket() {
-  // Guest memory may be going away with a socket the title never closed.
-  Abandon();
+  if (!socket_closed_) {
+    Close();
+  }
 }
 
-void XSocket::Abandon() {
-  if (overlapped_receives_) {
-    overlapped_receives_->Close(false);
-  }
-  Close();
-}
-
-uint64_t XSocket::native_handle() {
-  if (tcp_socket_ && tcp_socket_->is_open()) {
-    return static_cast<uint64_t>(tcp_socket_->native_handle());
-  }
-  if (udp_socket_ && udp_socket_->is_open()) {
-    return static_cast<uint64_t>(udp_socket_->native_handle());
-  }
-  if (acceptor_ && acceptor_->is_open()) {
-    return static_cast<uint64_t>(acceptor_->native_handle());
-  }
-  return static_cast<uint64_t>(-1);
-}
-
-X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+int XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
   af_ = af;
   type_ = type;
   proto_ = proto;
+  vdp_ = false;
 
-  if (proto == Protocol::X_IPPROTO_VDP) {
+  if (!type) {
+    if (proto == X_IPPROTO_UDP || proto == X_IPPROTO_VDP) {
+      type_ = X_SOCK_DGRAM;
+    } else if (proto == X_IPPROTO_TCP) {
+      type_ = X_SOCK_STREAM;
+    }
+  }
+
+  if (!proto) {
+    if (type_ == X_SOCK_DGRAM) {
+      proto_ = X_IPPROTO_UDP;
+    } else if (type_ == X_SOCK_STREAM) {
+      proto_ = X_IPPROTO_TCP;
+    }
+  } else if (proto == X_IPPROTO_VDP) {
     // VDP is a layer on top of UDP.
-    proto = Protocol::X_IPPROTO_UDP;
+    proto_ = X_IPPROTO_UDP;
+    vdp_ = true;
   }
 
-  asio::error_code ec;
-
-  const auto link = xam::GetSystemLink(kernel_state_);
-  if (type == Type::X_SOCK_STREAM && link) {
-    uint32_t error = 0;
-    system_link_stream_ = link->CreateStream(error);
-    if (!system_link_stream_) {
-      last_error_ = error;
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    on_system_link_ = true;
-    return X_STATUS_SUCCESS;
+  if (!type && !proto) {
+    type_ = X_SOCK_STREAM;
+    proto_ = X_IPPROTO_TCP;
   }
 
-  if (type == Type::X_SOCK_STREAM) {
-    // Use an acceptor for TCP — it supports bind, listen, and accept natively.
-    // If Connect() is called later, we transition to a tcp_socket at that
-    // point.
-    acceptor_.emplace(GetIoContext());
-    acceptor_->open(asio::ip::tcp::v4(), ec);
-  } else if (type == Type::X_SOCK_DGRAM) {
-    udp_socket_.emplace(GetIoContext());
-    udp_socket_->open(asio::ip::udp::v4(), ec);
-    on_system_link_ = link != nullptr;
+  if (!transport_->Open(af ? af : X_AF_INET, type_, proto_)) {
+    return X_SOCKET_ERROR;
+  }
+
+  return X_ERROR_SUCCESS;
+}
+
+int XSocket::Close() {
+  // Already closed when the title exited.
+  if (socket_closed_) {
+    return X_ERROR_SUCCESS;
+  }
+
+  // A pending send ends with WSAESHUTDOWN rather than WSAECANCELLED.
+  CancelOverlappedIO(X_WSA_ERROR::X_WSAESHUTDOWN);
+
+  int ret = transport_->Close();
+
+  if (ret == X_ERROR_SUCCESS) {
+    socket_closed_ = true;
   } else {
-    return X_STATUS_INVALID_PARAMETER;
+    XELOGE("Socket close failed: {}", XWSAGetLastError());
   }
 
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return X_STATUS_UNSUCCESSFUL;
-  }
-
-  // Lets a relaunched title listen on a port its closed connections still
-  // hold in TIME_WAIT.
-  if (type == Type::X_SOCK_STREAM) {
-    int reuse = 1;
-    setsockopt(static_cast<int>(native_handle()), SOL_SOCKET, SO_REUSEADDR,
-               reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-  }
-
-  return X_STATUS_SUCCESS;
+  return ret;
 }
 
-X_STATUS XSocket::Close() {
-  if (overlapped_receives_) {
-    overlapped_receives_->Close(true);
-  }
-  // Both are kept until destruction since a call on another thread may be in
-  // them.
-  if (system_link_port_) {
-    system_link_port_->Close();
-  }
-  if (system_link_stream_) {
-    system_link_stream_->Close(linger_abort_);
+int XSocket::GetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+                       uint32_t* optlen) {
+  if (!supported_levels.contains(level)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
   }
 
-  asio::error_code ec;
+  const auto& supported_options = level == X_SOL_SOCKET
+                                      ? supported_get_socket_options
+                                      : supported_tcp_options;
 
-  if (tcp_socket_) {
-    if (tcp_socket_->is_open()) {
-      tcp_socket_->shutdown(asio::socket_base::shutdown_both, ec);
-      tcp_socket_->close(ec);
+  if (!supported_options.contains(optname)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAENOPROTOOPT);
+    return X_SOCKET_ERROR;
+  }
+
+  // SO_LINGER and SO_DONTLINGER only apply to stream sockets.
+  if (level == X_SOL_SOCKET &&
+      (optname == X_SO_LINGER || optname == ~X_SO_LINGER) &&
+      type_ == X_SOCK_DGRAM) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAENOPROTOOPT);
+    return X_SOCKET_ERROR;
+  }
+
+  // LINGER is two 16-bit fields, and the Linux host uses ints, so convert
+  // each field instead of byte-swapping the whole option.
+  if (level == X_SOL_SOCKET && optname == X_SO_LINGER &&
+      *optlen >= sizeof(X_LINGER)) {
+    linger native_linger = {};
+    socklen_t native_linger_len = sizeof(native_linger);
+
+    if (transport_->GetOption(SOL_SOCKET, SO_LINGER, &native_linger,
+                              &native_linger_len) < 0) {
+      return X_SOCKET_ERROR;
     }
-    tcp_socket_.reset();
+
+    X_LINGER* x_linger = static_cast<X_LINGER*>(optval_ptr);
+    x_linger->l_onoff = static_cast<uint16_t>(native_linger.l_onoff);
+    x_linger->l_linger = static_cast<uint16_t>(native_linger.l_linger);
+    *optlen = sizeof(X_LINGER);
+
+    return X_ERROR_SUCCESS;
   }
 
-  if (udp_socket_) {
-    if (udp_socket_->is_open()) {
-      udp_socket_->close(ec);
+  // A buffer shorter than the option gets the low byte, the rest of it is
+  // zeroed and optlen is set to 1.
+  if (*optlen && *optlen < sizeof(uint32_t)) {
+    uint32_t value = 0;
+    socklen_t value_len = sizeof(value);
+
+    if (transport_->GetOption(supported_levels.at(level),
+                              supported_options.at(optname), &value,
+                              &value_len) < 0) {
+      return X_SOCKET_ERROR;
     }
-    udp_socket_.reset();
+
+    std::memset(optval_ptr, 0, *optlen);
+    *static_cast<uint8_t*>(optval_ptr) = static_cast<uint8_t>(value);
+    *optlen = 1;
+
+    return X_ERROR_SUCCESS;
   }
 
-  if (acceptor_) {
-    if (acceptor_->is_open()) {
-      acceptor_->close(ec);
-    }
-    acceptor_.reset();
-  }
+  int ret = transport_->GetOption(supported_levels.at(level),
+                                  supported_options.at(optname), optval_ptr,
+                                  reinterpret_cast<socklen_t*>(optlen));
 
-  return X_STATUS_SUCCESS;
-}
-
-X_STATUS XSocket::GetOption(uint32_t level, uint32_t optname, void* optval_ptr,
-                            uint32_t* optlen) {
-  if (system_link_stream_) {
-    return StreamGetOption(level, optname, optval_ptr, optlen);
-  }
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_) {
-    last_error_ = AsioErrorToWSAError(asio::error::not_socket);
-    return X_STATUS_INVALID_HANDLE;
-  }
-  // SetOption keeps SO_BROADCAST of a System Link socket off its host socket.
-  if (UsesSystemLink() && level == 0xFFFF && optname == 0x0020) {
-    net::StoreSocketOptionValue(optval_ptr, *optlen, broadcast_socket_);
-    return X_STATUS_SUCCESS;
-  }
-
-  // Map Xbox socket levels to native
-  int native_level = level;
-  if (supported_levels.contains(level)) {
-    native_level = supported_levels.at(level);
-  }
-
-  // Map Xbox socket options to native
-  int native_optname = optname;
-  if (level == 0xFFFF && supported_socket_options.contains(optname)) {
-    native_optname = supported_socket_options.at(optname);
-  } else if (level == IPPROTO_TCP && supported_tcp_options.contains(optname)) {
-    native_optname = supported_tcp_options.at(optname);
-  }
-
-  asio::error_code ec;
-  socklen_t native_optlen = static_cast<socklen_t>(*optlen);
-
-  int native_handle_val = static_cast<int>(native_handle());
-  if (native_handle_val == -1) {
-    last_error_ = AsioErrorToWSAError(asio::error::not_socket);
-    return X_STATUS_INVALID_HANDLE;
-  }
-
-  int ret = getsockopt(native_handle_val, native_level, native_optname,
-                       static_cast<char*>(optval_ptr), &native_optlen);
   if (ret < 0) {
-    last_error_ = HostSocketError();
-    return X_STATUS_UNSUCCESSFUL;
+    return X_SOCKET_ERROR;
   }
 
-  *optlen = static_cast<uint32_t>(native_optlen);
-  return X_STATUS_SUCCESS;
+  // Because values provided in optval_ptr are in LE we must to somehow save
+  // them in BE.
+  switch (*optlen) {
+    case 1:
+      xe::copy_and_swap<uint8_t>(reinterpret_cast<uint8_t*>(optval_ptr),
+                                 reinterpret_cast<uint8_t*>(optval_ptr), 1);
+      break;
+    case 4:
+      xe::copy_and_swap<uint32_t>(reinterpret_cast<uint32_t*>(optval_ptr),
+                                  reinterpret_cast<uint32_t*>(optval_ptr), 1);
+      break;
+    case 8:
+      xe::copy_and_swap<uint64_t>(reinterpret_cast<uint64_t*>(optval_ptr),
+                                  reinterpret_cast<uint64_t*>(optval_ptr), 1);
+      break;
+    default:
+      XELOGE("XSocket::GetOption - Unhandled optlen: {}", *optlen);
+      break;
+  }
+
+  return X_ERROR_SUCCESS;
 }
 
-X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
-                            uint32_t optlen) {
-  if (level == 0xFFFF && (optname == 0x5801 || optname == 0x5802)) {
+int XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+                       uint32_t optlen) {
+  if (level == X_SOL_SOCKET &&
+      (optname == SO_MARKINSECURE || optname == SO_PRIVATE ||
+       optname == SO_GRANTINSECURE)) {
     // Disable socket encryption
     secure_ = false;
-    return X_STATUS_SUCCESS;
+    return X_ERROR_SUCCESS;
   }
 
-  if (system_link_stream_) {
-    // Buffer sizes, Nagle and the like change nothing the guest sees.
-    KeepTimeout(level, optname, optval_ptr, optlen);
-    // SO_LINGER is two big-endian WORDs, l_onoff and l_linger.
-    if (level == 0xFFFF && optname == 0x0080 && optlen >= 4) {
-      const auto* linger = static_cast<const xe::be<uint16_t>*>(optval_ptr);
-      linger_abort_ = linger[0] && !linger[1];
-    } else if (level == 0xFFFF && optname == ~0x0080u) {
-      linger_abort_ = false;
-    }
-    return X_STATUS_SUCCESS;
+  if (!supported_levels.contains(level)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
   }
 
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_) {
-    last_error_ = AsioErrorToWSAError(asio::error::not_socket);
-    return X_STATUS_INVALID_HANDLE;
+  const int native_level = supported_levels.at(level);
+
+  const auto& supported_options =
+      level == X_SOL_SOCKET ? supported_socket_options : supported_tcp_options;
+
+  if (!supported_options.contains(optname)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAENOPROTOOPT);
+    return X_SOCKET_ERROR;
   }
 
-  // SO_EXCLUSIVEADDRUSE. Bind already refuses a port another socket holds.
-  // Windows refuses the option next to the SO_REUSEADDR of stream sockets and
-  // other hosts have no such option.
-  if (level == 0xFFFF && optname == ~0x0004u) {
-    return X_STATUS_SUCCESS;
+  // SO_LINGER and SO_DONTLINGER only apply to stream sockets.
+  if (level == X_SOL_SOCKET &&
+      (optname == X_SO_LINGER || optname == ~X_SO_LINGER) &&
+      type_ == X_SOCK_DGRAM) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAENOPROTOOPT);
+    return X_SOCKET_ERROR;
   }
 
-  // SO_BROADCAST of a System Link socket, which never sends from its host
-  // socket. Hosts other than Windows refuse a one-byte BOOL.
-  if (UsesSystemLink() && level == 0xFFFF && optname == 0x0020) {
-    broadcast_socket_ = net::SocketOptionValue(optval_ptr, optlen) != 0;
-    return X_STATUS_SUCCESS;
-  }
+  const int native_optname = supported_options.at(optname);
 
-  // Map Xbox socket levels to native
-  int native_level = level;
-  if (supported_levels.contains(level)) {
-    native_level = supported_levels.at(level);
-  }
+  int ret = 0;
 
-  // Map Xbox socket options to native
-  int native_optname = optname;
-  if (level == 0xFFFF && supported_socket_options.contains(optname)) {
-    native_optname = supported_socket_options.at(optname);
-  } else if (level == IPPROTO_TCP && supported_tcp_options.contains(optname)) {
-    native_optname = supported_tcp_options.at(optname);
-  }
+  // LINGER is two 16-bit fields, and the Linux host uses ints, so convert
+  // each field instead of byte-swapping the whole option.
+  if (level == X_SOL_SOCKET && optname == X_SO_LINGER &&
+      optlen >= sizeof(X_LINGER)) {
+    const X_LINGER* x_linger = static_cast<const X_LINGER*>(optval_ptr);
 
-  int native_handle_val = static_cast<int>(native_handle());
-  if (native_handle_val == -1) {
-    last_error_ = AsioErrorToWSAError(asio::error::not_socket);
-    return X_STATUS_INVALID_HANDLE;
-  }
+    linger native_linger = {};
+    native_linger.l_onoff = x_linger->l_onoff;
+    native_linger.l_linger = x_linger->l_linger;
 
-  int ret = setsockopt(native_handle_val, native_level, native_optname,
-                       static_cast<char*>(optval_ptr), optlen);
-  if (ret < 0) {
-    last_error_ = HostSocketError();
-    XELOGE("XSocket::SetOption: failed with error {:08X}", last_error_);
-    return X_STATUS_UNSUCCESSFUL;
-  }
+    ret = transport_->SetOption(SOL_SOCKET, SO_LINGER, &native_linger,
+                                sizeof(native_linger));
+  } else if (optlen && optlen < sizeof(uint32_t)) {
+    // A value shorter than the option is read as its first byte.
+    const uint32_t value = *static_cast<uint8_t*>(optval_ptr);
 
-  KeepTimeout(level, optname, optval_ptr, optlen);
-  return X_STATUS_SUCCESS;
-}
-
-void XSocket::KeepTimeout(uint32_t level, uint32_t optname,
-                          const void* optval_ptr, uint32_t optlen) {
-  // SO_SNDTIMEO / SO_RCVTIMEO in milliseconds. Kept for the cooperative retry
-  // loop, which never sees the host option take effect.
-  if (level == 0xFFFF && (optname == 0x1005 || optname == 0x1006)) {
-    uint32_t timeout_ms = net::SocketOptionValue(optval_ptr, optlen);
-    if (optname == 0x1006) {
-      recv_timeout_ms_ = timeout_ms;
-    } else {
-      send_timeout_ms_ = timeout_ms;
-    }
-  }
-}
-
-X_STATUS XSocket::StreamGetOption(uint32_t level, uint32_t optname,
-                                  void* optval_ptr, uint32_t* optlen) {
-  if (*optlen < sizeof(uint32_t)) {
-    last_error_ = uint32_t(X_WSAError::X_WSAEFAULT);
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  uint32_t value;
-  if (level == 0xFFFF && optname == 0x1007) {
-    // SO_ERROR, which tells why a non-blocking connect failed.
-    value = system_link_stream_->ConnectError();
-  } else if (level == 0xFFFF && optname == 0x1008) {
-    value = X_SOCK_STREAM;
-  } else if (level == 0xFFFF && (optname == 0x1001 || optname == 0x1002)) {
-    value = uint32_t(net::tcp::kBufferSize);
-  } else if (level == 0xFFFF && optname == 0x1005) {
-    value = send_timeout_ms_;
-  } else if (level == 0xFFFF && optname == 0x1006) {
-    value = recv_timeout_ms_;
-  } else if (level == 0xFFFF && optname == 0x0080) {
-    // SO_LINGER, l_onoff and then l_linger.
-    value = linger_abort_ ? 0x00010000 : 0;
-  } else if (level == 0xFFFF && optname == ~0x0080u) {
-    value = !linger_abort_;
-  } else if (level == 0xFFFF && (optname == 0x0004 || optname == 0x0008 ||
-                                 optname == 0x0020 || optname == 0x0100)) {
-    // SO_REUSEADDR, SO_KEEPALIVE, SO_BROADCAST and SO_OOBINLINE, which no
-    // stream uses.
-    value = 0;
-  } else if (level == X_IPPROTO_TCP && optname == 0x0001) {
-    // Segments always leave right away.
-    value = 1;
+    ret = transport_->SetOption(native_level, native_optname, &value,
+                                sizeof(value));
   } else {
-    last_error_ = 10042;  // WSAENOPROTOOPT
-    return X_STATUS_UNSUCCESSFUL;
+    void* proper_ptr =
+        GetOptValueWithProperEndianness(optval_ptr, optname, optlen);
+
+    ret =
+        transport_->SetOption(native_level, native_optname, proper_ptr, optlen);
+
+    // Cheezy way to check if we created some additional allocation.
+    if (optval_ptr != proper_ptr) {
+      free(proper_ptr);
+    }
   }
-  xe::store_and_swap<uint32_t>(optval_ptr, value);
-  *optlen = sizeof(uint32_t);
-  return X_STATUS_SUCCESS;
+
+  if (ret < 0) {
+    XELOGE("XSocket::SetOption: failed with error {:08X}", XWSAGetLastError());
+    return X_SOCKET_ERROR;
+  }
+
+  if (level == X_SOL_SOCKET && optname == X_SO_BROADCAST) {
+    broadcast_socket_ = true;
+  }
+
+  return X_ERROR_SUCCESS;
 }
 
-X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
-  if (system_link_stream_) {
-    if (cmd == 0x8004667E) {
-      guest_non_blocking_ = *reinterpret_cast<uint32_t*>(arg_ptr) != 0;
-      return X_STATUS_SUCCESS;
-    }
-    if (cmd == 0x4004667F) {
-      xe::store_and_swap<uint32_t>(
-          arg_ptr, static_cast<uint32_t>(system_link_stream_->PendingBytes()));
-      return X_STATUS_SUCCESS;
-    }
-    XELOGE("XSocket::IOControl: unsupported command {:08X}", cmd);
-    last_error_ = 10022;  // WSAEINVAL
-    return X_STATUS_INVALID_PARAMETER;
-  }
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_) {
-    return X_STATUS_INVALID_HANDLE;
+int XSocket::IOControl(uint32_t cmd, uint32_t* arg_ptr) {
+  if (!supported_controls.contains(cmd)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAENOPROTOOPT);
+    return X_SOCKET_ERROR;
   }
 
-  asio::error_code ec;
-
-  // FIONBIO - set non-blocking mode
-  if (cmd == 0x8004667E) {
-    uint32_t value = *reinterpret_cast<uint32_t*>(arg_ptr);
-    bool non_blocking = (value != 0);
-
-    if (acceptor_) {
-      acceptor_->non_blocking(non_blocking, ec);
-    } else if (tcp_socket_) {
-      tcp_socket_->non_blocking(non_blocking, ec);
-    } else if (udp_socket_) {
-      udp_socket_->non_blocking(non_blocking, ec);
-    }
-
-    if (ec) {
-      last_error_ = AsioErrorToWSAError(ec);
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    guest_non_blocking_ = non_blocking;
-    return X_STATUS_SUCCESS;
+  if (transport_->IOControl(supported_controls.at(cmd), arg_ptr) < 0) {
+    return X_SOCKET_ERROR;
   }
 
-  // FIONREAD - get bytes available
-  if (cmd == 0x4004667F) {
-    if (system_link_port_) {
-      xe::store_and_swap<uint32_t>(
-          arg_ptr, static_cast<uint32_t>(system_link_port_->PendingBytes()));
-      return X_STATUS_SUCCESS;
-    }
-
-    size_t available = 0;
-    if (tcp_socket_) {
-      available = tcp_socket_->available(ec);
-    } else if (udp_socket_) {
-      available = udp_socket_->available(ec);
-    }
-
-    if (ec) {
-      last_error_ = AsioErrorToWSAError(ec);
-      return X_STATUS_UNSUCCESSFUL;
-    }
-
-    *reinterpret_cast<uint32_t*>(arg_ptr) = static_cast<uint32_t>(available);
-    return X_STATUS_SUCCESS;
-  }
-
-  XELOGE("XSocket::IOControl: unsupported command {:08X}", cmd);
-  return X_STATUS_INVALID_PARAMETER;
+  return X_ERROR_SUCCESS;
 }
 
-void XSocket::SetHostNonBlocking(bool enable) {
-  asio::error_code ec;
-  if (acceptor_) {
-    acceptor_->non_blocking(enable, ec);
-  } else if (tcp_socket_) {
-    tcp_socket_->non_blocking(enable, ec);
-  } else if (udp_socket_) {
-    udp_socket_->non_blocking(enable, ec);
+int XSocket::Connect(const XSOCKADDR_IN* name, int name_len) {
+  if (listening_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
   }
+
+  if (!name->address_ip.s_addr) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEADDRNOTAVAIL);
+    return X_SOCKET_ERROR;
+  }
+
+  XSOCKADDR_IN sa_in = *name;
+
+  const auto upnp = kernel_state()->emulator()->GetUPnP();
+
+  if (upnp) {
+    sa_in.address_port = upnp->GetMappedConnectPort(name->address_port);
+  }
+
+  sockaddr addr = sa_in.to_host();
+
+  int ret = transport_->Connect(&addr);
+
+  BindImplicitly();
+
+  if (ret < 0) {
+    const uint32_t connect_error = XWSAGetLastError();
+
+    if (connect_error != X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+      connect_error_ = connect_error;
+    }
+
+    return X_SOCKET_ERROR;
+  }
+
+  return X_ERROR_SUCCESS;
 }
 
-// The guest thread RunCooperatively parks between attempts, null when it runs
-// them just once.
-static XThread* CooperativeThread() {
-  return GuestScheduler::enabled() ? XThread::GetCurrentFiberThread() : nullptr;
-}
-
-void XSocket::RunCooperatively(asio::error_code& ec, RetryMode mode,
-                               const std::function<void()>& attempt) {
-  XThread* self = CooperativeThread();
-  if (!self || guest_non_blocking_) {
-    attempt();
-    return;
+int XSocket::Bind(const XSOCKADDR_IN* name, int name_len) {
+  if (type_ == X_SOCK_DGRAM && IsReservedDatagramPort(name->address_port)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEADDRINUSE);
+    return X_SOCKET_ERROR;
   }
 
-  // Enforced here because the host option only applies in blocking mode. No
-  // socket timeout bounds a connect or accept.
-  uint32_t timeout_ms = 0;
-  if (mode == RetryMode::kReceive) {
-    timeout_ms = recv_timeout_ms_;
-  } else if (mode == RetryMode::kSend) {
-    timeout_ms = send_timeout_ms_;
-  }
-  uint64_t deadline_ms =
-      timeout_ms ? Clock::QueryHostUptimeMillis() + timeout_ms : 0;
+  XSOCKADDR_IN sa_in = *name;
 
-  if (cooperative_io_depth_.fetch_add(1) == 0) {
-    SetHostNonBlocking(true);
-  }
-  auto* scheduler = self->kernel_state()->guest_scheduler();
-  for (bool retried = false;; retried = true) {
-    attempt();
-    bool retry = ec == asio::error::would_block || ec == asio::error::try_again;
-    if (mode == RetryMode::kConnect) {
-      // A retried connect reports success by refusing to connect twice. A
-      // socket connected before the call fails with WSAEISCONN.
-      if (ec == asio::error::already_connected && retried) {
-        ec.clear();
-        break;
-      }
-      retry = retry || ec == asio::error::in_progress ||
-              ec == asio::error::already_started;
-    }
-    if (!retry) {
-      break;
-    }
-    if (deadline_ms && Clock::QueryHostUptimeMillis() >= deadline_ms) {
-      // What a blocking socket reports when its SO_*TIMEO expires.
-      ec = asio::error::timed_out;
-      break;
-    }
-    scheduler->BlockCurrentThread();
-  }
-  if (cooperative_io_depth_.fetch_sub(1) == 1) {
-    SetHostNonBlocking(false);
-  }
-}
+  const auto upnp = kernel_state()->emulator()->GetUPnP();
 
-X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
-  auto* addr_in = reinterpret_cast<N_XSOCKADDR_IN*>(name);
-  if (system_link_stream_) {
-    return StreamConnect({addr_in->sin_addr, addr_in->sin_port});
-  }
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_) {
-    return X_STATUS_INVALID_HANDLE;
+  // TODO: A UPnP port mapping binds a different port on the host, and the
+  // guest then sees host ports from getsockname, recvfrom, getpeername and
+  // accept rather than its own.
+  if (upnp) {
+    sa_in.address_port = upnp->GetMappedBindPort(name->address_port);
   }
 
-  if (UsesSystemLink()) {
-    if (!system_link_port_ && BindSystemLink(0, 0) != X_STATUS_SUCCESS) {
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    system_link_peer_ = net::Endpoint{addr_in->sin_addr, addr_in->sin_port};
-    return X_STATUS_SUCCESS;
-  }
+  sockaddr addr = sa_in.to_host();
 
-  asio::ip::address_v4 addr(addr_in->sin_addr);
-  uint16_t port = addr_in->sin_port;
-
-  asio::error_code ec;
-
-  if (acceptor_) {
-    // Transition from acceptor to tcp_socket for client connection.
-    // The acceptor was created in Initialize() before we knew whether this
-    // socket would listen or connect.
-    acceptor_->close(ec);
-    acceptor_.reset();
-
-    tcp_socket_.emplace(GetIoContext());
-    tcp_socket_->open(asio::ip::tcp::v4(), ec);
-    if (ec) {
-      last_error_ = AsioErrorToWSAError(ec);
-      return X_STATUS_UNSUCCESSFUL;
+  // Force socket to bind to the IP of the selected interface
+  if (const std::optional<in_addr> interface_addr =
+          GetBoundInterfaceAddress()) {
+    // Title wants to bind to and interface but is it our bound interface?
+    if (name->address_ip.s_addr) {
+      assert_true(name->address_ip.s_addr == interface_addr->s_addr);
     }
 
-    asio::ip::tcp::endpoint endpoint(addr, port);
-    RunCooperatively(ec, RetryMode::kConnect,
-                     [&]() { tcp_socket_->connect(endpoint, ec); });
-  } else if (tcp_socket_) {
-    asio::ip::tcp::endpoint endpoint(addr, port);
-    RunCooperatively(ec, RetryMode::kConnect,
-                     [&]() { tcp_socket_->connect(endpoint, ec); });
-  } else if (udp_socket_) {
-    asio::ip::udp::endpoint endpoint(addr, port);
-    udp_socket_->connect(endpoint, ec);
+    reinterpret_cast<sockaddr_in*>(&addr)->sin_addr = *interface_addr;
+  } else {
+    // Check if title tried to bind an interface
+    assert_zero(name->address_ip.s_addr);
   }
 
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return X_STATUS_UNSUCCESSFUL;
+  if (transport_->Bind(&addr, name_len) < 0) {
+    return X_SOCKET_ERROR;
   }
 
-  return X_STATUS_SUCCESS;
-}
+  bound_port_ = sa_in.address_port;
 
-X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
-  if (system_link_stream_ || UsesSystemLink()) {
-    return BindSystemLink(name->sin_addr, name->sin_port);
-  }
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_) {
-    return X_STATUS_INVALID_HANDLE;
-  }
-
-  // On Linux and Windows (when running under Wine), ports < 1024 require root
-  // privileges. Remap to port + 10000 to avoid privilege issues.
-  // Note: N_XSOCKADDR_IN uses xe::be<> which auto-converts to/from host endian.
-  const uint16_t original_port = static_cast<uint16_t>(name->sin_port);
-  if (original_port < 1024 && original_port != 0) {
-    uint16_t new_port = original_port + 10000;
-    name->sin_port = new_port;
-    XELOGW("XSocket::Bind: port {} requires privileges, remapping to port {}",
-           original_port, new_port);
-  }
-
-  asio::ip::address_v4 addr(name->sin_addr);
-  uint16_t port = name->sin_port;
-
-  // Reject duplicate active binds (Xbox 360 behaviour).  SO_REUSEADDR is set
-  // on stream sockets for TIME_WAIT reclaiming but games expect a second bind
-  // to the same port to fail with WSAEADDRINUSE.  Query the kernel's live
-  // object table so the check is naturally correct across in-process relaunches
-  // (Shutdown destroys the old object table).
-  if (port != 0) {
-    auto sockets =
-        kernel_state()->object_table()->GetObjectsByType<XSocket>(kObjectType);
-    for (auto& s : sockets) {
-      if (s.get() != this && s->bound_ && s->bound_port_ == port &&
-          s->type_ == type_) {
-        last_error_ = 10048;  // WSAEADDRINUSE
-        return X_STATUS_UNSUCCESSFUL;
-      }
-    }
-  }
-
-  asio::error_code ec;
-
-  if (acceptor_) {
-    asio::ip::tcp::endpoint endpoint(addr, port);
-    acceptor_->bind(endpoint, ec);
-  } else if (tcp_socket_) {
-    asio::ip::tcp::endpoint endpoint(addr, port);
-    tcp_socket_->bind(endpoint, ec);
-  } else if (udp_socket_) {
-    asio::ip::udp::endpoint endpoint(addr, port);
-    udp_socket_->bind(endpoint, ec);
-  }
-
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return X_STATUS_UNSUCCESSFUL;
+  if (!bound_port_) {
+    bound_port_ = transport_->GetBoundPort();
   }
 
   bound_ = true;
 
-  // Get the actual bound port (important when binding to port 0)
-  if (acceptor_) {
-    bound_port_ = acceptor_->local_endpoint(ec).port();
-  } else if (tcp_socket_) {
-    bound_port_ = tcp_socket_->local_endpoint(ec).port();
-  } else if (udp_socket_) {
-    bound_port_ = udp_socket_->local_endpoint(ec).port();
-  }
-
-  if (ec) {
-    bound_port_ = port;
-  }
-
-  return X_STATUS_SUCCESS;
+  return X_ERROR_SUCCESS;
 }
 
-X_STATUS XSocket::Listen(int backlog) {
-  if (system_link_stream_) {
-    if (const uint32_t error = system_link_stream_->Listen(backlog)) {
-      last_error_ = error;
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    return X_STATUS_SUCCESS;
+void XSocket::BindImplicitly() {
+  if (!bound_port_) {
+    bound_port_ = transport_->GetBoundPort();
+    bound_ = true;
   }
-  if (!acceptor_) {
-    return X_STATUS_INVALID_HANDLE;
-  }
-
-  asio::error_code ec;
-
-  acceptor_->listen(backlog, ec);
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return X_STATUS_UNSUCCESSFUL;
-  }
-
-  return X_STATUS_SUCCESS;
 }
 
-// Writes the accepted peer as a guest sockaddr_in or clears it without one.
-// Host sockaddr_in layouts differ (macOS starts with sin_len).
-static void AcceptedName(N_XSOCKADDR* name, int* name_len,
-                         std::optional<net::Endpoint> peer) {
-  if (name) {
-    std::memset(name, 0, sizeof(*name));
+int XSocket::Listen(int backlog) {
+  if (connect_error_) {
+    XWSASetLastError(connect_error_);
+    return X_SOCKET_ERROR;
   }
-  if (!peer) {
-    *name_len = 0;
-    return;
+
+  if (!bound_ || type_ == X_SOCK_DGRAM) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
   }
-  if (name) {
-    const xe::be<uint16_t> port = peer->port;
-    const xe::be<uint32_t> address = peer->address;
-    name->address_family = AF_INET;
-    std::memcpy(name->sa_data, &port, sizeof(port));
-    std::memcpy(name->sa_data + sizeof(port), &address, sizeof(address));
+
+  if (transport_->Listen(backlog) < 0) {
+    return X_SOCKET_ERROR;
   }
-  *name_len = sizeof(N_XSOCKADDR);
+
+  listening_ = true;
+
+  return X_ERROR_SUCCESS;
 }
 
-object_ref<XSocket> XSocket::Accept(N_XSOCKADDR* name, int* name_len) {
-  if (system_link_stream_) {
-    return StreamAccept(name, name_len);
+object_ref<XSocket> XSocket::Accept(XSOCKADDR_IN* name, int* name_len) {
+  sockaddr sa = {};
+  socklen_t addrlen = 0;
+  const bool is_name_and_name_len_available = name && name_len;
+
+  if (is_name_and_name_len_available) {
+    addrlen = xe::byte_swap(*name_len);
   }
-  if (!acceptor_) {
-    // WSAEOPNOTSUPP for a datagram socket, WSAEINVAL before listen().
-    last_error_ = udp_socket_ ? 10045 : uint32_t(X_WSAError::X_WSAEINVAL);
+
+  auto accepted =
+      transport_->Accept(name ? &sa : nullptr, name_len ? &addrlen : nullptr);
+  if (!accepted) {
     return nullptr;
   }
 
-  asio::error_code ec;
-
-  // Accept a new connection
-  asio::ip::tcp::socket new_socket(GetIoContext());
-  asio::ip::tcp::endpoint peer_endpoint;
-  RunCooperatively(ec, RetryMode::kAccept,
-                   [&]() { acceptor_->accept(new_socket, peer_endpoint, ec); });
-
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    AcceptedName(name, name_len, std::nullopt);
-    return nullptr;
+  if (is_name_and_name_len_available) {
+    name->to_guest(&sa);
+    *name_len = xe::byte_swap(addrlen);
   }
-  AcceptedName(name, name_len,
-               net::Endpoint{peer_endpoint.address().to_v4().to_uint(),
-                             peer_endpoint.port()});
 
-  // Create a kernel object to represent the new socket
+  // Create a kernel object to represent the new socket, and copy parameters
+  // over.
   auto socket =
-      object_ref<XSocket>(new XSocket(kernel_state_, std::move(new_socket)));
+      object_ref<XSocket>(new XSocket(kernel_state_, std::move(accepted)));
+  socket->af_ = af_;
+  socket->type_ = type_;
+  socket->proto_ = proto_;
+  socket->vdp_ = vdp_;
+
+  // Implicit Bind
+  socket->bound_port_ = bound_port_ = transport_->GetBoundPort();
   socket->bound_ = true;
-  // An accepted socket starts in the listener's non-blocking mode.
-  if (guest_non_blocking_) {
-    socket->SetHostNonBlocking(true);
-    socket->guest_non_blocking_ = true;
+
+  // The accepted socket keeps the listening socket's event and network
+  // events. Windows already copies them to the host socket, but the transport
+  // still has to watch for what the host doesn't signal.
+  if (event_select_handle_) {
+    socket->WSAEventSelect(event_select_handle_, event_select_native_handle_,
+                           event_select_flags_);
   }
 
   return socket;
 }
 
 int XSocket::Shutdown(int how) {
-  if (system_link_stream_) {
-    if (const uint32_t error = system_link_stream_->Shutdown(how)) {
-      last_error_ = error;
-      return -1;
-    }
-    return 0;
-  }
-  if (UsesSystemLink()) {
-    // SD_RECEIVE and SD_BOTH complete the pending receive and fail every later
-    // one. Sends are left alone.
-    if (how != 1) {
-      receive_shutdown_ = true;
-      if (overlapped_receives_) {
-        overlapped_receives_->Drop(net::kWsaShutdown);
-      }
-    }
-    return 0;
-  }
-  if (!tcp_socket_ && !udp_socket_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
+  if (how < 0 || how > 2) {
+    how = 2;
   }
 
-  asio::error_code ec;
-  asio::socket_base::shutdown_type shutdown_type;
+  const int ret = transport_->Shutdown(how);
 
-  switch (how) {
-    case 0:
-      shutdown_type = asio::socket_base::shutdown_receive;
-      break;
-    case 1:
-      shutdown_type = asio::socket_base::shutdown_send;
-      break;
-    case 2:
-    default:
-      shutdown_type = asio::socket_base::shutdown_both;
-      break;
+  if (!ret && how != 1) {
+    shutdown_receive_ = true;
   }
 
-  if (tcp_socket_) {
-    tcp_socket_->shutdown(shutdown_type, ec);
-  }
-  // UDP sockets don't support shutdown (connectionless protocol)
-
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return -1;
+  if (!ret && how != 0) {
+    shutdown_send_ = true;
   }
 
-  return 0;
+  return ret;
 }
 
+// Receive flags must be 0. They're accepted but ignored, e.g. MSG_PEEK still
+// consumes the data, so don't pass them on.
 int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
-  if (system_link_stream_) {
-    return SystemLinkReceive(buf, buf_len, flags, nullptr, nullptr);
-  }
-  if (!tcp_socket_ && !udp_socket_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
+  if (type_ == X_SOCK_STREAM && shutdown_receive_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAESHUTDOWN);
+    return X_SOCKET_ERROR;
   }
 
-  if (UsesSystemLink()) {
-    return SystemLinkReceive(buf, buf_len, flags, nullptr, nullptr);
-  }
-
-  asio::error_code ec;
-  size_t bytes_received = 0;
-
-  if (udp_socket_) {
-    RunCooperatively(ec, RetryMode::kReceive, [&]() {
-      bytes_received =
-          udp_socket_->receive(asio::buffer(buf, buf_len), flags, ec);
-    });
-  } else if (tcp_socket_) {
-    RunCooperatively(ec, RetryMode::kReceive, [&]() {
-      bytes_received =
-          tcp_socket_->receive(asio::buffer(buf, buf_len), flags, ec);
-    });
-  }
-
-  // A stream peer that closed the connection reads as 0 bytes.
-  if (ec == asio::error::eof) {
-    return 0;
-  }
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return -1;
-  }
-
-  return static_cast<int>(bytes_received);
+  return transport_->Recv(buf, buf_len);
 }
 
 int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
-                      N_XSOCKADDR_IN* from, uint32_t* from_len) {
-  if (system_link_stream_) {
-    return SystemLinkReceive(buf, buf_len, flags, from, from_len);
-  }
-  if (!udp_socket_ && !tcp_socket_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
+                      XSOCKADDR_IN* from, socklen_t* from_len) {
+  if (type_ == X_SOCK_DGRAM && !bound_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
   }
 
-  if (UsesSystemLink()) {
-    return SystemLinkReceive(buf, buf_len, flags, from, from_len);
+  if (type_ == X_SOCK_STREAM && shutdown_receive_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAESHUTDOWN);
+    return X_SOCKET_ERROR;
   }
 
-  asio::error_code ec;
-  size_t bytes_received = 0;
+  sockaddr sa = {};
 
-  if (udp_socket_) {
-    asio::ip::udp::endpoint sender_endpoint;
-    RunCooperatively(ec, RetryMode::kReceive, [&]() {
-      bytes_received = udp_socket_->receive_from(asio::buffer(buf, buf_len),
-                                                 sender_endpoint, 0, ec);
-    });
-
-    if (!ec && from) {
-      from->sin_family = AF_INET;
-      from->sin_addr = sender_endpoint.address().to_v4().to_uint();
-      from->sin_port = sender_endpoint.port();
-      std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
-    }
-    if (from_len) {
-      *from_len = sizeof(N_XSOCKADDR_IN);
-    }
-  } else if (tcp_socket_) {
-    RunCooperatively(ec, RetryMode::kReceive, [&]() {
-      bytes_received =
-          tcp_socket_->receive(asio::buffer(buf, buf_len), flags, ec);
-    });
+  if (from) {
+    sa = from->to_host();
   }
 
-  // A stream peer that closed the connection reads as 0 bytes.
-  if (ec == asio::error::eof) {
-    return 0;
-  }
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return -1;
+  int ret = transport_->RecvFrom(buf, buf_len, from ? &sa : nullptr, from_len);
+
+  // TCP receives report the peer's address, e.g. 555307EE reads the port.
+  // A failed receive keeps its own error.
+  if (proto_ == X_IPPROTO_TCP && ret >= 0) {
+    socklen_t peer_addr_len = sizeof(sockaddr);
+    transport_->GetPeerName(&sa, &peer_addr_len);
   }
 
-  return static_cast<int>(bytes_received);
+  if (from) {
+    from->to_guest(&sa);
+  }
+
+  return ret;
 }
 
+// If wait is true then block until data is available for writing
+int XSocket::WSASelectWrite(bool wait, X_WSA_ERROR* error) {
+  int activity = 0;
+
+  if (wait) {
+    XELOGNETD("{} Blocking...", __func__);
+  }
+
+  do {
+    activity = transport_->Select(
+        true, wait ? static_cast<long>(kOverlappedPollInterval.count()) : 0);
+
+    if (cancel_overlapped_ || cancel_send_) {
+      if (error) {
+        *error = X_WSA_ERROR::X_WSAECANCELLED;
+      }
+
+      activity = X_SOCKET_ERROR;
+    }
+  } while (activity == 0 && wait);
+
+  return activity;
+}
+
+int XSocket::PollWSASendTo(bool wait, WSASendToData send_async_data,
+                           uint32_t* num_bytes_sent) {
+  // critical section - lock until we return
+  std::unique_lock<std::mutex> lock;
+
+  X_WSA_ERROR poll_write_error = X_WSA_ERROR::X_WSA_NO_ERROR;
+
+  // If overlapped block until data is available for writing
+  const int data_available = send_async_data.overlapped
+                                 ? WSASelectWrite(wait, &poll_write_error)
+                                 : true;
+
+  if (wait) {
+    // Sync is already locked, therefore only lock for async
+    lock = std::unique_lock<std::mutex>(send_socket_mutex_);
+  }
+
+  if (data_available == X_SOCKET_ERROR) {
+    uint32_t error = 0;
+
+    if (poll_write_error != X_WSA_ERROR::X_WSA_NO_ERROR) {
+      error = poll_write_error;
+    } else {
+      error = XWSAGetLastError();
+    }
+
+    XELOGE("WSASelectWrite failed with error {}", error);
+
+    // A cancelled send keeps the error it was cancelled with, which closing
+    // the socket sets to WSAESHUTDOWN.
+    if (send_async_data.overlapped &&
+        poll_write_error != X_WSA_ERROR::X_WSAECANCELLED) {
+      send_async_data.overlapped->internal = X_HRESULT_FROM_WIN32(error);
+    }
+
+    return X_SOCKET_ERROR;
+  }
+
+  if (data_available == X_ERROR_SUCCESS) {
+    // There's no available space for writing therefore return and start
+    // pending operation.
+    if (send_async_data.overlapped) {
+      send_async_data.overlapped->internal = X_STATUS_PENDING;
+    }
+
+    return X_SOCKET_ERROR;
+  }
+
+  std::vector<HostBuffer> buffers(send_async_data.num_buffers);
+
+  for (uint32_t i = 0; i < send_async_data.num_buffers; i++) {
+    buffers[i].len = send_async_data.buffers[i].len;
+    buffers[i].data = kernel_state()->memory()->TranslateVirtual<char*>(
+        send_async_data.buffers[i].buf_ptr);
+  }
+
+  sockaddr saddr = {};
+  sockaddr* saddr_ptr = nullptr;
+
+  int saddr_len = 0;
+
+  if (send_async_data.to) {
+    XSOCKADDR_IN target = *send_async_data.to;
+
+    const auto upnp = kernel_state()->emulator()->GetUPnP();
+
+    if (upnp) {
+      target.address_port = upnp->GetMappedBindPort(target.address_port);
+    }
+
+    saddr = target.to_host();
+    RouteLoopbackToBoundInterface(&saddr);
+
+    saddr_ptr = &saddr;
+    saddr_len = sizeof(sockaddr_in);
+  }
+
+  uint32_t bytes_sent = 0;
+
+  const int result =
+      transport_->SendBuffers(buffers, saddr_ptr, saddr_len, &bytes_sent);
+
+  BindImplicitly();
+
+  const bool pending = XWSAGetLastError() == X_WSA_ERROR::X_WSA_IO_PENDING ||
+                       XWSAGetLastError() == X_WSA_ERROR::X_WSAEWOULDBLOCK;
+
+  if (result == X_SOCKET_ERROR && !pending) {
+    XELOGI("WSASendTo failed with error {}", XWSAGetLastError());
+  }
+
+  if (send_async_data.overlapped && result == X_SOCKET_ERROR) {
+    if (pending) {
+      send_async_data.overlapped->internal = X_STATUS_PENDING;
+    } else {
+      send_async_data.overlapped->internal =
+          X_HRESULT_FROM_WIN32(XWSAGetLastError());
+    }
+  }
+
+  if (result == X_ERROR_SUCCESS) {
+    if (send_async_data.overlapped) {
+      send_async_data.overlapped->internal_high = bytes_sent;
+    }
+
+    if (num_bytes_sent) {
+      *num_bytes_sent = bytes_sent;
+    }
+  }
+
+  if (send_async_data.overlapped) {
+    send_async_data.overlapped->offset = 0;
+  }
+
+  if (send_async_data.overlapped && result == X_ERROR_SUCCESS) {
+    // If no event handle is provided then title can check for completion via
+    // internal on change.
+    send_async_data.overlapped->internal = X_WSA_ERROR::X_WSA_NO_ERROR;
+  }
+
+  // A pending send also completes when it ends in an error, e.g. the peer
+  // resets the connection.
+  if (send_async_data.overlapped &&
+      (result == X_ERROR_SUCCESS || (wait && !pending))) {
+    xboxkrnl::xeNtSetEvent(send_async_data.overlapped->event_handle, nullptr);
+  }
+
+  return result;
+}
+
+int XSocket::WSASendTo(XWSABUF* buffers, uint32_t num_buffers,
+                       xe::be<uint32_t>* num_bytes_sent_ptr, uint32_t flags,
+                       XSOCKADDR_IN* to_ptr, uint32_t to_len,
+                       XWSAOVERLAPPED* overlapped_ptr) {
+  // Wait for WSASendTo to finish writing to overlapped_ptr
+  std::lock_guard socket_lock(send_socket_mutex_);
+
+  if (!buffers || !num_buffers || !num_bytes_sent_ptr || flags ||
+      to_ptr && to_ptr->address_family != X_AF_INET) {
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
+    return X_SOCKET_ERROR;
+  }
+
+  if (IsAnyAddressDatagram(type_, to_ptr) ||
+      (type_ == X_SOCK_DGRAM && to_ptr && !to_ptr->address_port)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEADDRNOTAVAIL);
+    return X_SOCKET_ERROR;
+  }
+
+  WSASendToData send_async_data = {};
+
+  // These may have been on the stack - copy them.
+  send_async_data.buffers = std::make_shared<XWSABUF[]>(num_buffers);
+  std::memcpy(send_async_data.buffers.get(), buffers,
+              num_buffers * sizeof(XWSABUF));
+
+  send_async_data.num_buffers = num_buffers;
+  send_async_data.to = to_ptr;
+
+  send_async_data.overlapped = overlapped_ptr;
+
+  if (overlapped_ptr) {
+    const uint32_t overlapped_address =
+        kernel_state()->memory()->HostToGuestVirtual(
+            std::to_address(overlapped_ptr));
+
+    if (!send_polling_tasks_.contains(overlapped_ptr)) {
+      XELOGNETD("{} new overlapped task {:08X}", __func__, overlapped_address);
+    } else {
+      XELOGNETD("{} overlapped task {:08X} is pending!", __func__,
+                overlapped_address);
+    }
+  }
+
+  uint32_t num_bytes_sent = 0;
+
+  const uint32_t previous_internal =
+      overlapped_ptr ? overlapped_ptr->internal.get() : 0;
+
+  // Check for immediate completion.
+  const int result = PollWSASendTo(false, send_async_data, &num_bytes_sent);
+
+  if (!overlapped_ptr) {
+    if (result == X_ERROR_SUCCESS && num_bytes_sent_ptr) {
+      *num_bytes_sent_ptr = num_bytes_sent;
+    }
+
+    return result;
+  }
+
+  if (result == X_ERROR_SUCCESS) {
+    XELOGNETD("{} completed immediately", __func__);
+
+    if (num_bytes_sent_ptr) {
+      *num_bytes_sent_ptr = num_bytes_sent;
+    }
+
+    return result;
+  }
+
+  // Perform overlapped completion.
+
+  const uint32_t wsa_error =
+      X_WIN32_FROM_HRESULT(send_async_data.overlapped->internal.get());
+
+  if (wsa_error == X_STATUS_PENDING) {
+    xboxkrnl::xeNtClearEvent(overlapped_ptr->event_handle);
+
+    send_polling_tasks_[send_async_data.overlapped] =
+        std::async(std::launch::async, &XSocket::PollWSASendTo, this, true,
+                   send_async_data, nullptr);
+
+    XWSASetLastError(X_WSA_ERROR::X_WSA_IO_PENDING);
+  } else {
+    overlapped_ptr->internal = previous_internal;
+
+    XWSASetLastError(wsa_error);
+
+    XELOGI("{}:: failed with error code {}", __func__, wsa_error);
+  }
+
+  return result;
+}
+
+// If wait is true then block until data is available for reading
+int XSocket::WSASelectRead(bool wait, X_WSA_ERROR* error) {
+  int activity = 0;
+
+  if (wait) {
+    XELOGNETD("{} Blocking...", __func__);
+  }
+
+  do {
+    activity = transport_->Select(
+        false, wait ? static_cast<long>(kOverlappedPollInterval.count()) : 0);
+
+    if (cancel_overlapped_ || cancel_receive_) {
+      if (error) {
+        *error = X_WSA_ERROR::X_WSAECANCELLED;
+      }
+
+      activity = X_SOCKET_ERROR;
+    }
+  } while (activity == 0 && wait);
+
+  return activity;
+}
+
+int XSocket::PollWSARecvFrom(bool wait, WSARecvFromData receive_async_data) {
+  // critical section - lock until we return
+  std::unique_lock<std::mutex> lock;
+
+  X_WSA_ERROR poll_read_error = X_WSA_ERROR::X_WSA_NO_ERROR;
+
+  // If overlapped block until data is available for reading
+  const int data_available = receive_async_data.overlapped
+                                 ? WSASelectRead(wait, &poll_read_error)
+                                 : true;
+
+  if (wait) {
+    // Sync is already locked, therefore only lock for async
+    lock = std::unique_lock<std::mutex>(receive_socket_mutex_);
+  }
+
+  if (data_available == X_SOCKET_ERROR) {
+    uint32_t error = 0;
+
+    if (poll_read_error != X_WSA_ERROR::X_WSA_NO_ERROR) {
+      error = poll_read_error;
+    } else {
+      error = XWSAGetLastError();
+    }
+
+    XELOGE("WSASelectRead failed with error {}", error);
+
+    if (receive_async_data.overlapped) {
+      receive_async_data.overlapped->internal = X_HRESULT_FROM_WIN32(error);
+    }
+
+    return X_SOCKET_ERROR;
+  }
+
+  if (data_available == X_ERROR_SUCCESS) {
+    // There's no available data for reading therefore return and start
+    // pending operation.
+    if (receive_async_data.overlapped) {
+      receive_async_data.overlapped->internal = X_STATUS_PENDING;
+    }
+
+    return X_SOCKET_ERROR;
+  }
+
+  HostBuffer recv_buffer = {};
+
+  recv_buffer.data = kernel_state()->memory()->TranslateVirtual<char*>(
+      receive_async_data.buffers->buf_ptr);
+  recv_buffer.len = receive_async_data.buffers->len;
+
+  sockaddr saddr = {};
+
+  if (receive_async_data.from) {
+    saddr = receive_async_data.from->to_host();
+  }
+
+  uint32_t bytes_received = 0;
+
+  // Input flags must be 0 and are ignored, like recv (see XSocket::Recv).
+  // flags is only used for output.
+  uint32_t flags = 0;
+
+  // lpFromlen is only used when lpFrom is provided. The host rejects a length
+  // without an address with WSAEFAULT.
+  const bool has_from = receive_async_data.from && receive_async_data.from_len;
+  int from_len = has_from ? receive_async_data.from_len->get() : 0;
+
+  // Only the first buffer is filled, the rest of a stream is left for the next
+  // receive.
+  const int result = transport_->ReceiveBuffer(
+      recv_buffer, has_from ? &saddr : nullptr, has_from ? &from_len : nullptr,
+      &bytes_received, &flags);
+
+  const bool pending = XWSAGetLastError() == X_WSA_ERROR::X_WSA_IO_PENDING ||
+                       XWSAGetLastError() == X_WSA_ERROR::X_WSAEWOULDBLOCK;
+
+  if (result == X_SOCKET_ERROR && !pending) {
+    XELOGI("WSARecvFrom failed with error {}", XWSAGetLastError());
+  }
+
+  // A truncated datagram also sets MSG_PARTIAL. The host only reports
+  // WSAEMSGSIZE.
+  const bool truncated = result == X_SOCKET_ERROR && type_ == X_SOCK_DGRAM &&
+                         XWSAGetLastError() == X_WSA_ERROR::X_WSAEMSGSIZE;
+
+  if (truncated) {
+    flags |= X_MSG_PARTIAL;
+  }
+
+  if (receive_async_data.overlapped && result == X_SOCKET_ERROR) {
+    if (pending) {
+      receive_async_data.overlapped->internal = X_STATUS_PENDING;
+    } else {
+      receive_async_data.overlapped->internal =
+          X_HRESULT_FROM_WIN32(XWSAGetLastError());
+    }
+
+    if (truncated) {
+      receive_async_data.overlapped->internal_high =
+          receive_async_data.buffers->len;
+    }
+  }
+
+  if (result == X_ERROR_SUCCESS) {
+    if (receive_async_data.from) {
+      // Copy behavior from recvfrom.
+      if (proto_ == X_IPPROTO_TCP) {
+        socklen_t peer_addar_len = sizeof(sockaddr);
+        transport_->GetPeerName(&saddr, &peer_addar_len);
+      }
+
+      receive_async_data.from->to_guest(&saddr);
+    }
+
+    if (receive_async_data.from_len && receive_async_data.from) {
+      *receive_async_data.from_len = from_len;
+    }
+
+    if (!wait && receive_async_data.num_bytes_recv) {
+      *receive_async_data.num_bytes_recv = bytes_received;
+    }
+
+    if (receive_async_data.overlapped) {
+      receive_async_data.overlapped->internal_high = bytes_received;
+    }
+  }
+
+  if (!wait && receive_async_data.flags) {
+    *receive_async_data.flags = flags;
+  }
+
+  if (receive_async_data.overlapped) {
+    receive_async_data.overlapped->offset = flags;
+  }
+
+  if (receive_async_data.overlapped && result == X_ERROR_SUCCESS) {
+    // If no event handle is provided then title can check for completion via
+    // internal on change.
+    receive_async_data.overlapped->internal = X_WSA_ERROR::X_WSA_NO_ERROR;
+  }
+
+  // A pending receive also completes when it ends in an error, e.g. the peer
+  // resets the connection.
+  if (receive_async_data.overlapped &&
+      (result == X_ERROR_SUCCESS || (wait && !pending))) {
+    xboxkrnl::xeNtSetEvent(receive_async_data.overlapped->event_handle,
+                           nullptr);
+  }
+
+  return result;
+}
+
+int XSocket::WSARecvFrom(XWSABUF* buffers, uint32_t num_buffers,
+                         xe::be<uint32_t>* num_bytes_recv_ptr,
+                         xe::be<uint32_t>* flags_ptr, XSOCKADDR_IN* from_ptr,
+                         xe::be<uint32_t>* fromlen_ptr,
+                         XWSAOVERLAPPED* overlapped_ptr) {
+  // Wait for WSARecvFrom to finish writing to overlapped_ptr
+  std::lock_guard socket_lock(receive_socket_mutex_);
+
+  if (!buffers || !num_buffers || !flags_ptr || (from_ptr && !fromlen_ptr)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
+    return X_SOCKET_ERROR;
+  }
+
+  if (!bound_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
+  }
+
+  // The host would leave a receive on an unconnected stream pending forever.
+  if (type_ == X_SOCK_STREAM) {
+    sockaddr_storage peer = {};
+    socklen_t peer_len = sizeof(peer);
+
+    if (listening_ || transport_->GetPeerName(
+                          reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0) {
+      XWSASetLastError(X_WSA_ERROR::X_WSAENOTCONN);
+      return X_SOCKET_ERROR;
+    }
+  }
+
+  // Only one overlapped receive can be pending per socket.
+  if (overlapped_ptr && ReceivePending()) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEWOULDBLOCK);
+    return X_SOCKET_ERROR;
+  }
+
+  WSARecvFromData receive_async_data = {};
+
+  // These may have been on the stack - copy them.
+  receive_async_data.buffers = std::make_shared<XWSABUF>();
+  std::memcpy(receive_async_data.buffers.get(), buffers, sizeof(XWSABUF));
+
+  receive_async_data.num_buffers = num_buffers;
+  receive_async_data.flags = flags_ptr;
+  receive_async_data.num_bytes_recv = num_bytes_recv_ptr;
+  receive_async_data.from = from_ptr;
+  receive_async_data.from_len = fromlen_ptr;
+  receive_async_data.overlapped = overlapped_ptr;
+
+  if (overlapped_ptr) {
+    const uint32_t overlapped_address =
+        kernel_state()->memory()->HostToGuestVirtual(
+            std::to_address(overlapped_ptr));
+
+    XELOGNETD("{} new overlapped task {:08X}", __func__, overlapped_address);
+  }
+
+  const uint32_t previous_internal =
+      overlapped_ptr ? overlapped_ptr->internal.get() : 0;
+
+  // Check for immediate completion.
+  int result = PollWSARecvFrom(false, receive_async_data);
+
+  if (!overlapped_ptr) {
+    return result;
+  }
+
+  if (result == X_ERROR_SUCCESS) {
+    XELOGNETD("{} completed immediately", __func__);
+
+    return result;
+  }
+
+  // Perform overlapped completion.
+
+  const uint32_t wsa_error =
+      X_WIN32_FROM_HRESULT(receive_async_data.overlapped->internal.get());
+
+  if (wsa_error == X_STATUS_PENDING) {
+    xboxkrnl::xeNtClearEvent(overlapped_ptr->event_handle);
+
+    receive_overlapped_ = overlapped_ptr;
+    receive_task_ = std::async(std::launch::async, &XSocket::PollWSARecvFrom,
+                               this, true, receive_async_data);
+
+    XWSASetLastError(X_WSA_ERROR::X_WSA_IO_PENDING);
+  } else {
+    // Only a truncated datagram is reported through the overlapped struct.
+    if (wsa_error != X_WSA_ERROR::X_WSAEMSGSIZE) {
+      overlapped_ptr->internal = previous_internal;
+    }
+
+    XWSASetLastError(wsa_error);
+
+    XELOGI("{}:: failed with error code {}", __func__, wsa_error);
+  }
+
+  return result;
+}
+
+bool XSocket::WSAGetOverlappedResult(XWSAOVERLAPPED* overlapped_ptr,
+                                     xe::be<uint32_t>* bytes_transferred,
+                                     bool wait, xe::be<uint32_t>* flags_ptr) {
+  if (!overlapped_ptr || !bytes_transferred || !flags_ptr) {
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
+    return false;
+  }
+
+  std::unique_lock<std::mutex> task_mutex;
+
+  bool sending_io = false;
+  bool receiving_io = false;
+
+  {
+    std::lock_guard lock(send_socket_mutex_);
+    sending_io = send_polling_tasks_.contains(overlapped_ptr);
+  }
+
+  {
+    std::lock_guard lock(receive_socket_mutex_);
+    receiving_io =
+        receive_overlapped_ == overlapped_ptr && receive_task_.valid();
+  }
+
+  if (sending_io) {
+    task_mutex = std::unique_lock(send_socket_mutex_);
+  } else if (receiving_io) {
+    task_mutex = std::unique_lock(receive_socket_mutex_);
+  }
+
+  // A cancelled request has no task left, and its error is read from Internal.
+  const bool pending_io = sending_io || receiving_io;
+
+  // 4D530808 does this.
+  if (!pending_io) {
+    XELOGNETD("Overlap not in operation!");
+
+    const uint32_t internal = overlapped_ptr->internal;
+
+    if (internal == X_STATUS_PENDING) {
+      XWSASetLastError(X_WSA_ERROR::X_WSA_IO_INCOMPLETE);
+      return false;
+    }
+
+    if (X_HRESULT_FACILITY(internal) == X_FACILITY_WIN32 && XFAILED(internal)) {
+      XWSASetLastError(X_WIN32_FROM_HRESULT(internal));
+      return false;
+    }
+
+    *bytes_transferred = overlapped_ptr->internal_high;
+    *flags_ptr = overlapped_ptr->offset;
+
+    return true;
+  }
+
+  uint32_t internal_result =
+      X_WIN32_FROM_HRESULT(overlapped_ptr->internal.get());
+
+  if (wait) {
+    if (sending_io) {
+      XELOGNETD("{}:: WSASendTo blocking until completion!", __func__);
+    } else if (receiving_io) {
+      XELOGNETD("{}:: WSARecvFrom Blocking until completion!", __func__);
+    }
+
+    auto event = kernel_state()->object_table()->LookupObject<XEvent>(
+        overlapped_ptr->event_handle);
+
+    bool pending = internal_result == X_STATUS_PENDING;
+
+    // With no event there's nothing to wait on, so the request is cancelled.
+    if (pending && !event) {
+      std::atomic<bool>& cancel = sending_io ? cancel_send_ : cancel_receive_;
+
+      std::future<int32_t> task;
+      if (sending_io) {
+        auto it = send_polling_tasks_.find(overlapped_ptr);
+        if (it != send_polling_tasks_.end()) {
+          task = std::move(it->second);
+          send_polling_tasks_.erase(it);
+        }
+      } else {
+        task = std::move(receive_task_);
+        receive_overlapped_ = nullptr;
+      }
+
+      // The task takes the mutex to finish.
+      task_mutex.unlock();
+
+      cancel = true;
+      if (task.valid()) {
+        task.wait();
+      }
+      cancel = false;
+
+      overlapped_ptr->internal =
+          X_HRESULT_FROM_WIN32(X_WSA_ERROR::X_WSAECANCELLED);
+
+      XWSASetLastError(X_WSA_ERROR::X_WSAECANCELLED);
+      return false;
+    }
+
+    if (pending) {
+      // Unlock so overlapped task can update internal result after completion.
+      task_mutex.unlock();
+
+      // https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-and-overlapped-input-and-output
+      // 434D07D8 uses an auto reset event which causes signaled event
+      // notifications to be missed causing an infinite wait deadlock.
+      // As a result we check if task is completed before deciding to wait for
+      // event.
+      event->Wait(3, 1, 0, nullptr);
+    }
+
+    if (pending) {
+      task_mutex.lock();
+
+      // Update result after task completion.
+      internal_result = X_WIN32_FROM_HRESULT(overlapped_ptr->internal.get());
+    }
+  }
+
+  bool result = false;
+
+  switch (internal_result) {
+    case X_WSA_ERROR::X_WSA_NO_ERROR: {
+      if (xe::logging::ShouldLog(xe::LogLevel::Debug, xe::LogSrc::Network)) {
+        const uint32_t overlapped_address =
+            kernel_state()->memory()->HostToGuestVirtual(
+                std::to_address(overlapped_ptr));
+
+        std::string operation = sending_io ? "WSASendTo" : "WSARecvFrom";
+        std::string action = sending_io ? "sent" : "received";
+
+        XELOGNETD(
+            "{}:: {} overlapped task {:08X} {} {} bytes with "
+            "status {}!",
+            __func__, operation, overlapped_address, action,
+            overlapped_ptr->internal_high.get(),
+            overlapped_ptr->internal.get());
+      }
+
+      *bytes_transferred = overlapped_ptr->internal_high;
+      *flags_ptr = overlapped_ptr->offset;
+
+      if (sending_io) {
+        send_polling_tasks_.erase(overlapped_ptr);
+      } else if (receiving_io) {
+        receive_overlapped_ = nullptr;
+        receive_task_ = {};
+      }
+
+      result = true;
+    } break;
+    case X_WSA_ERROR::X_WSAECANCELLED: {
+      XELOGD("{}:: Operation Cancelled!", __func__);
+      XWSASetLastError(internal_result);
+      result = false;
+    } break;
+    case X_STATUS_PENDING:
+    case X_WSA_ERROR::X_WSAEWOULDBLOCK: {
+      XWSASetLastError(X_WSA_ERROR::X_WSA_IO_INCOMPLETE);
+      result = false;
+    } break;
+    default: {
+      XWSASetLastError(internal_result);
+      XELOGI("{}:: failed with error code {}", __func__,
+             overlapped_ptr->internal.get());
+      result = false;
+    } break;
+  }
+
+  return result;
+}
+
+int XSocket::WSACancelOverlappedIO() {
+  return CancelOverlappedIO(X_WSA_ERROR::X_WSAECANCELLED);
+}
+
+int XSocket::CancelOverlappedIO(uint32_t send_error) {
+  cancel_overlapped_ = true;
+
+  // The tasks are removed, so WSAGetOverlappedResult reads the error from
+  // Internal. It is written before the event is signalled, so a waiter never
+  // wakes to find the request still pending.
+  auto set_cancelled_state = [](XWSAOVERLAPPED* overlapped_ptr,
+                                uint32_t error) {
+    overlapped_ptr->internal = X_HRESULT_FROM_WIN32(error);
+
+    xboxkrnl::xeNtSetEvent(overlapped_ptr->event_handle, nullptr);
+  };
+
+  std::future<int32_t> receive_task;
+
+  {
+    std::lock_guard receive_lock(receive_socket_mutex_);
+
+    // A receive that already finished keeps its result.
+    if (ReceivePending()) {
+      set_cancelled_state(receive_overlapped_, X_WSA_ERROR::X_WSAECANCELLED);
+    }
+
+    receive_task = std::move(receive_task_);
+    receive_overlapped_ = nullptr;
+  }
+
+  // The task takes the mutex to finish.
+  if (receive_task.valid()) {
+    receive_task.wait();
+  }
+
+  std::map<XWSAOVERLAPPED*, std::future<int32_t>> send_tasks;
+
+  {
+    std::lock_guard send_lock(send_socket_mutex_);
+
+    for (auto& [overlapped_ptr, task] : send_polling_tasks_) {
+      // A send that already finished keeps its result.
+      if (task.valid() && task.wait_for(0s) != std::future_status::ready) {
+        set_cancelled_state(overlapped_ptr, send_error);
+      }
+    }
+
+    send_tasks = std::move(send_polling_tasks_);
+    send_polling_tasks_.clear();
+  }
+
+  // The tasks take the mutex to finish.
+  for (auto& [overlapped_ptr, task] : send_tasks) {
+    if (task.valid()) {
+      task.wait();
+    }
+  }
+
+  // Only pending requests are cancelled, allow new requests.
+  cancel_overlapped_ = false;
+
+  XWSASetLastError(X_WSA_ERROR::X_WSA_NO_ERROR);
+
+  return 0;
+}
+
+// Send flags must be 0. They're accepted but ignored, e.g. MSG_OOB data is
+// sent as normal data, so don't pass them on.
 int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
-  if (system_link_stream_) {
-    return StreamSend(buf, buf_len);
-  }
-  if (!tcp_socket_ && !udp_socket_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
-  }
-
-  if (UsesSystemLink()) {
-    return SystemLinkSend(buf, buf_len, nullptr);
-  }
-
-  asio::error_code ec;
-  size_t bytes_sent = 0;
-
-  if (udp_socket_) {
-    RunCooperatively(ec, RetryMode::kSend, [&]() {
-      bytes_sent = udp_socket_->send(asio::buffer(buf, buf_len), flags, ec);
-    });
-  } else if (tcp_socket_) {
-    RunCooperatively(ec, RetryMode::kSend, [&]() {
-      bytes_sent = tcp_socket_->send(asio::buffer(buf, buf_len), flags, ec);
-    });
-  }
-
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return -1;
-  }
-
-  return static_cast<int>(bytes_sent);
+  return transport_->Send(buf, buf_len);
 }
 
 int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
-                    N_XSOCKADDR_IN* to, uint32_t to_len) {
-  // A connection ignores the destination.
-  if (system_link_stream_) {
-    return StreamSend(buf, buf_len);
-  }
-  if (!udp_socket_ && !tcp_socket_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
+                    XSOCKADDR_IN* to, uint32_t to_len) {
+  // 415607FF sends to port 0.
+  if (IsAnyAddressDatagram(type_, to) ||
+      (type_ == X_SOCK_DGRAM && to && !to->address_port)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEADDRNOTAVAIL);
+    return X_SOCKET_ERROR;
   }
 
-  if (UsesSystemLink()) {
-    return SystemLinkSend(buf, buf_len, to);
-  }
+  sockaddr addr = {};
+  sockaddr* addr_ptr = nullptr;
 
-  asio::error_code ec;
-  size_t bytes_sent = 0;
+  if (to) {
+    XSOCKADDR_IN target = *to;
+    const auto upnp = kernel_state()->emulator()->GetUPnP();
 
-  if (udp_socket_) {
-    if (to) {
-      asio::ip::address_v4 addr(to->sin_addr);
-      uint16_t port = to->sin_port;
-      asio::ip::udp::endpoint endpoint(addr, port);
-
-      RunCooperatively(ec, RetryMode::kSend, [&]() {
-        bytes_sent = udp_socket_->send_to(asio::buffer(buf, buf_len), endpoint,
-                                          flags, ec);
-      });
-    } else {
-      // Send to connected endpoint
-      RunCooperatively(ec, RetryMode::kSend, [&]() {
-        bytes_sent = udp_socket_->send(asio::buffer(buf, buf_len), flags, ec);
-      });
+    if (upnp) {
+      target.address_port = upnp->GetMappedBindPort(target.address_port);
     }
-  } else if (tcp_socket_) {
-    RunCooperatively(ec, RetryMode::kSend, [&]() {
-      bytes_sent = tcp_socket_->send(asio::buffer(buf, buf_len), flags, ec);
-    });
+
+    addr = target.to_host();
+    RouteLoopbackToBoundInterface(&addr);
+
+    addr_ptr = &addr;
   }
 
-  if (ec) {
-    last_error_ = AsioErrorToWSAError(ec);
-    return -1;
-  }
+  // The guest's length is ignored, the whole address is always read.
+  // Flags are ignored, like send.
+  int ret =
+      transport_->SendTo(buf, buf_len, addr_ptr, to ? sizeof(sockaddr_in) : 0);
 
-  return static_cast<int>(bytes_sent);
+  BindImplicitly();
+
+  return ret;
 }
 
-int XSocket::WSARecvFrom(std::vector<std::span<uint8_t>> buffers,
-                         uint32_t flags, XSOCKADDR_IN* from,
-                         xe::be<uint32_t>* from_len,
-                         XWSAOVERLAPPED* overlapped) {
-  if (overlapped) {
-    if (!UsesSystemLink()) {
-      last_error_ = 10045;  // WSAEOPNOTSUPP
-      return -1;
-    }
-    if (!overlapped_receives_) {
-      last_error_ = 10022;  // WSAEINVAL
-      return -1;
-    }
-    object_ref<XEvent> event;
-    if (overlapped->event_handle) {
-      event = kernel_state()->object_table()->LookupObject<XEvent>(
-          overlapped->event_handle);
-    }
-    auto receives = overlapped_receives_;
-    {
-      std::lock_guard lock(receives->mutex);
-      // A socket being closed takes no new receives.
-      if (!receives->port) {
-        last_error_ = uint32_t(X_WSAError::X_WSAENOTSOCK);
-        return -1;
-      }
-      if (receive_shutdown_) {
-        last_error_ = net::kWsaShutdown;
-        return -1;
-      }
-      // Ikaruga posts the same overlapped again while it is still pending.
-      if (!receives->Pending(overlapped)) {
-        if (event) {
-          event->Reset();
-        }
-        overlapped->internal = X_STATUS_PENDING;
-        overlapped->internal_high = 0;
-        receives->pending.push_back(
-            {std::move(buffers), from, from_len, overlapped, std::move(event)});
-      }
-    }
-    // A datagram queued already won't run the ready callback again.
-    asio::post(GetIoContext(), [receives]() { receives->Complete(); });
-    last_error_ = uint32_t(X_WSAError::X_WSA_IO_PENDING);
-    return -1;
+int XSocket::WSAEventSelect(uint32_t event_handle, uint64_t native_event_handle,
+                            uint32_t flags) {
+  const int ret = transport_->EventSelect(
+      native_event_handle, flags,
+      [event_handle] { xboxkrnl::xeNtSetEvent(event_handle, nullptr); });
+
+  if (ret == X_ERROR_SUCCESS) {
+    event_select_handle_ = flags ? event_handle : 0;
+    event_select_native_handle_ = flags ? native_event_handle : 0;
+    event_select_flags_ = flags;
   }
 
-  size_t size = 0;
-  for (const auto& buffer : buffers) {
-    size += buffer.size();
-  }
-  std::vector<uint8_t> data(size);
-  N_XSOCKADDR_IN native_from;
-  if (from) {
-    native_from = *from;
-  }
-  uint32_t native_from_len = sizeof(native_from);
-  const int received = RecvFrom(data.data(), static_cast<uint32_t>(size), flags,
-                                &native_from, &native_from_len);
-  // A datagram too large for the buffers still fills them.
-  const bool filled = received >= 0 || last_error_ == net::kWsaMessageSize;
-  if (!filled) {
-    return -1;
-  }
-  Scatter({data.data(), received >= 0 ? size_t(received) : size}, buffers);
-  if (from) {
-    from->sin_family = native_from.sin_family;
-    from->sin_port = native_from.sin_port;
-    from->sin_addr = native_from.sin_addr;
-    std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
-  }
-  if (from_len) {
-    *from_len = native_from_len;
-  }
-  return received;
+  return ret;
 }
 
-bool XSocket::IsOverlappedPending(const XWSAOVERLAPPED* overlapped) const {
-  if (!overlapped_receives_) {
-    return false;
+void XSocket::EventReset(uint32_t event_handle) {
+  if (!socket_closed_ && event_handle && event_select_handle_ == event_handle) {
+    transport_->EventReset();
   }
-  std::lock_guard lock(overlapped_receives_->mutex);
-  return overlapped_receives_->Pending(overlapped);
-}
-
-// Winsock FD_* flags split into asio wait_read / wait_write groups.
-namespace {
-constexpr uint32_t kFD_READ = 1;
-constexpr uint32_t kFD_WRITE = 2;
-constexpr uint32_t kFD_OOB = 4;
-constexpr uint32_t kFD_ACCEPT = 8;
-constexpr uint32_t kFD_CONNECT = 16;
-constexpr uint32_t kFD_CLOSE = 32;
-constexpr uint32_t kReadEvents = kFD_READ | kFD_ACCEPT | kFD_CLOSE | kFD_OOB;
-constexpr uint32_t kWriteEvents = kFD_WRITE | kFD_CONNECT;
-}  // namespace
-
-int XSocket::WSAEventSelect(object_ref<XEvent> event, uint32_t flags) {
-  if (!tcp_socket_ && !udp_socket_ && !acceptor_ && !system_link_stream_) {
-    last_error_ = uint32_t(X_WSAError::X_WSAENOTSOCK);
-    return -1;
-  }
-
-  asio::error_code ec;
-
-  // WSAEventSelect implicitly sets the socket to non-blocking.
-  if (acceptor_) {
-    acceptor_->non_blocking(true, ec);
-  } else if (tcp_socket_) {
-    tcp_socket_->non_blocking(true, ec);
-  } else if (udp_socket_) {
-    udp_socket_->non_blocking(true, ec);
-  }
-  guest_non_blocking_ = true;
-
-  std::lock_guard<std::mutex> lock(select_mutex_);
-
-  // Cancel pending waits from any prior selection.
-  if (selected_event_) {
-    asio::error_code cancel_ec;
-    if (acceptor_) {
-      acceptor_->cancel(cancel_ec);
-    } else if (tcp_socket_) {
-      tcp_socket_->cancel(cancel_ec);
-    } else if (udp_socket_) {
-      udp_socket_->cancel(cancel_ec);
-    }
-  }
-
-  selected_event_ = std::move(event);
-  selected_event_flags_ = flags;
-  // Arming clears the event. Readiness that already holds sets it again
-  // below. FD_OOB alone leaves it as is. Host sockets keep theirs since the
-  // I/O thread would only set it again later.
-  if (on_system_link_ && selected_event_ && (flags & ~kFD_OOB)) {
-    selected_event_->Reset();
-  }
-
-  if (system_link()) {
-    ArmSystemLinkReady();
-    return 0;
-  }
-
-  if (flags == 0 || !selected_event_) {
-    return 0;
-  }
-
-  const bool want_read = (flags & kReadEvents) != 0;
-  const bool want_write = (flags & kWriteEvents) != 0;
-
-  // Capture strong refs so the socket and event outlive any pending wait.
-  auto handler = [self = retain_object(this),
-                  ev = selected_event_](const asio::error_code& wait_ec) {
-    if (wait_ec) {
-      return;  // cancelled or socket closed
-    }
-    ev->Set(0, false);
-  };
-
-  if (want_read) {
-    if (acceptor_) {
-      acceptor_->async_wait(asio::socket_base::wait_read, handler);
-    } else if (tcp_socket_) {
-      tcp_socket_->async_wait(asio::socket_base::wait_read, handler);
-    } else if (udp_socket_) {
-      udp_socket_->async_wait(asio::socket_base::wait_read, handler);
-    }
-  }
-  if (want_write) {
-    if (acceptor_) {
-      acceptor_->async_wait(asio::socket_base::wait_write, handler);
-    } else if (tcp_socket_) {
-      tcp_socket_->async_wait(asio::socket_base::wait_write, handler);
-    } else if (udp_socket_) {
-      udp_socket_->async_wait(asio::socket_base::wait_write, handler);
-    }
-  }
-
-  return 0;
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port,
@@ -1395,7 +1401,7 @@ bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port,
   pkt->src_ip = src_ip;
   pkt->src_port = src_port;
 
-  pkt->data_len = static_cast<uint16_t>(len);
+  pkt->data_len = (uint16_t)len;
   std::memcpy(pkt->data, buf, len);
 
   std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
@@ -1405,328 +1411,44 @@ bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port,
   return true;
 }
 
-X_STATUS XSocket::QueryName(bool peer, N_XSOCKADDR_IN* name) {
-  if (on_system_link_) {
-    const auto connected =
-        system_link_stream_ ? system_link_stream_->peer() : system_link_peer_;
-    const uint16_t port =
-        system_link_stream_ ? system_link_stream_->port() : bound_port_;
-    if (peer ? !connected : !port) {
-      // WSAENOTCONN without a connection, WSAEINVAL before the socket binds.
-      last_error_ = peer ? 10057 : 10022;
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    // getsockname reports 0.0.0.0 with the bound port.
-    const net::Endpoint endpoint = peer ? *connected : net::Endpoint{0, port};
-    name->sin_family = AF_INET;
-    name->sin_addr = endpoint.address;
-    name->sin_port = endpoint.port;
-    std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
-    return X_STATUS_SUCCESS;
+int XSocket::GetPeerName(XSOCKADDR_IN* name, socklen_t* name_len) {
+  sockaddr addr = name->to_host();
+
+  int ret = transport_->GetPeerName(&addr, name_len);
+  if (ret < 0) {
+    return X_SOCKET_ERROR;
   }
 
-  auto handle = native_handle();
-  if (handle == static_cast<uint64_t>(-1)) {
-    last_error_ = AsioErrorToWSAError(asio::error::not_socket);
-    return X_STATUS_INVALID_HANDLE;
-  }
-
-  sockaddr_in host_name = {};
-  socklen_t len = sizeof(host_name);
-  auto host_address = reinterpret_cast<sockaddr*>(&host_name);
-  int result = peer ? getpeername(static_cast<int>(handle), host_address, &len)
-                    : getsockname(static_cast<int>(handle), host_address, &len);
-  if (result == -1) {
-    last_error_ = HostSocketError();
-    return X_STATUS_UNSUCCESSFUL;
-  }
-
-  name->sin_family = host_name.sin_family;
-  name->sin_port = ntohs(host_name.sin_port);
-  name->sin_addr = ntohl(host_name.sin_addr.s_addr);
-  std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
-  return X_STATUS_SUCCESS;
+  name->to_guest(&addr);
+  return X_ERROR_SUCCESS;
 }
 
-X_STATUS XSocket::GetSockName(N_XSOCKADDR_IN* name) {
-  return QueryName(false, name);
+int XSocket::GetSockName(XSOCKADDR_IN* name, socklen_t* name_len) {
+  if (!bound_) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEINVAL);
+    return X_SOCKET_ERROR;
+  }
+
+  sockaddr addr = name->to_host();
+
+  int ret = transport_->GetSockName(&addr, name_len);
+  if (ret < 0) {
+    return X_SOCKET_ERROR;
+  }
+
+  name->to_guest(&addr);
+  return X_ERROR_SUCCESS;
 }
 
-X_STATUS XSocket::GetPeerName(N_XSOCKADDR_IN* name) {
-  return QueryName(true, name);
-}
+// The last error belongs to the calling thread, and is kept apart from the
+// host's so the host can't change it before it reaches the guest.
+namespace {
+thread_local uint32_t last_error = 0;
+}  // namespace
 
-bool XSocket::UsesSystemLink() const { return udp_socket_ && on_system_link_; }
+uint32_t XSocket::XWSAGetLastError() { return last_error; }
 
-X_STATUS XSocket::BindSystemLink(uint32_t address, uint16_t port) {
-  if (bound_) {
-    last_error_ = 10022;  // WSAEINVAL
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  auto link = xam::GetSystemLink(kernel_state_);
-  if (!link) {
-    last_error_ = net::kWsaNetworkDown;
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  const uint32_t own = xe::load_and_swap<uint32_t>(link->identity().data());
-  if (address && address != own) {
-    last_error_ = 10049;  // WSAEADDRNOTAVAIL
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  if (system_link_stream_) {
-    if (const uint32_t error = system_link_stream_->Bind(port)) {
-      last_error_ = error;
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    bound_port_ = system_link_stream_->port();
-    bound_ = true;
-    return X_STATUS_SUCCESS;
-  }
-  uint32_t error = 0;
-  auto bound = link->Bind(port, proto_ == Protocol::X_IPPROTO_VDP, error);
-  if (!bound) {
-    last_error_ = error;
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  system_link_port_ = std::move(bound);
-  overlapped_receives_ =
-      std::make_shared<OverlappedReceives>(system_link_port_.get());
-  bound_port_ = system_link_port_->port();
-  bound_ = true;
-  std::lock_guard<std::mutex> lock(select_mutex_);
-  ArmSystemLinkReady();
-  return X_STATUS_SUCCESS;
-}
-
-// What RunCooperatively makes of a System Link error so it retries what is
-// still under way.
-static asio::error_code RetryCode(uint32_t error) {
-  switch (error) {
-    case 0:
-      return {};
-    case net::kWsaWouldBlock:
-      return asio::error::would_block;
-    case net::kWsaAlready:
-      return asio::error::already_started;
-    case net::kWsaIsConnected:
-      return asio::error::already_connected;
-    default:
-      return asio::error::fault;
-  }
-}
-
-// The error to report once RunCooperatively ends with |ec|, which is
-// timed_out past SO_RCVTIMEO or SO_SNDTIMEO.
-static uint32_t SystemLinkError(const asio::error_code& ec, uint32_t error) {
-  return ec == asio::error::timed_out ? net::kWsaTimedOut : error;
-}
-
-int XSocket::SystemLinkReceive(uint8_t* buf, uint32_t buf_len, uint32_t flags,
-                               N_XSOCKADDR_IN* from, uint32_t* from_len) {
-  if (!system_link()) {
-    last_error_ = 10022;  // WSAEINVAL
-    return -1;
-  }
-  constexpr uint32_t kMsgPeek = 2;
-  const bool peek = (flags & kMsgPeek) != 0;
-  std::optional<net::Endpoint> source;
-  uint32_t error = 0;
-  int received = -1;
-  asio::error_code ec;
-  RunCooperatively(ec, RetryMode::kReceive, [&]() {
-    const uint32_t wait_ms = SystemLinkWait(RetryMode::kReceive);
-    if (system_link_stream_) {
-      received =
-          system_link_stream_->Receive({buf, buf_len}, peek, wait_ms, error);
-      source = system_link_stream_->peer();
-    } else if (receive_shutdown_) {
-      received = -1;
-      error = net::kWsaShutdown;
-    } else {
-      net::Endpoint datagram;
-      received = system_link_port_->Receive({buf, buf_len}, peek, datagram,
-                                            wait_ms, error);
-      source = datagram;
-    }
-    ec = RetryCode(received >= 0 ? 0 : error);
-  });
-  if (ec) {
-    last_error_ = SystemLinkError(ec, error);
-    return -1;
-  }
-  if (from && source) {
-    from->sin_family = AF_INET;
-    from->sin_addr = source->address;
-    from->sin_port = source->port;
-    std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
-  }
-  if (from_len) {
-    *from_len = sizeof(N_XSOCKADDR_IN);
-  }
-  return received;
-}
-
-int XSocket::StreamSend(const uint8_t* buf, uint32_t buf_len) {
-  uint32_t sent = 0;
-  uint32_t error = 0;
-  asio::error_code ec;
-  RunCooperatively(ec, RetryMode::kSend, [&]() {
-    do {
-      const int written =
-          system_link_stream_->Send({buf + sent, buf_len - sent},
-                                    SystemLinkWait(RetryMode::kSend), error);
-      if (written < 0) {
-        ec = RetryCode(error);
-        return;
-      }
-      sent += uint32_t(written);
-      // A non-blocking send returns what fit.
-    } while (sent < buf_len && !guest_non_blocking_);
-    ec.clear();
-  });
-  if (ec) {
-    last_error_ = SystemLinkError(ec, error);
-    return -1;
-  }
-  return static_cast<int>(sent);
-}
-
-X_STATUS XSocket::StreamConnect(net::Endpoint destination) {
-  uint32_t error = 0;
-  asio::error_code ec;
-  RunCooperatively(ec, RetryMode::kConnect, [&]() {
-    error = system_link_stream_->Connect(destination,
-                                         SystemLinkWait(RetryMode::kConnect));
-    ec = RetryCode(error);
-  });
-  if (ec) {
-    last_error_ = SystemLinkError(ec, error);
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  bound_port_ = system_link_stream_->port();
-  bound_ = true;
-  return X_STATUS_SUCCESS;
-}
-
-object_ref<XSocket> XSocket::StreamAccept(N_XSOCKADDR* name, int* name_len) {
-  net::Endpoint peer;
-  std::unique_ptr<net::SystemLinkStream> accepted;
-  uint32_t error = 0;
-  asio::error_code ec;
-  RunCooperatively(ec, RetryMode::kAccept, [&]() {
-    accepted = system_link_stream_->Accept(
-        peer, SystemLinkWait(RetryMode::kAccept), error);
-    ec = RetryCode(accepted ? 0 : error);
-  });
-  if (!accepted) {
-    last_error_ = SystemLinkError(ec, error);
-    AcceptedName(name, name_len, std::nullopt);
-    return nullptr;
-  }
-  AcceptedName(name, name_len, peer);
-  auto socket =
-      object_ref<XSocket>(new XSocket(kernel_state_, std::move(accepted)));
-  socket->recv_timeout_ms_ = recv_timeout_ms_;
-  socket->send_timeout_ms_ = send_timeout_ms_;
-  socket->linger_abort_ = linger_abort_;
-  // An accepted socket starts in the listener's non-blocking mode and takes
-  // over its WSAEventSelect, which makes it non-blocking either way.
-  socket->guest_non_blocking_ = guest_non_blocking_;
-  std::lock_guard lock(select_mutex_);
-  if (selected_event_ && selected_event_flags_) {
-    std::lock_guard accepted_lock(socket->select_mutex_);
-    socket->guest_non_blocking_ = true;
-    socket->selected_event_ = selected_event_;
-    socket->selected_event_flags_ = selected_event_flags_;
-    socket->ArmSystemLinkReady();
-  }
-  return socket;
-}
-
-int XSocket::SystemLinkSend(const uint8_t* buf, uint32_t buf_len,
-                            const N_XSOCKADDR_IN* to) {
-  if (to) {
-    if (const uint32_t error = net::DatagramDestinationError(
-            {to->sin_addr, to->sin_port}, broadcast_socket_)) {
-      last_error_ = error;
-      return -1;
-    }
-  }
-  // Sending binds an unbound socket.
-  if (!system_link_port_ && BindSystemLink(0, 0) != X_STATUS_SUCCESS) {
-    return -1;
-  }
-  if (!to && !system_link_peer_) {
-    last_error_ = 10057;  // WSAENOTCONN
-    return -1;
-  }
-  const net::Endpoint destination =
-      to ? net::Endpoint{to->sin_addr, to->sin_port} : *system_link_peer_;
-  uint32_t error = 0;
-  const int sent = system_link_port_->Send(destination, {buf, buf_len}, error);
-  if (sent < 0) {
-    last_error_ = error;
-  }
-  return sent;
-}
-
-uint32_t XSocket::SystemLinkWait(RetryMode mode) const {
-  // RunCooperatively retries on a fiber so only a host thread waits here.
-  if (guest_non_blocking_ || CooperativeThread()) {
-    return 0;
-  }
-  // No socket timeout bounds a connect or accept.
-  const uint32_t timeout_ms = mode == RetryMode::kReceive ? recv_timeout_ms_
-                              : mode == RetryMode::kSend  ? send_timeout_ms_
-                                                          : 0;
-  return timeout_ms ? timeout_ms : net::SystemLinkPort::kWaitForever;
-}
-
-bool XSocket::SystemLinkReadable() const {
-  return system_link_stream_ ? system_link_stream_->Readable()
-                             : system_link_port_->Readable();
-}
-
-bool XSocket::SystemLinkWritable() const {
-  // A datagram socket can always send.
-  return !system_link_stream_ || system_link_stream_->Writable();
-}
-
-bool XSocket::SystemLinkFailed() const {
-  return system_link_stream_ && system_link_stream_->Failed();
-}
-
-void XSocket::ArmSystemLinkReady() {
-  auto event = selected_event_;
-  const uint32_t flags = event ? selected_event_flags_ : 0;
-  if (system_link_stream_) {
-    // The stream reports FD_* events itself.
-    std::function<void(uint32_t)> ready;
-    if (flags) {
-      ready = [event, flags](uint32_t events) {
-        if (events & flags) {
-          event->Set(0, false);
-        }
-      };
-    }
-    system_link_stream_->SetReadyCallback(std::move(ready));
-    return;
-  }
-  system_link_port_->SetReadyCallback(
-      [event, flags, receives = overlapped_receives_]() {
-        if (flags & kReadEvents) {
-          event->Set(0, false);
-        }
-        // Receiving here would call back into the System Link.
-        asio::post(GetIoContext(), [receives]() { receives->Complete(); });
-      });
-  // A datagram socket can always send.
-  if (flags & kWriteEvents) {
-    event->Set(0, false);
-  }
-}
-
-uint32_t XSocket::GetLastWSAError() const { return last_error_; }
+void XSocket::XWSASetLastError(uint32_t error) { last_error = error; }
 
 }  // namespace kernel
 }  // namespace xe

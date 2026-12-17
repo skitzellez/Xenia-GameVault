@@ -94,6 +94,11 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
     }
     return GetIO().Fonts->Fonts[1];
   }
+  ImmediateTexture* GetLoadingTileIcon() { return loading_tile_icon_.get(); }
+
+  // For PushFont(nullptr, size). style.FontSizeBase changes with each PushFont.
+  float GetFontSize() const { return font_size_; }
+  float GetTitleFontSize() const { return font_size_ + kTitleFontSizeIncrease; }
 
   bool HasOpenDialogs() const { return !dialogs_.empty(); }
   void LoadInputSystem(hid::InputSystem* input_system);
@@ -169,6 +174,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // detaching the presenter.
   std::unique_ptr<ImmediateTexture> font_texture_;
   std::unique_ptr<ImmediateTexture> locked_achievement_icon_;
+  std::unique_ptr<ImmediateTexture> loading_tile_icon_;
 
   std::vector<std::unique_ptr<ImmediateTexture>> notification_icon_textures_;
 

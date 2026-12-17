@@ -2,448 +2,1585 @@
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
  ******************************************************************************
- * Copyright 2026 Ben Vanik. All rights reserved.                             *
+ * Copyright 2026 Xenia Canary. All rights reserved.                          *
  * Released under the BSD license - see LICENSE in the root for more details. *
  ******************************************************************************
  */
 
-#include "xenia/kernel/xsession.h"
-
 #include <algorithm>
-#include <span>
+#include <ranges>
 
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
-#include "xenia/kernel/kernel_state.h"
-#include "xenia/kernel/xam/user_profile.h"
-#include "xenia/kernel/xam/user_tracker.h"
-#include "xenia/kernel/xam/xam_state.h"
-#include "xenia/kernel/xam/xam_system_link.h"
-#include "xenia/net/system_link.h"
+#include "xenia/emulator.h"
+#include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/xsession.h"
+#include "xenia/ui/imgui_host_notification.h"
+
+DECLARE_bool(upnp);
 
 namespace xe {
 namespace kernel {
 
-namespace {
-
-constexpr uint32_t kContextGameType = 0x800A;
-constexpr uint32_t kContextGameMode = 0x800B;
-constexpr uint32_t kGameTypeRanked = 0;
-
-// The join and invite flags, which XSessionModify may change.
-constexpr uint32_t kModifiableFlags =
-    SessionFlags::INVITES_DISABLED | SessionFlags::JOIN_VIA_PRESENCE_DISABLED |
-    SessionFlags::JOIN_IN_PROGRESS_DISABLED |
-    SessionFlags::JOIN_VIA_PRESENCE_FRIENDS_ONLY;
-
-constexpr uint32_t kMemberPrivateSlot = 1;
-
-struct XSESSION_LOCAL_DETAILS {
-  xe::be<uint32_t> user_index_host;
-  xe::be<uint32_t> game_type;
-  xe::be<uint32_t> game_mode;
-  xe::be<uint32_t> flags;
-  xe::be<uint32_t> max_public_slots;
-  xe::be<uint32_t> max_private_slots;
-  xe::be<uint32_t> available_public_slots;
-  xe::be<uint32_t> available_private_slots;
-  xe::be<uint32_t> actual_member_count;
-  xe::be<uint32_t> returned_member_count;
-  xe::be<uint32_t> state;
-  xe::be<uint32_t> padding;
-  xe::be<uint64_t> nonce;
-  XSESSION_INFO session_info;
-  net::KeyId arbitration_id;
-  xe::be<uint32_t> members_ptr;
-};
-static_assert_size(XSESSION_LOCAL_DETAILS, 0x80);
-
-struct XSESSION_MEMBER {
-  xe::be<uint64_t> online_xuid;
-  xe::be<uint32_t> user_index;
-  xe::be<uint32_t> flags;
-};
-static_assert_size(XSESSION_MEMBER, 0x10);
-
-}  // namespace
-
 XSession::XSession(KernelState* kernel_state)
-    : XObject(kernel_state, kObjectType) {}
+    : XObject(kernel_state, Type::Session) {
+  session_id_ = -1;
+  owner_xuid_ = 0;
+  local_details_.UserIndexHost = XUserIndexNone;
+  local_details_.GameType = X_CONTEXT_GAME_TYPE_STANDARD;
+}
 
 X_STATUS XSession::Initialize() {
-  // ObDereferenceObject finds the object by the handle CreateNative stashes.
-  if (!CreateNative(sizeof(X_DISPATCH_HEADER))) {
+  auto native_object = CreateNative(sizeof(X_KSESSION));
+  if (!native_object) {
     return X_STATUS_NO_MEMORY;
   }
+
+  auto guest_object = reinterpret_cast<X_KSESSION*>(native_object);
+  guest_object->handle = handle();
+  // Based on what is in XAM it seems like size of this object is only 4 bytes.
   return X_STATUS_SUCCESS;
 }
 
-object_ref<XSession> XSession::FromGuest(KernelState* kernel_state,
-                                         uint32_t guest_ptr) {
-  if (!guest_ptr) {
-    return nullptr;
+X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
+                                 uint8_t private_slots, uint32_t flags,
+                                 uint32_t session_info_ptr,
+                                 uint32_t nonce_ptr) {
+  if (IsCreated()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
   }
-  auto header =
-      kernel_state->memory()->TranslateVirtual<X_DISPATCH_HEADER*>(guest_ptr);
-  if (header->wait_list.flink_ptr != kXObjSignature) {
-    return nullptr;
-  }
-  auto session = kernel_state->object_table()->LookupObject<XSession>(
-      header->wait_list.blink_ptr);
-  // The handle may have been recycled for another object.
-  if (!session || session->guest_object() != guest_ptr) {
-    return nullptr;
-  }
-  return session;
-}
 
-// Game Vault save states (see xenia/gv_savestate.cc).
-bool XSession::Save(ByteStream* stream) {
-  std::lock_guard lock(mutex_);
-  for (const Member& member : members_) {
-    if (member.user_index == XUserIndexNone) {
-      return false;  // players on other consoles are in it: not ours to keep
+  const xam::UserProfile* user_profile =
+      kernel_state_->xam_state()->GetUserProfile(user_index);
+  if (!user_profile) {
+    return X_E_NOTFOUND;
+  }
+
+  owner_xuid_ = user_profile->xuid();
+
+  const auto user_tracker = kernel_state()->xam_state()->user_tracker();
+
+  // Mutually exclusive
+  if (flags & JOIN_VIA_PRESENCE_DISABLED &&
+      flags & JOIN_VIA_PRESENCE_FRIENDS_ONLY) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  // ARBITRATION requires stats and peer network flags to be set.
+  if (flags & ARBITRATION && !(flags & STATS || flags & PEER_NETWORK)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  // Session type is ranked but ARBITRATION flag isn't set
+  if (user_tracker->GetGameTypeValue(user_profile->xuid()) ==
+          X_CONTEXT_GAME_TYPE_RANKED &&
+      !(flags & ARBITRATION)) {
+    return X_ONLINE_E_SESSION_REQUIRES_ARBITRATION;
+  }
+
+  // Set early so utility functions can check flags
+  local_details_.Flags = flags;
+
+  // 58410889
+  // If a session requires online features but we're offline then we must fail.
+  // e.g. Trying to create a SINGLEPLAYER_WITH_STATS session while not connected
+  // to live.
+  if (RequiresLiveLogon(static_cast<SessionFlags>(flags)) &&
+      !user_profile->IsSignedInToLive()) {
+    return X_ONLINE_E_SESSION_NOT_LOGGED_ON;
+  }
+
+  // Check we have privileges to create sessions.
+  if (flags & PEER_NETWORK && IsXboxLiveSession()) {
+    bool is_granted = false;
+
+    const X_RESULT result = user_tracker->CheckUserPrivilege(
+        user_index, xam::XPRIVILEGE_MULTIPLAYER_SESSIONS, is_granted);
+
+    if (result != X_ERROR_SUCCESS || !is_granted) {
+      return X_ONLINE_E_SESSION_INSUFFICIENT_PRIVILEGES;
     }
   }
-  if (!SaveObject(stream)) {
-    return false;
+
+  // Hosting a system link session registers its key with XNet.
+  if (HasSessionFlag(static_cast<SessionFlags>(flags), HOST) &&
+      IsSystemlinkSession() && !xam::IsXNetInitialized()) {
+    return X_ONLINE_E_SESSION_REGISTER_KEY_FAILED;
   }
-  stream->Write<uint32_t>(registered_key_ ? 1 : 0);
-  stream->Write<uint32_t>(flags_);
-  stream->Write<uint32_t>(user_index_);
-  stream->Write<uint32_t>(max_public_slots_);
-  stream->Write<uint32_t>(max_private_slots_);
-  stream->Write<uint32_t>(game_type_);
-  stream->Write<uint32_t>(game_mode_);
-  stream->Write<uint32_t>(uint32_t(state_));
-  stream->Write<uint64_t>(nonce_);
-  stream->Write(&info_, sizeof(info_));
-  stream->Write<uint32_t>(uint32_t(members_.size()));
-  for (const Member& member : members_) {
-    stream->Write<uint64_t>(member.xuid);
-    stream->Write<uint32_t>(member.user_index);
-    stream->Write<uint32_t>(member.private_slot ? 1 : 0);
+
+  user_tracker->AddDefaultProperties();
+
+  XSESSION_INFO* SessionInfo_ptr =
+      kernel_state_->memory()->TranslateVirtual<XSESSION_INFO*>(
+          session_info_ptr);
+
+  GenerateIdentityExchangeKey(&SessionInfo_ptr->keyExchangeKey);
+  PrintSessionType((SessionFlags)flags);
+
+  xe::be<uint64_t>* Nonce_ptr =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint64_t>*>(nonce_ptr);
+
+  // CSGO only uses STATS flag to create a session to POST stats pre round.
+  // Minecraft and Portal 2 use flags HOST + STATS.
+  //
+  // Hexic creates a session with SINGLEPLAYER_WITH_STATS (without HOST bit)
+  // with contexts
+  //
+  // Create presence sessions?
+  // - Create when joining a session
+  // - Explicitly create a presence session (Frogger & TRON without HOST bit)
+  // Based on Presence flag set?
+
+  // 584107FB expects offline session creation by specifying 0 (a session
+  // without Xbox Live features) to succeed while offline for local multiplayer.
+  //
+  // 58410889 expects SINGLEPLAYER_WITH_STATS session creation failure while
+  // offline.
+
+  if (flags == STATS) {
+    CreateStatsSession(SessionInfo_ptr, Nonce_ptr, user_index, public_slots,
+                       private_slots, flags);
+  } else if (HasSessionFlag((SessionFlags)flags, HOST) ||
+             flags == SINGLEPLAYER_WITH_STATS || IsOfflineSession()) {
+    CreateHostSession(SessionInfo_ptr, Nonce_ptr, user_index, public_slots,
+                      private_slots, flags);
+  } else {
+    JoinExistingSession(SessionInfo_ptr);
   }
-  return true;
+
+  local_details_.GameType =
+      user_tracker->GetGameTypeValue(user_profile->xuid());
+  local_details_.GameMode =
+      user_tracker->GetGameModeValue(user_profile->xuid());
+  local_details_.MaxPublicSlots = public_slots;
+  local_details_.MaxPrivateSlots = private_slots;
+  local_details_.AvailablePublicSlots = public_slots;
+  local_details_.AvailablePrivateSlots = private_slots;
+  local_details_.ActualMemberCount = 0;
+  local_details_.ReturnedMemberCount = 0;
+  local_details_.eState = XSESSION_STATE::LOBBY;
+  local_details_.sessionInfo = *SessionInfo_ptr;
+  local_details_.xnkidArbitration = XNKID{};
+  local_details_.SessionMembers_ptr = 0;
+
+  state_ |= STATE_FLAGS_CREATED;
+
+  user_tracker->AddOwnedSession(user_profile->xuid(), handle());
+
+  return X_ERROR_SUCCESS;
 }
 
-void XSession::GvReadFields(ByteStream* stream) {
-  const bool had_key = stream->Read<uint32_t>() != 0;
-  std::unique_lock lock(mutex_);
-  flags_ = stream->Read<uint32_t>();
-  user_index_ = stream->Read<uint32_t>();
-  max_public_slots_ = stream->Read<uint32_t>();
-  max_private_slots_ = stream->Read<uint32_t>();
-  game_type_ = stream->Read<uint32_t>();
-  game_mode_ = stream->Read<uint32_t>();
-  state_ = State(stream->Read<uint32_t>());
-  nonce_ = stream->Read<uint64_t>();
-  stream->Read(&info_, sizeof(info_));
-  const uint32_t count = std::min<uint32_t>(stream->Read<uint32_t>(), 64);
-  members_.clear();
-  for (uint32_t i = 0; i < count; ++i) {
-    Member member;
-    member.xuid = stream->Read<uint64_t>();
-    member.user_index = stream->Read<uint32_t>();
-    member.private_slot = stream->Read<uint32_t>() != 0;
-    members_.push_back(member);
+X_RESULT XSession::CreateHostSession(XSESSION_INFO* session_info,
+                                     xe::be<uint64_t>* nonce_ptr,
+                                     uint8_t user_index, uint8_t public_slots,
+                                     uint8_t private_slots, uint32_t flags) {
+  state_ |= STATE_FLAGS_HOST;
+
+  if (HasSessionFlag(static_cast<SessionFlags>(flags), HOST)) {
+    local_details_.UserIndexHost = user_index;
+
+    std::random_device rd;
+    std::uniform_int_distribution<uint64_t> dist(0, -1);
+    *nonce_ptr = dist(rd);
+    local_details_.Nonce = *nonce_ptr;
   }
-  // A session open to the network has its key known to System Link again (as Create does).
-  if (had_key && !registered_key_ && (flags_ & SessionFlags::PEER_NETWORK)) {
-    const XSESSION_INFO info = info_;
-    lock.unlock();
-    if (auto link = xam::GetSystemLink(kernel_state_)) {
-      const uint32_t error = link->RegisterKey(info.session_id, info.key_exchange_key);
-      if (!error || error == net::kWsaAlready) {
-        lock.lock();
-        system_link_ = link;
-        registered_key_ = info.session_id;
+
+  if (!cvars::upnp) {
+    XELOGI("Hosting while UPnP is disabled!");
+  }
+
+  XGI_SESSION_CREATE session_data = {};
+  session_data.user_index = user_index;
+  session_data.num_slots_public = public_slots;
+  session_data.num_slots_private = private_slots;
+  session_data.flags = flags;
+
+  const uint64_t systemlink_id =
+      kernel_state()->GetXboxLiveAPI()->GetSystemlinkID();
+
+  if (IsOfflineSession()) {
+    XELOGI("Creating an offline session");
+
+    // what session ID mask should be used here?
+    session_id_ = GenerateSessionId(XNKID_SYSTEM_LINK);
+
+  } else if (IsSystemlinkSession()) {
+    XELOGI("Creating systemlink session");
+
+    // If XNetRegisterKey did not register key then we must register it here
+    if (systemlink_id) {
+      session_id_ = systemlink_id;
+    } else {
+      session_id_ = GenerateSessionId(XNKID_SYSTEM_LINK);
+      kernel_state()->GetXboxLiveAPI()->SetSystemlinkID(session_id_);
+    }
+  } else if (IsXboxLiveSession()) {
+    XELOGI("Creating xbox live session");
+    session_id_ = GenerateSessionId(XNKID_ONLINE_PEER);
+
+    NotifySessionCreationWarning(user_index);
+
+    kernel_state()->GetXboxLiveAPI()->XSessionCreate(session_id_,
+                                                     &session_data);
+  } else {
+    assert_always();
+  }
+
+  XELOGI("Created session {:016X}", session_id_);
+
+  IsValidXNKID(session_id_);
+
+  Uint64toXNKID(session_id_, &session_info->sessionID);
+  XLiveAPI::IpGetConsoleXnAddr(&session_info->hostAddress);
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::CreateStatsSession(XSESSION_INFO* session_info,
+                                      xe::be<uint64_t>* nonce_ptr,
+                                      uint8_t user_index, uint8_t public_slots,
+                                      uint8_t private_slots, uint32_t flags) {
+  return CreateHostSession(session_info, nonce_ptr, user_index, public_slots,
+                           private_slots, flags);
+}
+
+X_RESULT XSession::JoinExistingSession(XSESSION_INFO* session_info) {
+  session_id_ = XNKIDtoUint64(&session_info->sessionID);
+  XELOGI("Joining session {:016X}", session_id_);
+
+  IsValidXNKID(session_id_);
+
+  if (kernel::IsSystemlink(session_id_)) {
+    XELOGI("Joining systemlink session");
+    return X_ERROR_SUCCESS;
+  } else if (kernel::IsOnlinePeer(session_id_)) {
+    XELOGI("Joining xbox live session");
+  } else {
+    XELOGI("Joining unknown session type!");
+    assert_always();
+  }
+
+  const auto session =
+      kernel_state()->GetXboxLiveAPI()->XSessionGet(session_id_);
+
+  // Begin XNetRegisterKey?
+
+  if (!session.HostAddress().empty()) {
+    XLiveAPI::GetXnAddrFromSessionObject(session, &session_info->hostAddress);
+  }
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::DeleteSession(XGI_SESSION_STATE* state) {
+  // Begin XNetUnregisterKey?
+
+  if (!IsCreated()) {
+    return X_E_INVALIDARG;
+  }
+
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  state_ |= STATE_FLAGS_DELETED;
+
+  if (IsHost() && IsXboxLiveSession()) {
+    kernel_state()->GetXboxLiveAPI()->DeleteSession(session_id_);
+  }
+
+  kernel_state()->xam_state()->user_tracker()->RemoveOwnedSession(
+      GetOwnerXUID(), handle());
+
+  session_id_ = -1;
+
+  // Multiple sessions cause issues
+  // XLiveAPI::systemlink_id = session_id_;
+
+  local_details_.eState = XSESSION_STATE::DELETED;
+  // local_details_.sessionInfo.sessionID = XNKID{};
+  return X_ERROR_SUCCESS;
+}
+
+// A member can be added by either local or remote, typically local members
+// are joined via local but are often joined via remote - they're equivalent.
+//
+// If there are no private slots available then the member will occupy a
+// public slot instead.
+//
+// TODO(Adrian):
+// Add player to recent player list.
+X_RESULT XSession::JoinSession(XGI_SESSION_MANAGE* data) {
+  const bool has_xuids = data->xuid_array_ptr != 0;
+  const bool has_indices = data->indices_array_ptr != 0;
+  if (!data->array_count || has_xuids == has_indices ||
+      (has_indices && data->array_count > XUserMaxUserCount)) {
+    return X_E_INVALIDARG;
+  }
+
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  // Joining a started session is only allowed when join in progress is.
+  if (IsJoinInProgressBlocked()) {
+    return X_ONLINE_E_SESSION_FULL;
+  }
+
+  const bool join_local = data->xuid_array_ptr == 0;
+
+  std::string join_type =
+      join_local ? "XGISessionJoinLocal" : "XGISessionJoinRemote";
+
+  XELOGI("{}({:08X}, {}, {:08X}, {:08X}, {:08X})", join_type,
+         data->obj_ptr.get(), data->array_count.get(),
+         data->xuid_array_ptr.get(), data->indices_array_ptr.get(),
+         data->private_slots_array_ptr.get());
+
+  std::unordered_map<uint64_t, bool> members{};
+
+  const auto xuid_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint64_t>*>(
+          data->xuid_array_ptr);
+
+  const auto indices_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint32_t>*>(
+          data->indices_array_ptr);
+
+  const auto private_slots_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint32_t>*>(
+          data->private_slots_array_ptr);
+
+  for (uint32_t i = 0; i < data->array_count; i++) {
+    XSESSION_MEMBER member = {};
+    bool is_local_member = join_local;
+
+    // Members are keyed by the XUID the title joined them with.
+    uint64_t member_xuid = 0;
+
+    if (join_local) {
+      const uint32_t user_index = static_cast<uint32_t>(indices_array[i]);
+
+      if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
+        return X_E_NOTFOUND;
+      }
+
+      const auto user_profile =
+          kernel_state()->xam_state()->GetUserProfile(user_index);
+      const xe::be<uint64_t> xuid_online = user_profile->GetLogonXUID();
+
+      assert_true(IsValidXUID(xuid_online));
+
+      if (local_members_.contains(xuid_online) ||
+          remote_members_.contains(xuid_online)) {
+        return X_ERROR_SUCCESS;
+      }
+
+      member_xuid = xuid_online;
+      // A profile that isn't signed in to Live has no online XUID.
+      member.OnlineXUID =
+          user_profile->IsSignedInToLive() ? xuid_online.get() : 0;
+      member.UserIndex = user_index;
+    } else {
+      // Remote XUIDs are title provided and may not be valid XUIDs.
+      // 4156091D in system link joins local players remotely with an XUID
+      // derived from their lowercase gamertag.
+
+      member_xuid = xuid_array[i];
+
+      uint8_t user_index =
+          kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(
+              member_xuid);
+
+      if (user_index == XUserIndexAny) {
+        user_index = XUserIndexNone;
+      }
+
+      is_local_member = user_index != XUserIndexNone;
+
+      // Offline XUIDs cannot join sessions that use Live features and guests
+      // cannot join ranked sessions.
+      constexpr uint32_t live_flags =
+          PRESENCE | STATS | MATCHMAKING | ARBITRATION;
+      const bool is_guest = IsGuestXUID(member_xuid);
+      if (!IsOnlineXUID(member_xuid) && !is_guest &&
+          local_details_.Flags & live_flags) {
+        return X_ONLINE_E_SESSION_JOIN_ILLEGAL;
+      }
+
+      if (is_guest && local_details_.GameType == X_CONTEXT_GAME_TYPE_RANKED) {
+        return X_ONLINE_E_SESSION_JOIN_ILLEGAL;
+      }
+
+      if (remote_members_.contains(member_xuid) ||
+          local_members_.contains(member_xuid)) {
+        return X_ERROR_SUCCESS;
+      }
+
+      if (is_local_member) {
+        member.OnlineXUID =
+            kernel_state()
+                ->xam_state()
+                ->GetUserProfile(static_cast<uint32_t>(user_index))
+                ->GetLogonXUID();
+      } else if (IsOnlineXUID(member_xuid) || IsGuestXUID(member_xuid)) {
+        member.OnlineXUID = member_xuid;
+      }
+
+      member.UserIndex = user_index;
+    }
+
+    const bool is_private = private_slots_array[i];
+
+    if (is_private && local_details_.AvailablePrivateSlots > 0) {
+      member.SetPrivate();
+
+      local_details_.AvailablePrivateSlots =
+          std::max<int32_t>(0, local_details_.AvailablePrivateSlots - 1);
+    } else {
+      local_details_.AvailablePublicSlots =
+          std::max<int32_t>(0, local_details_.AvailablePublicSlots - 1);
+    }
+
+    XELOGI("XUID: {:016X} - Occupying {} slot", member_xuid,
+           member.IsPrivate() ? "private" : "public");
+
+    members[member_xuid] = member.IsPrivate();
+
+    if (is_local_member) {
+      local_members_.emplace(member_xuid, member);
+    } else {
+      remote_members_.emplace(member_xuid, member);
+    }
+  }
+
+  local_details_.ActualMemberCount = GetMembersCount();
+  local_details_.ReturnedMemberCount = GetMembersCount();
+
+  // 55530816 fails the join if it is still pending on its next network tick.
+  const uint64_t session_id = session_id_;
+  const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+  if (!members.empty() && IsHost() && IsXboxLiveSession()) {
+    kernel_state()->Dispatch([xbox_live_api, session_id, members]() {
+      xbox_live_api->SessionJoinRemote(session_id, members);
+    });
+  } else if (!members.empty() && !IsOfflineSession()) {
+    // To improve XNetInAddrToXnAddr stability each members session id
+    // must match host. This is a workaround and should be fixed properly.
+    //
+    // 545107D1 will fail to join sessions if session id doesn't match.
+
+    const auto keys = std::views::keys(members);
+    std::set<uint64_t> xuids{keys.begin(), keys.end()};
+
+    kernel_state()->Dispatch([xbox_live_api, session_id, xuids]() {
+      xbox_live_api->SessionPreJoin(session_id, xuids);
+    });
+  }
+
+  // XamUserAddRecentPlayer -> XPresenceSubscribe
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::LeaveSession(XGI_SESSION_MANAGE* data) {
+  const bool has_xuids = data->xuid_array_ptr != 0;
+  const bool has_indices = data->indices_array_ptr != 0;
+  if (!data->array_count || has_xuids == has_indices ||
+      (has_indices && data->array_count > XUserMaxUserCount)) {
+    return X_E_INVALIDARG;
+  }
+
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  const bool leave_local = data->xuid_array_ptr == 0;
+
+  std::string leave_type =
+      leave_local ? "XGISessionLeaveLocal" : "XGISessionLeaveRemote";
+
+  XELOGI("{}({:08X}, {}, {:08X}, {:08X})", leave_type, data->obj_ptr.get(),
+         data->array_count.get(), data->xuid_array_ptr.get(),
+         data->indices_array_ptr.get());
+
+  // Server already knows slots types from joining so we only need to send
+  // xuids.
+  std::vector<xe::be<uint64_t>> xuids{};
+
+  auto xuid_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint64_t>*>(
+          data->xuid_array_ptr);
+
+  auto indices_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint32_t>*>(
+          data->indices_array_ptr);
+
+  bool is_arbitrated = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), ARBITRATION);
+
+  const auto profile_manager = kernel_state()->xam_state()->profile_manager();
+
+  for (uint32_t i = 0; i < data->array_count; i++) {
+    XSESSION_MEMBER* member = nullptr;
+    bool is_local_member = leave_local;
+    uint64_t member_xuid = 0;
+
+    if (leave_local) {
+      const uint32_t user_index = static_cast<uint32_t>(indices_array[i]);
+
+      if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
+        return X_ONLINE_E_SESSION_NOT_LOGGED_ON;
+      }
+
+      const auto user_profile =
+          kernel_state()->xam_state()->GetUserProfile(user_index);
+      member_xuid = user_profile->GetLogonXUID();
+
+      assert_true(IsValidXUID(member_xuid));
+
+      if (!local_members_.contains(member_xuid)) {
+        return X_ERROR_SUCCESS;
+      }
+
+      member = &local_members_[member_xuid];
+    } else {
+      // XUID may be title derived, see JoinSession.
+      member_xuid = xuid_array[i];
+
+      if (local_members_.contains(member_xuid)) {
+        is_local_member = true;
+        member = &local_members_[member_xuid];
+      } else if (remote_members_.contains(member_xuid)) {
+        member = &remote_members_[member_xuid];
       } else {
-        XELOGW("Game Vault: load state: System Link refused the session key, error {}", error);
+        return X_ERROR_SUCCESS;
+      }
+    }
+
+    if (member->IsPrivate()) {
+      // Removing a private member but all members are removed
+      assert_false(local_details_.AvailablePrivateSlots ==
+                   local_details_.MaxPrivateSlots);
+
+      local_details_.AvailablePrivateSlots =
+          std::min<int32_t>(local_details_.MaxPrivateSlots,
+                            local_details_.AvailablePrivateSlots + 1);
+    } else {
+      // Removing a public member but all members are removed
+      assert_false(local_details_.AvailablePublicSlots ==
+                   local_details_.MaxPublicSlots);
+
+      local_details_.AvailablePublicSlots =
+          std::min<int32_t>(local_details_.MaxPublicSlots,
+                            local_details_.AvailablePublicSlots + 1);
+    }
+
+    // Keep arbitrated session members for stats reporting
+    if (is_arbitrated) {
+      member->SetZombie();
+    }
+
+    if (!member->IsZombie()) {
+      bool removed = false;
+
+      XELOGI("XUID: {:016X} - Leaving {} slot", member_xuid,
+             member->IsPrivate() ? "private" : "public");
+
+      if (is_local_member) {
+        removed = local_members_.erase(member_xuid);
+      } else {
+        removed = remote_members_.erase(member_xuid);
+      }
+
+      assert_true(removed);
+
+      if (removed) {
+        xuids.push_back(member_xuid);
       }
     }
   }
-}
 
-object_ref<XSession> XSession::GvRestore(KernelState* kernel_state,
-                                         ByteStream* stream) {
-  auto session = new XSession(nullptr);  // (no new handle: it takes its old ones)
-  session->kernel_state_ = kernel_state;
-  if (!session->RestoreObject(stream)) {
-    return nullptr;
+  local_details_.ActualMemberCount = GetMembersCount();
+  local_details_.ReturnedMemberCount = GetMembersCount();
+
+  if (!xuids.empty() && IsHost() && IsXboxLiveSession()) {
+    const uint64_t session_id = session_id_;
+    const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+    kernel_state()->Dispatch([xbox_live_api, session_id, xuids]() {
+      xbox_live_api->SessionLeaveRemote(session_id, xuids);
+    });
   }
-  session->GvReadFields(stream);
-  return object_ref<XSession>(session);
+
+  return X_ERROR_SUCCESS;
 }
 
-void XSession::GvApply(ByteStream* stream) {
-  // Past what SaveObject wrote: three words, then the handles.
-  stream->Read<uint32_t>();
-  stream->Read<uint32_t>();
-  stream->Read<uint32_t>();
-  const uint32_t handles = stream->Read<uint32_t>();
-  for (uint32_t i = 0; i < handles && i < 4096; ++i) {
-    stream->Read<uint32_t>();
+X_RESULT XSession::ModifySession(XGI_SESSION_MODIFY* data) {
+  XELOGI("Modifying session {:016X}", session_id_);
+
+  const uint32_t flags = data->flags;
+  const uint32_t old_flags = local_details_.Flags;
+
+  constexpr uint32_t modifiers_mask =
+      INVITES_DISABLED | JOIN_VIA_PRESENCE_DISABLED |
+      JOIN_IN_PROGRESS_DISABLED | JOIN_VIA_PRESENCE_FRIENDS_ONLY;
+
+  // Only the modifiers and arbitration can be changed.
+  if ((flags ^ old_flags) & ~(modifiers_mask | ARBITRATION)) {
+    return X_ONLINE_E_SESSION_INVALID_FLAGS;
   }
-  GvReadFields(stream);
+
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  X_RESULT result = X_ERROR_SUCCESS;
+  bool changed = false;
+
+  if (local_details_.GameType == X_CONTEXT_GAME_TYPE_RANKED) {
+    // Ranked sessions cannot change any flags.
+    if (flags != old_flags) {
+      result = X_ONLINE_E_SESSION_INVALID_FLAGS;
+    }
+  } else {
+    uint32_t changed_flags = flags ^ old_flags;
+
+    // Arbitration can only be changed in the lobby.
+    if (local_details_.eState.get() == XSESSION_STATE::LOBBY) {
+      changed_flags &= ~ARBITRATION;
+    }
+
+    if (changed_flags & ~modifiers_mask) {
+      result = X_ONLINE_E_SESSION_INVALID_FLAGS;
+    } else if (flags != old_flags) {
+      local_details_.Flags = flags;
+      changed = true;
+    }
+  }
+
+  if (XSUCCEEDED(result)) {
+    const uint32_t used_private_slots =
+        std::max<int32_t>(0, local_details_.MaxPrivateSlots -
+                                 local_details_.AvailablePrivateSlots);
+    const uint32_t used_public_slots = std::max<int32_t>(
+        0, local_details_.MaxPublicSlots - local_details_.AvailablePublicSlots);
+
+    // Flags stay modified when the slots are rejected.
+    if (data->maxPrivateSlots < used_private_slots ||
+        data->maxPublicSlots < used_public_slots) {
+      result = X_ONLINE_E_SESSION_FULL;
+    } else if (local_details_.MaxPrivateSlots != data->maxPrivateSlots ||
+               local_details_.MaxPublicSlots != data->maxPublicSlots) {
+      local_details_.MaxPrivateSlots = data->maxPrivateSlots;
+      local_details_.MaxPublicSlots = data->maxPublicSlots;
+
+      local_details_.AvailablePrivateSlots =
+          data->maxPrivateSlots - used_private_slots;
+      local_details_.AvailablePublicSlots =
+          data->maxPublicSlots - used_public_slots;
+
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return result;
+  }
+
+  PrintSessionType(static_cast<SessionFlags>(local_details_.Flags.get()));
+  PrintSessionDetails();
+
+  if (IsHost() && IsXboxLiveSession()) {
+    XGI_SESSION_MODIFY modify = *data;
+    modify.flags = local_details_.Flags;
+    modify.maxPrivateSlots = local_details_.MaxPrivateSlots;
+    modify.maxPublicSlots = local_details_.MaxPublicSlots;
+
+    const uint64_t session_id = session_id_;
+    const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+    kernel_state()->Dispatch([xbox_live_api, session_id, modify]() {
+      xbox_live_api->SessionModify(session_id, modify);
+    });
+  }
+
+  return result;
 }
 
-X_RESULT XSession::Create(uint32_t flags, uint32_t user_index,
-                          uint32_t max_public_slots, uint32_t max_private_slots,
-                          uint32_t session_info_ptr, uint32_t nonce_ptr) {
-  {
-    std::lock_guard lock(mutex_);
-    flags_ = flags;
-    user_index_ = user_index;
-    max_public_slots_ = max_public_slots;
-    max_private_slots_ = max_private_slots;
-    game_type_ = CreatorContext(kContextGameType);
-    if (flags & SessionFlags::HOST) {
-      net::Random(
-          std::span(reinterpret_cast<uint8_t*>(&nonce_), sizeof(nonce_)));
-      if (nonce_ptr) {
-        xe::store_and_swap<uint64_t>(memory()->TranslateVirtual(nonce_ptr),
-                                     nonce_);
+X_RESULT XSession::GetSessionDetails(XGI_SESSION_DETAILS* data) {
+  // 4E4D085C checks ReturnedMemberCount when creating a session
+
+  if (!IsCreated()) {
+    return X_E_INVALIDARG;
+  }
+
+  if (!data->session_details_ptr || !data->details_buffer_size) {
+    return X_E_INVALIDARG;
+  }
+
+  XSESSION_LOCAL_DETAILS* local_details_ptr =
+      kernel_state_->memory()->TranslateVirtual<XSESSION_LOCAL_DETAILS*>(
+          data->session_details_ptr);
+
+  const uint32_t buffer_size =
+      *kernel_state_->memory()->TranslateVirtual<xe::be<uint32_t>*>(
+          data->details_buffer_size);
+
+  if (buffer_size < sizeof(XSESSION_LOCAL_DETAILS)) {
+    return X_E_INVALIDARG;
+  }
+
+  if (local_details_.eState.get() == XSESSION_STATE::LOBBY) {
+    UpdateGameMode();
+  }
+
+  *local_details_ptr = local_details_;
+
+  // Only matchmaking sessions that can still be joined report available slots.
+  if (!(local_details_.Flags & MATCHMAKING) || IsDeleted() ||
+      IsJoinInProgressBlocked()) {
+    local_details_ptr->AvailablePublicSlots = 0;
+    local_details_ptr->AvailablePrivateSlots = 0;
+  }
+
+  const uint32_t members_count =
+      (buffer_size - sizeof(XSESSION_LOCAL_DETAILS)) / sizeof(XSESSION_MEMBER);
+
+  XSESSION_MEMBER* members_ptr =
+      reinterpret_cast<XSESSION_MEMBER*>(local_details_ptr + 1);
+
+  local_details_ptr->SessionMembers_ptr =
+      kernel_state()->memory()->HostToGuestVirtual(
+          std::to_address(members_ptr));
+
+  std::vector<XSESSION_MEMBER> all_members = {};
+
+  std::ranges::transform(local_members_, std::back_inserter(all_members),
+                         &std::pair<const uint64_t, XSESSION_MEMBER>::second);
+
+  std::ranges::transform(remote_members_, std::back_inserter(all_members),
+                         &std::pair<const uint64_t, XSESSION_MEMBER>::second);
+
+  const auto members = all_members | std::views::take(std::min<size_t>(
+                                         members_count, all_members.size()));
+
+  uint32_t returned_members = 0;
+
+  for (const auto& member : members) {
+    members_ptr[returned_members] = member;
+    returned_members++;
+  }
+
+  local_details_ptr->ActualMemberCount =
+      static_cast<uint32_t>(all_members.size());
+  local_details_ptr->ReturnedMemberCount = returned_members;
+
+  PrintSessionDetails();
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::MigrateHost(XGI_SESSION_MIGRATE* data) {
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  auto SessionInfo_ptr =
+      kernel_state_->memory()->TranslateVirtual<XSESSION_INFO*>(
+          data->session_info_ptr);
+
+  const auto upnp = kernel_state()->emulator()->GetUPnP();
+
+  if (upnp && !upnp->IsActive()) {
+    XELOGI("Migrating without UPnP");
+    // return X_E_FAIL;
+  }
+
+  const auto result =
+      kernel_state()->GetXboxLiveAPI()->XSessionMigration(session_id_, data);
+
+  if (!result->SessionID_UInt()) {
+    XELOGI("Session Migration Failed");
+
+    // Returning X_E_FAIL will cause 5454082B to restart
+    return X_E_FAIL;
+  }
+
+  if (data->user_index == XUserIndexNone) {
+    XELOGI("Session migration we are not host.");
+  } else {
+    XELOGI("Session migration we are new host.");
+    state_ |= STATE_FLAGS_HOST;
+  }
+
+  memset(SessionInfo_ptr, 0, sizeof(XSESSION_INFO));
+
+  Uint64toXNKID(result->SessionID_UInt(), &SessionInfo_ptr->sessionID);
+  XLiveAPI::IpGetConsoleXnAddr(&SessionInfo_ptr->hostAddress);
+  GenerateIdentityExchangeKey(&SessionInfo_ptr->keyExchangeKey);
+
+  // Update session id to migrated session id
+  session_id_ = result->SessionID_UInt();
+
+  state_ |= STATE_FLAGS_MIGRATED;
+
+  local_details_.UserIndexHost = data->user_index;
+  local_details_.sessionInfo = *SessionInfo_ptr;
+  local_details_.xnkidArbitration = local_details_.sessionInfo.sessionID;
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::RegisterArbitration(XGI_SESSION_ARBITRATION* data) {
+  if (local_details_.eState.get() != XSESSION_STATE::LOBBY &&
+      local_details_.eState.get() != XSESSION_STATE::REGISTRATION) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  XSESSION_REGISTRATION_RESULTS* results_ptr =
+      kernel_state_->memory()->TranslateVirtual<XSESSION_REGISTRATION_RESULTS*>(
+          data->results_ptr);
+
+  const auto result =
+      kernel_state()->GetXboxLiveAPI()->XSessionArbitration(session_id_);
+
+  const uint32_t registrants_ptr =
+      kernel_state_->memory()->SystemHeapAlloc(static_cast<uint32_t>(
+          sizeof(XSESSION_REGISTRANT) * result->Machines().size()));
+
+  results_ptr->registrants_count =
+      static_cast<uint32_t>(result->Machines().size());
+  results_ptr->registrants_ptr = registrants_ptr;
+
+  XSESSION_REGISTRANT* registrants =
+      kernel_state_->memory()->TranslateVirtual<XSESSION_REGISTRANT*>(
+          registrants_ptr);
+
+  for (uint32_t i = 0; i < result->Machines().size(); i++) {
+    registrants[i].trustworthiness = 1;
+
+    registrants[i].machine_id = result->Machines()[i].machine_id;
+    registrants[i].num_users = result->Machines()[i].player_count;
+
+    const uint32_t users_ptr = kernel_state_->memory()->SystemHeapAlloc(
+        sizeof(uint64_t) * registrants[i].num_users);
+
+    uint64_t* users_xuid_ptr =
+        kernel_state_->memory()->TranslateVirtual<uint64_t*>(users_ptr);
+
+    for (uint32_t j = 0; j < registrants[i].num_users; j++) {
+      users_xuid_ptr[j] = result->Machines()[i].xuids[j];
+    }
+
+    registrants[i].users_ptr = users_ptr;
+  }
+
+  Uint64toXNKID(session_id_, &local_details_.xnkidArbitration);
+
+  local_details_.eState = XSESSION_STATE::REGISTRATION;
+
+  // Assert?
+  // local_details_.Nonce = data->session_nonce;
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::ModifySkill(XGI_SESSION_MODIFYSKILL* data) {
+  const auto xuid_array =
+      kernel_state_->memory()->TranslateVirtual<xe::be<uint64_t>*>(
+          data->xuid_array_ptr);
+
+  const bool is_matchmaking_session = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), MATCHMAKING);
+
+  if (!is_matchmaking_session) {
+    return X_ONLINE_E_SESSION_INVALID_FLAGS;
+  }
+
+  if (local_details_.eState.get() == XSESSION_STATE::LOBBY) {
+    UpdateGameMode();
+  }
+
+  const uint32_t game_mode = local_details_.GameMode;
+  const uint32_t game_type = local_details_.GameType;
+  const uint32_t skill_view_id =
+      xam::GetSkillLeaderboardId(game_type, game_mode);
+
+  X_USER_STATS_SPEC spec = {};
+
+  spec.view_id = skill_view_id;
+  spec.num_column_ids = 2;
+  spec.column_ids[0] = X_STATS_COLUMN_SKILL_MU;
+  spec.column_ids[1] = X_STATS_COLUMN_SKILL_SIGMA;
+
+  // XUserReadStats(0, data->array_count, data->xuid_array_ptr, 1, spec,
+  //                results_size, results_ptr, nullptr);
+
+  // TODO: Calculate aggregate skill from skill leaderboard results
+
+  for (uint32_t i = 0; i < data->array_count; i++) {
+    const uint64_t xuid = xuid_array[i];
+
+    XELOGI("ModifySkill XUID: {:016X}", xuid);
+  }
+
+  return X_ERROR_SUCCESS;
+}
+
+bool XSession::ShouldReportStats() const {
+  const bool is_arbitrated = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), ARBITRATION);
+
+  // For now skip arbitration and only allow host to report ranked stats,
+  // otherwise aggregated columns would be reported by every peer.
+  return IsHost() || !is_arbitrated;
+}
+
+X_RESULT XSession::WriteStats(XGI_STATS_WRITE* data) {
+  if (!HasSessionFlag(static_cast<SessionFlags>((uint32_t)local_details_.Flags),
+                      STATS)) {
+    XELOGW("Session does not support stats.");
+    return X_ONLINE_E_SESSION_INVALID_FLAGS;
+  }
+
+  if (local_details_.eState.get() != XSESSION_STATE::INGAME) {
+    XELOGW("Writing stats outside of gameplay.");
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  if (!data->num_views) {
+    XELOGW("No leaderboard stats to write.");
+    return X_ERROR_SUCCESS;
+  }
+
+  const uint64_t xuid = data->xuid;
+
+  if (!data->xuid) {
+    // TODO: How does TrueSkill system overrides work?
+    //
+    // XPROPERTY_SESSION_SKILL_DRAW_PROBABILITY
+    // XPROPERTY_SESSION_SKILL_BETA
+    // XPROPERTY_SESSION_SKILL_TAU
+
+    XELOGI("{}: TrueSkill System Overrides", __func__);
+    assert_always();
+    return X_ERROR_SUCCESS;
+  }
+
+  const bool is_arbitrated_session = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), ARBITRATION);
+
+  const XSESSION_VIEW_PROPERTIES* views_properties_ptr =
+      kernel_state()->memory()->TranslateVirtual<XSESSION_VIEW_PROPERTIES*>(
+          data->views_ptr);
+
+  assert_false(data->num_views > X_STATS_MAX_VIEWS);
+
+  const uint32_t view_properties_count =
+      std::min<uint32_t>(data->num_views, X_STATS_MAX_VIEWS);
+
+  const std::vector<XSESSION_VIEW_PROPERTIES> views_properties(
+      views_properties_ptr, views_properties_ptr + view_properties_count);
+
+  for (const auto& view : views_properties) {
+    const uint32_t view_id = view.view_id;
+
+    const auto game_info_db = emulator()->game_info_database();
+
+    const auto spa_stats_view = game_info_db->GetStatsView(view_id);
+
+    // TrueSkill leaderboards are not defined in SPA?
+    // 41560834 includes invalid leaderboards?
+    if (!IsTrueSkillViewID(view_id) && !spa_stats_view.has_value()) {
+      XELOGI("{} invalid leaderboard view id {:08X}", __func__, view_id);
+      return X_ONLINE_E_STAT_INVALID_TITLE_OR_LEADERBOARD;
+    }
+
+    if (spa_stats_view.has_value()) {
+      const auto& stats_view = spa_stats_view.value();
+
+      // If session attempts to write arbitrated leaderboards from a
+      // non-arbitrated session, then XSessionWriteStats will fail.
+      if (stats_view.view.arbitrated && !is_arbitrated_session) {
+        XELOGI("{} requires session arbitration", __func__);
+        return X_ONLINE_E_SESSION_REQUIRES_ARBITRATION;
       }
     }
-  }
-  if (!session_info_ptr) {
-    return X_ERROR_SUCCESS;
-  }
 
-  auto info = memory()->TranslateVirtual<XSESSION_INFO*>(session_info_ptr);
-  const bool peer_network = flags & SessionFlags::PEER_NETWORK;
-  // Only a peer network session needs System Link.
-  auto link = peer_network ? xam::GetSystemLink(kernel_state_) : nullptr;
-  if (flags & SessionFlags::HOST) {
-    net::SystemLink::CreateKey(
-        info->session_id, info->key_exchange_key,
-        link ? link->cross_platform()
-             : xam::CrossPlatformSystemLink(kernel_state_));
-    info->host_address = link ? link->identity() : net::secure::Address{};
-  } else if (!peer_network) {
-    *info = {};
-  }
-  {
-    std::lock_guard lock(mutex_);
-    info_ = *info;
-  }
-  if (!link) {
-    return X_ERROR_SUCCESS;
-  }
-
-  // The title may have registered the key itself.
-  const uint32_t error =
-      link->RegisterKey(info->session_id, info->key_exchange_key);
-  if (error && error != net::kWsaAlready) {
-    XELOGW("XSession: System Link refused the session key, error {}", error);
-    return 0x8015520D;
-  }
-  system_link_ = link;
-  registered_key_ = info->session_id;
-  return X_ERROR_SUCCESS;
-}
-
-X_RESULT XSession::DeleteSession() {
-  {
-    std::lock_guard lock(mutex_);
-    state_ = kDeleted;
-  }
-  if (registered_key_) {
-    if (auto link = system_link_.lock()) {
-      link->UnregisterKey(*registered_key_);
+    // Only assume a leaderboard is arbitrated if it's skilled and not found
+    // in SPA.
+    if (IsRankedTrueSkillViewID(view_id) && !is_arbitrated_session &&
+        !spa_stats_view.has_value()) {
+      XELOGI("{} requires session arbitration", __func__);
+      return X_ONLINE_E_SESSION_REQUIRES_ARBITRATION;
     }
-    registered_key_.reset();
-  }
-  return X_ERROR_SUCCESS;
-}
 
-void XSession::Join(uint32_t count, uint32_t xuids_ptr,
-                    uint32_t user_indices_ptr, uint32_t private_slots_ptr) {
-  auto* xam = kernel_state_->xam_state();
-  std::lock_guard lock(mutex_);
-  for (uint32_t i = 0; i < count; ++i) {
-    Member member;
-    if (user_indices_ptr) {
-      const uint32_t user_index = xe::load_and_swap<uint32_t>(
-          memory()->TranslateVirtual(user_indices_ptr + i * 4));
-      const auto* profile = xam->GetUserProfile(user_index);
-      if (!profile) {
+    const xam::XUSER_PROPERTY* properties_ptr =
+        kernel_state()->memory()->TranslateVirtual<xam::XUSER_PROPERTY*>(
+            view.properties_ptr);
+
+    assert_false(view.properties_count > X_STATS_MAX_PROPERTIES_IN_VIEW);
+
+    const uint32_t properties_count = std::min<uint32_t>(
+        view.properties_count, X_STATS_MAX_PROPERTIES_IN_VIEW);
+
+    const std::vector<xam::XUSER_PROPERTY> properties(
+        properties_ptr, properties_ptr + properties_count);
+
+    auto& cached_properties = cached_stats_properties_[view_id][xuid];
+
+    for (const auto& property_info : properties) {
+      const uint32_t property_id = property_info.property_id;
+
+      const auto& stats_view_column =
+          game_info_db->GetStatsViewColumn(view_id, property_id);
+
+      // Trying to write column to leaderboard that doesn't contain this column.
+      if (!stats_view_column.has_value()) {
+        XELOGW("{}: View {:08X} does not contain property {:08X}", __func__,
+               view_id, property_id);
         continue;
       }
-      member.xuid = profile->GetLogonXUID();
-      member.user_index = user_index;
-    } else if (xuids_ptr) {
-      member.xuid = xe::load_and_swap<uint64_t>(
-          memory()->TranslateVirtual(xuids_ptr + i * 8));
-      member.user_index = XUserIndexNone;
-    } else {
-      return;
-    }
-    // A private slot request takes a public slot once none are left.
-    if (private_slots_ptr && UsedSlots().second < max_private_slots_) {
-      member.private_slot =
-          xe::load_and_swap<uint32_t>(
-              memory()->TranslateVirtual(private_slots_ptr + i * 4)) != 0;
-    }
-    if (std::ranges::none_of(members_, [&](const Member& joined) {
-          return joined.xuid == member.xuid;
-        })) {
-      members_.push_back(member);
-    }
-  }
-}
 
-void XSession::Leave(uint32_t count, uint32_t xuids_ptr,
-                     uint32_t user_indices_ptr) {
-  std::lock_guard lock(mutex_);
-  for (uint32_t i = 0; i < count; ++i) {
-    if (user_indices_ptr) {
-      const uint32_t user_index = xe::load_and_swap<uint32_t>(
-          memory()->TranslateVirtual(user_indices_ptr + i * 4));
-      std::erase_if(members_, [&](const Member& member) {
-        return member.user_index == user_index;
-      });
-    } else if (xuids_ptr) {
-      const uint64_t xuid = xe::load_and_swap<uint64_t>(
-          memory()->TranslateVirtual(xuids_ptr + i * 8));
-      std::erase_if(members_,
-                    [&](const Member& member) { return member.xuid == xuid; });
+      // XSessionWriteStats does not support WSTRING or BINARY.
+      if (xam::UserData::requires_additional_data(property_id)) {
+        XELOGW("{}: Unsupported property type for {:08X}", __func__,
+               property_id);
+        continue;
+      }
+
+      // 41560901 doesn't set property type therefore, derive it from the id.
+      const uint8_t* data_ptr =
+          reinterpret_cast<const uint8_t*>(&property_info.data.data);
+
+      const uint32_t property_data_size =
+          xam::UserData::get_valid_data_size(property_id, 0);
+
+      const xam::Property property(property_id, property_data_size,
+                                   const_cast<uint8_t*>(data_ptr));
+
+      // Only the last write to a property is kept, aggregation is performed
+      // by the backend once stats are flushed or the session ends.
+      cached_properties[property_id] = property;
     }
   }
-}
 
-void XSession::Start() {
-  std::lock_guard lock(mutex_);
-  if (state_ >= kInGame) {
-    return;
-  }
-  if (flags_ & SessionFlags::STATS) {
-    game_mode_ = CreatorContext(kContextGameMode);
-  }
-  state_ = kInGame;
-}
-
-void XSession::End() {
-  std::lock_guard lock(mutex_);
-  if (state_ == kInGame) {
-    state_ = kLobby;
-  }
-}
-
-X_RESULT XSession::Modify(uint32_t flags, uint32_t max_public_slots,
-                          uint32_t max_private_slots) {
-  std::lock_guard lock(mutex_);
-  uint32_t changed = flags ^ flags_;
-  if (changed & ~(kModifiableFlags | SessionFlags::ARBITRATION)) {
-    return 0x80155204;  // X_ONLINE_E_SESSION_INVALID_FLAGS
-  }
-  if (state_ == kDeleted) {
-    return 0x80155206;  // X_ONLINE_E_SESSION_WRONG_STATE
-  }
-  // Only an unranked session may change these, arbitration only in the lobby.
-  const bool ranked =
-      game_type_ == kGameTypeRanked && (flags_ & SessionFlags::ARBITRATION);
-  if (!ranked) {
-    changed &= ~kModifiableFlags;
-    if (state_ == kLobby) {
-      changed &= ~uint32_t(SessionFlags::ARBITRATION);
-    }
-  }
-  if (changed) {
-    return 0x80155204;  // X_ONLINE_E_SESSION_INVALID_FLAGS
-  }
-  flags_ = flags;
-
-  const auto [used_public, used_private] = UsedSlots();
-  if (max_public_slots < used_public || max_private_slots < used_private) {
-    return 0x80155202;  // X_ONLINE_E_SESSION_FULL
-  }
-  max_public_slots_ = max_public_slots;
-  max_private_slots_ = max_private_slots;
   return X_ERROR_SUCCESS;
 }
 
-X_RESULT XSession::GetDetails(uint32_t size_ptr, uint32_t details_ptr) {
-  if (!size_ptr || !details_ptr) {
-    return X_E_INVALIDARG;
-  }
-  const uint32_t size =
-      xe::load_and_swap<uint32_t>(memory()->TranslateVirtual(size_ptr));
-  if (size < sizeof(XSESSION_LOCAL_DETAILS)) {
-    return X_E_INVALIDARG;
+// Flush cached leaderboard stats to the backend
+X_RESULT XSession::FlushStats() {
+  // There are no stats to flush.
+  if (!HasSessionFlag(static_cast<SessionFlags>((uint32_t)local_details_.Flags),
+                      STATS)) {
+    XELOGW("Session does not support stats.");
+    return X_ERROR_SUCCESS;
   }
 
-  std::lock_guard lock(mutex_);
-  auto* details =
-      memory()->TranslateVirtual<XSESSION_LOCAL_DETAILS*>(details_ptr);
-  details->user_index_host =
-      flags_ & SessionFlags::HOST ? user_index_ : XUserIndexNone;
-  details->game_type = game_type_;
-  // The mode follows the creator's context while the session is in the lobby.
-  if (state_ == kLobby) {
-    game_mode_ = CreatorContext(kContextGameMode);
+  if (local_details_.eState.get() != XSESSION_STATE::INGAME) {
+    XELOGW("Flushing stats outside of gameplay.");
+    return X_ONLINE_E_SESSION_WRONG_STATE;
   }
-  details->game_mode = game_mode_;
-  details->flags = flags_;
-  details->max_public_slots = max_public_slots_;
-  details->max_private_slots = max_private_slots_;
 
-  // Only a matchmaking session open to joiners reports free slots.
-  uint32_t available_public = 0;
-  uint32_t available_private = 0;
-  const bool closed = (flags_ & (SessionFlags::JOIN_IN_PROGRESS_DISABLED |
-                                 SessionFlags::ARBITRATION)) &&
-                      state_ == kInGame;
-  if (!closed && (flags_ & SessionFlags::MATCHMAKING) && state_ != kDeleted) {
-    const auto [used_public, used_private] = UsedSlots();
-    available_public =
-        max_public_slots_ - std::min(used_public, max_public_slots_);
-    available_private =
-        max_private_slots_ - std::min(used_private, max_private_slots_);
+  if (!ShouldReportStats()) {
+    return X_ERROR_SUCCESS;
   }
-  details->available_public_slots = available_public;
-  details->available_private_slots = available_private;
-  details->state = state_;
-  details->nonce = nonce_;
-  details->session_info = info_;
-  details->arbitration_id = {};
 
-  // Members follow the details and those that don't fit are only counted.
-  const uint32_t members_ptr =
-      details_ptr + uint32_t(sizeof(XSESSION_LOCAL_DETAILS));
-  const uint32_t room = uint32_t((size - sizeof(XSESSION_LOCAL_DETAILS)) /
-                                 sizeof(XSESSION_MEMBER));
-  auto* members = memory()->TranslateVirtual<XSESSION_MEMBER*>(members_ptr);
-  uint32_t returned = 0;
-  for (const auto& member : members_) {
-    if (returned == room) {
-      break;
+  const bool is_arbitrated = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), ARBITRATION);
+
+  view_properties_unordered_map stats_to_flush = {};
+
+  for (const auto& [view_id, xuids] : cached_stats_properties_) {
+    // Skilled leaderboards are only reported once the session ends.
+    if (IsTrueSkillViewID(view_id)) {
+      continue;
     }
-    members[returned].online_xuid = member.xuid;
-    members[returned].user_index = member.user_index;
-    members[returned].flags = member.private_slot ? kMemberPrivateSlot : 0;
-    ++returned;
+
+    // Arbitrated leaderboards are only reported once the session ends.
+    if (is_arbitrated) {
+      const auto spa_stats_view =
+          emulator()->game_info_database()->GetStatsView(view_id);
+
+      if (spa_stats_view.has_value() && spa_stats_view->view.arbitrated) {
+        continue;
+      }
+    }
+
+    stats_to_flush[view_id] = xuids;
   }
-  details->actual_member_count = uint32_t(members_.size());
-  details->returned_member_count = returned;
-  details->members_ptr = members_ptr;
-  return X_E_SUCCESS;
+
+  const bool flushed = kernel_state()->GetXboxLiveAPI()->SessionFlushStats(
+      session_id_, stats_to_flush);
+
+  // If flush is successful then remove flushed stats
+  if (flushed) {
+    for (const auto& [view_id, xuids] : stats_to_flush) {
+      cached_stats_properties_.erase(view_id);
+    }
+  }
+
+  return X_ERROR_SUCCESS;
 }
 
-std::pair<uint32_t, uint32_t> XSession::UsedSlots() const {
-  const auto used_private = uint32_t(std::ranges::count_if(
-      members_, [](const Member& member) { return member.private_slot; }));
-  return {uint32_t(members_.size()) - used_private, used_private};
+X_RESULT XSession::StartSession(XGI_SESSION_STATE* state) {
+  const XSESSION_STATE session_state = local_details_.eState;
+
+  if (session_state != XSESSION_STATE::LOBBY &&
+      session_state != XSESSION_STATE::REGISTRATION) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
+  }
+
+  if (local_details_.Flags & STATS) {
+    UpdateGameMode();
+  }
+
+  // Arbitrated sessions must be registered before they can start.
+  if (HasSessionFlag(static_cast<SessionFlags>((uint32_t)local_details_.Flags),
+                     ARBITRATION) &&
+      session_state != XSESSION_STATE::REGISTRATION) {
+    return X_ONLINE_E_SESSION_NOT_REGISTERED;
+  }
+
+  const auto profile = kernel_state()->xam_state()->GetUserProfile(owner_xuid_);
+
+  if (!profile || (IsXboxLiveSession() && !profile->IsSignedInToLive())) {
+    return X_ONLINE_E_SESSION_NOT_LOGGED_ON;
+  }
+
+  local_details_.eState = XSESSION_STATE::INGAME;
+
+  return X_ERROR_SUCCESS;
 }
 
-uint32_t XSession::CreatorContext(uint32_t id) const {
-  auto* xam = kernel_state_->xam_state();
-  const auto* profile = xam->GetUserProfile(user_index_);
-  if (!profile) {
-    return 0;
+X_RESULT XSession::EndSession(XGI_SESSION_STATE* state) {
+  if (local_details_.eState.get() != XSESSION_STATE::INGAME) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
   }
-  return xam->user_tracker()->GetUserContext(profile->xuid(), id).value_or(0);
+
+  local_details_.eState = XSESSION_STATE::REPORTING;
+
+  const bool stats_enabled = HasSessionFlag(
+      static_cast<SessionFlags>((uint32_t)local_details_.Flags), STATS);
+
+  if (!ShouldReportStats()) {
+    cached_stats_properties_.clear();
+  } else if (stats_enabled) {
+    // Post the remaining cached stats
+    const bool flushed = kernel_state()->GetXboxLiveAPI()->SessionFlushStats(
+        session_id_, cached_stats_properties_);
+
+    if (flushed) {
+      cached_stats_properties_.clear();
+    }
+  }
+
+  // Reset the session to the lobby once reporting is done, so it can be started
+  // again.
+  local_details_.eState = XSESSION_STATE::LOBBY;
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::GetSessions(KernelState* kernel_state,
+                               XGI_SESSION_SEARCH* search_data,
+                               uint32_t num_users) {
+  const auto profile =
+      kernel_state->xam_state()->GetUserProfile(search_data->user_index);
+
+  if (!profile || !profile->IsSignedInToLive()) {
+    return X_ONLINE_E_SESSION_NOT_LOGGED_ON;
+  }
+
+  const auto sessions =
+      kernel_state->GetXboxLiveAPI()->SessionSearch(search_data, num_users);
+
+  const uint32_t session_count = std::min<int32_t>(
+      search_data->num_results, static_cast<uint32_t>(sessions.size()));
+
+  const uint32_t session_ids =
+      kernel_state->memory()->SystemHeapAlloc(session_count * sizeof(XNKID));
+
+  XNKID* session_ids_ptr =
+      kernel_state->memory()->TranslateVirtual<XNKID*>(session_ids);
+
+  for (uint32_t i = 0; i < session_count; i++) {
+    XNKID id = {};
+    Uint64toXNKID(sessions.at(i)->SessionID_UInt(), &id);
+
+    session_ids_ptr[i] = id;
+  }
+
+  GetSessionByIDs(kernel_state, session_ids_ptr, session_count,
+                  search_data->search_results_ptr,
+                  search_data->results_buffer_size);
+
+  SEARCH_RESULTS* search_results_ptr =
+      kernel_state->memory()->TranslateVirtual<SEARCH_RESULTS*>(
+          search_data->search_results_ptr);
+
+  for (uint32_t i = 0; i < session_count; i++) {
+    std::vector<xam::Property> returned_contexts;
+    std::vector<xam::Property> returned_properties;
+
+    const auto returns = kernel_state->GetXboxLiveAPI()->SessionPropertiesGet(
+        sessions.at(i)->SessionID_UInt(), search_data->proc_index);
+
+    for (const auto& property : returns) {
+      if (property.IsContext()) {
+        returned_contexts.push_back(property);
+      } else {
+        returned_properties.push_back(property);
+      }
+    }
+
+    XSESSION_SEARCHRESULT& search_results = search_results_ptr->results_ptr[i];
+
+    // Contexts
+
+    search_results.contexts_count =
+        static_cast<uint32_t>(returned_contexts.size());
+
+    const uint32_t context_ptr = kernel_state->memory()->SystemHeapAlloc(
+        sizeof(xam::XUSER_CONTEXT) * search_results.contexts_count);
+
+    xam::XUSER_CONTEXT* contexts =
+        kernel_state->memory()->TranslateVirtual<xam::XUSER_CONTEXT*>(
+            context_ptr);
+
+    for (uint32_t i = 0; const auto& context : returned_contexts) {
+      contexts[i].context_id = context.GetPropertyId().value;
+      contexts[i].value = context.get_data()->data.u32;
+      i++;
+    }
+
+    search_results.contexts_ptr = context_ptr;
+
+    // Properties
+
+    search_results.properties_count =
+        static_cast<uint32_t>(returned_properties.size());
+
+    const uint32_t properties_ptr = kernel_state->memory()->SystemHeapAlloc(
+        sizeof(xam::XUSER_PROPERTY) * search_results.properties_count);
+
+    xam::XUSER_PROPERTY* properties =
+        kernel_state->memory()->TranslateVirtual<xam::XUSER_PROPERTY*>(
+            properties_ptr);
+
+    for (uint32_t i = 0; const auto& property : returned_properties) {
+      if (property.requires_additional_data()) {
+        properties[i].data.data.unicode.ptr =
+            kernel_state->memory()->SystemHeapAlloc(
+                static_cast<uint32_t>(property.get_data()->data.unicode.size));
+      }
+
+      property.WriteToGuest(&properties[i]);
+      i++;
+    }
+
+    search_results.properties_ptr = properties_ptr;
+  }
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::GetWeightedSessions(
+    KernelState* kernel_state,
+    XGI_SESSION_SEARCH_WEIGHTED* weighted_search_data, uint32_t num_users) {
+  XGI_SESSION_SEARCH search_data = {};
+
+  search_data.proc_index = weighted_search_data->proc_index;
+  search_data.user_index = weighted_search_data->user_index;
+  search_data.num_results = weighted_search_data->num_results;
+  search_data.num_props = weighted_search_data->num_props;
+  search_data.num_ctx = weighted_search_data->num_ctx;
+  search_data.props_ptr =
+      weighted_search_data->non_weighted_search_properties_ptr;
+  search_data.ctx_ptr = weighted_search_data->non_weighted_search_contexts_ptr;
+  search_data.results_buffer_size = weighted_search_data->results_buffer_size;
+  search_data.search_results_ptr = weighted_search_data->search_results_ptr;
+
+  // TODO:
+  // weighted_search_data->weighted_search_contexts_ptr;
+  // weighted_search_data->weighted_search_properties_ptr;
+  // weighted_search_data->num_weighted_properties;
+  // weighted_search_data->num_weighted_contexts;
+
+  return GetSessions(kernel_state, &search_data, num_users);
+}
+
+X_RESULT XSession::GetSessionByID(KernelState* kernel_state,
+                                  XGI_SESSION_SEARCH_BYID* search_data) {
+  if (search_data->user_index < 0 ||
+      search_data->user_index >= XUserMaxUserCount) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  const uint32_t session_count = 1;
+
+  GetSessionByIDs(kernel_state, &search_data->session_id, session_count,
+                  search_data->search_results_ptr,
+                  search_data->results_buffer_size);
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::GetSessionByIDs(KernelState* kernel_state,
+                                   XGI_SESSION_SEARCH_BYIDS* search_data) {
+  if (search_data->user_index < 0 ||
+      search_data->user_index >= XUserMaxUserCount) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  if (search_data->num_session_ids == 0 ||
+      search_data->num_session_ids > 0x64) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  XNKID* session_ids_ptr = kernel_state->memory()->TranslateVirtual<XNKID*>(
+      search_data->session_ids_ptr);
+
+  GetSessionByIDs(kernel_state, session_ids_ptr, search_data->num_session_ids,
+                  search_data->search_results_ptr,
+                  search_data->results_buffer_size);
+
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::GetSessionByIDs(KernelState* kernel_state,
+                                   XNKID* session_ids_ptr,
+                                   uint32_t num_session_ids,
+                                   uint32_t search_results_ptr,
+                                   uint32_t results_buffer_size) {
+  SEARCH_RESULTS* search_results =
+      kernel_state->memory()->TranslateVirtual<SEARCH_RESULTS*>(
+          search_results_ptr);
+
+  std::memset(search_results, 0, results_buffer_size);
+
+  search_results->results_ptr =
+      reinterpret_cast<XSESSION_SEARCHRESULT*>(search_results + 1);
+
+  const uint32_t session_search_result_ptr =
+      kernel_state->memory()->HostToGuestVirtual(
+          std::to_address(search_results->results_ptr));
+
+  uint32_t result_index = 0;
+
+  for (uint32_t i = 0; i < num_session_ids; i++) {
+    const xe::be<uint64_t> session_id = XNKIDtoUint64(&session_ids_ptr[i]);
+
+    IsValidXNKID(session_id);
+
+    const auto session =
+        kernel_state->GetXboxLiveAPI()->XSessionGet(session_id);
+
+    // Skip setting contexts and properties in such case.
+    if (!session.HostAddress().empty()) {
+      FillSessionSearchResult(session,
+                              &search_results->results_ptr[result_index]);
+
+      result_index++;
+    }
+  }
+
+  search_results->header.search_results_count = result_index;
+  search_results->header.search_results_ptr = session_search_result_ptr;
+
+  return X_ERROR_SUCCESS;
+}
+
+void XSession::FillSessionSearchResult(const SessionObjectJSON session,
+                                       XSESSION_SEARCHRESULT* result) {
+  result->filled_private_slots = session.FilledPrivateSlotsCount();
+  result->filled_public_slots = session.FilledPublicSlotsCount();
+  result->open_private_slots = session.OpenPrivateSlotsCount();
+  result->open_public_slots = session.OpenPublicSlotsCount();
+
+  Uint64toXNKID(session.SessionID_UInt(), &result->info.sessionID);
+
+  XLiveAPI::GetXnAddrFromSessionObject(session, &result->info.hostAddress);
+
+  GenerateIdentityExchangeKey(&result->info.keyExchangeKey);
+}
+
+bool XSession::IsPresenceEnabled() const {
+  return local_details_.Flags & PRESENCE;
+}
+
+bool XSession::IsJoinViaPresenceEnabled() const {
+  return !(local_details_.Flags & JOIN_VIA_PRESENCE_DISABLED);
+}
+
+bool XSession::IsJoinViaPresenceFriendsOnly() const {
+  return local_details_.Flags & JOIN_VIA_PRESENCE_FRIENDS_ONLY;
+}
+
+bool XSession::IsJoinInProgressEnabled() const {
+  return !(local_details_.Flags & JOIN_IN_PROGRESS_DISABLED);
+}
+
+bool XSession::IsInvitesEnabled() const {
+  return !(local_details_.Flags & INVITES_DISABLED);
+}
+
+bool XSession::IsJoinInProgressBlocked() const {
+  return local_details_.eState.get() == XSESSION_STATE::INGAME &&
+         local_details_.Flags & (ARBITRATION | JOIN_IN_PROGRESS_DISABLED);
+}
+
+void XSession::UpdateGameMode() {
+  local_details_.GameMode =
+      kernel_state()->xam_state()->user_tracker()->GetGameModeValue(
+          owner_xuid_);
+}
+
+bool XSession::IsSessionStarted() const {
+  return static_cast<uint32_t>(local_details_.eState.get()) &
+         static_cast<uint32_t>(XSESSION_STATE::INGAME);
+}
+
+bool XSession::IsSessionEnded() const {
+  return static_cast<uint32_t>(local_details_.eState.get()) &
+         static_cast<uint32_t>(XSESSION_STATE::REPORTING);
+}
+
+void XSession::NotifySessionCreationWarning(uint32_t user_index) const {
+  const xam::UserProfile* user_profile =
+      kernel_state_->xam_state()->GetUserProfile(user_index);
+
+  if (user_profile) {
+    const uint8_t user_slot =
+        kernel_state_->xam_state()
+            ->profile_manager()
+            ->GetUserIndexAssignedToProfile(user_profile->xuid());
+
+    if (user_slot > 0) {
+      const auto profile =
+          kernel_state()->xam_state()->profile_manager()->GetProfile(
+              uint8_t(0));
+
+      std::string warning_msg =
+          "Currently only profile slot 1 is allowed to host Xbox Live "
+          "sessions!";
+
+      if (profile) {
+        warning_msg = fmt::format(
+            "Currently only profile slot 1 (signed in as {}) is allowed to "
+            "host Xbox Live sessions!",
+            profile->name());
+      }
+
+      new xe::ui::HostNotificationWindow(
+          kernel_state()->emulator()->imgui_drawer(),
+          "Session Creation Warning!", warning_msg, 0, 9);
+    }
+  }
+}
+
+void XSession::PrintSessionDetails() {
+  XELOGI(
+      "\n***************** PrintSessionDetails *****************\n"
+      "UserIndex: {}\n"
+      "GameType: {}\n"
+      "GameMode: {}\n"
+      "eState: {}\n"
+      "Nonce: {:016X}\n"
+      "Flags: {:08X}\n"
+      "MaxPrivateSlots: {}\n"
+      "MaxPublicSlots: {}\n"
+      "AvailablePrivateSlots: {}\n"
+      "AvailablePublicSlots: {}\n"
+      "ActualMemberCount: {}\n"
+      "ReturnedMemberCount: {}\n"
+      "xnkidArbitration: {:016X}\n",
+      local_details_.UserIndexHost.get(),
+      local_details_.GameType ? "Standard" : "Ranked",
+      local_details_.GameMode.get(),
+      static_cast<uint32_t>(local_details_.eState.get()),
+      local_details_.Nonce.get(), local_details_.Flags.get(),
+      local_details_.MaxPrivateSlots.get(), local_details_.MaxPublicSlots.get(),
+      local_details_.AvailablePrivateSlots.get(),
+      local_details_.AvailablePublicSlots.get(),
+      local_details_.ActualMemberCount.get(),
+      local_details_.ReturnedMemberCount.get(),
+      local_details_.xnkidArbitration.as_uintBE64());
+
+  uint32_t index = 0;
+
+  for (const auto& [xuid, mamber] : local_members_) {
+    XELOGI(
+        "\n***************** LOCAL MEMBER {} *****************\n"
+        "Online XUID: {:016X}\n"
+        "UserIndex: {}\n"
+        "Flags: {:08X}\n"
+        "IsPrivate: {}\n",
+        index++, mamber.OnlineXUID.get(), mamber.UserIndex.get(),
+        mamber.Flags.get(), mamber.IsPrivate() ? "True" : "False");
+  }
+
+  index = 0;
+
+  for (const auto& [xuid, mamber] : remote_members_) {
+    XELOGI(
+        "\n***************** REMOTE MEMBER {} *****************\n"
+        "XUID: {:016X}\n"
+        "Online XUID: {:016X}\n"
+        "UserIndex: {}\n"
+        "Flags: {:08X}\n"
+        "IsPrivate: {}\n",
+        index++, xuid, mamber.OnlineXUID.get(), mamber.UserIndex.get(),
+        mamber.Flags.get(), mamber.IsPrivate() ? "True" : "False");
+  }
+}
+
+void XSession::PrintSessionType(SessionFlags flags) {
+  std::string session_description = "";
+
+  if (!flags) {
+    XELOGI("Session Flags Empty!");
+    return;
+  }
+
+  const std::map<SessionFlags, std::string> basic = {
+      {HOST, "Host"},
+      {PRESENCE, "Presence"},
+      {STATS, "Stats"},
+      {MATCHMAKING, "Matchmaking"},
+      {ARBITRATION, "Arbitration"},
+      {PEER_NETWORK, "Peer Network"},
+      {SOCIAL_MATCHMAKING_ALLOWED, "Social Matchmaking"},
+      {INVITES_DISABLED, "No invites"},
+      {JOIN_VIA_PRESENCE_DISABLED, "Presence Join Disabled"},
+      {JOIN_IN_PROGRESS_DISABLED, "In-Progress Join Disabled"},
+      {JOIN_VIA_PRESENCE_FRIENDS_ONLY, "Friends Only"},
+      {UNKNOWN, "Unknown Flag 0x1000 (Arbitration Only Stats)"}};
+
+  const std::map<SessionFlags, std::string> extended = {
+      {SINGLEPLAYER_WITH_STATS, "Singleplayer with Stats"},
+      {LIVE_MULTIPLAYER_STANDARD, "LIVE: Multiplayer"},
+      {LIVE_MULTIPLAYER_RANKED, "LIVE: Multiplayer Ranked"},
+      {GROUP_LOBBY, "Group Lobby"},
+      {GROUP_GAME, "Group Game"}};
+
+  for (const auto& entry : basic) {
+    if (HasSessionFlag(flags, entry.first)) {
+      session_description.append(entry.second + ", ");
+    }
+  }
+
+  XELOGI("Session Description: {}", session_description);
+  session_description.clear();
+
+  for (const auto& entry : extended) {
+    if (HasSessionFlag(flags, entry.first)) {
+      session_description.append(entry.second + ", ");
+    }
+  }
+
+  XELOGI("Session Extended Description: {}", session_description);
 }
 
 }  // namespace kernel

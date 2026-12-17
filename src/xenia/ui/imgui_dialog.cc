@@ -45,15 +45,13 @@ bool ImGuiDialog::ShouldCloseFromGamepad() const {
 }
 
 void ImGuiDialog::Draw() {
-  // Draw UI.
-  if (!has_close_pending_) {
-    OnDraw(GetIO());
-  }
-
-  // Check to see if the UI closed itself and needs to be deleted.
+  // Delete on the frame after closing, so resources owned by the dialog, such
+  // as immediate textures, outlive the draw list of the last frame it drew.
   if (has_close_pending_) {
     Destroy();
   }
+
+  OnDraw(GetIO());
 }
 
 void ImGuiDialog::Destroy() {
