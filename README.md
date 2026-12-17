@@ -37,6 +37,8 @@
 | 📦 **Your add-ons** | Title updates and downloadable content next to your games are found and used. |
 | 🗂️ **Many game formats** | Disc images, Games on Demand and Xbox Live Arcade games, including `.zar` files. |
 | ⚙️ **Per-game settings** | Set up each 360 game from Game Vault. |
+| 🌐 **Online** | Xbox Live matches with other Xenia players on the Xenia Netplay server, switched on per game in Game Vault. |
+| 🔗 **System Link** | Home network, XLink Kai, or Link Play with other Game Vault players through Game Vault's relay. |
 
 ## 🚀 Getting started
 
@@ -119,6 +121,7 @@ Thank you for playing. 💙
 ## 📜 Credits and licence
 
 Based on **[Xenia Canary](https://github.com/xenia-canary/xenia-canary)** and its Xbox (UWP) port, BSD-3-Clause: see [LICENSE](LICENSE).
+Online (Xbox Live) comes from **[Xenia Netplay](https://github.com/AdrianCassar/xenia-canary)** by AdrianCassar and its public server; the faster CPU code from **[Xenia Edge](https://github.com/has207/xenia-edge)** by has207.
 Game Vault changes by **[Skitzelles](https://github.com/skitzellez)**.
 
 ---
