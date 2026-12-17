@@ -1488,3 +1488,133 @@ if(APPLE)
       IMPORTED_LOCATION_${_xe_cfg_u} "${_xe_msc_dylib}")
   endforeach()
 endif()
+# libcurl
+# ==============================================================================
+
+if(LINUX)
+  # ============================================================================
+  # wolfSSL (TLS backend for libcurl)
+  # ============================================================================
+  # Options are cache entries so they take precedence over wolfSSL's defaults.
+  set(WOLFSSL_CURL ON CACHE BOOL "" FORCE)
+  set(WOLFSSL_BUILD_OUT_OF_TREE ON CACHE BOOL "" FORCE)
+  set(WOLFSSL_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(WOLFSSL_CRYPT_TESTS OFF CACHE BOOL "" FORCE)
+  set(WOLFSSL_INSTALL OFF CACHE BOOL "" FORCE)
+
+  # Only affects the wolfssl subdirectory (static libs only).
+  set(BUILD_SHARED_LIBS OFF)
+  add_subdirectory(wolfssl EXCLUDE_FROM_ALL)
+  unset(BUILD_SHARED_LIBS)
+endif()
+
+if(WIN32 OR LINUX)
+  # ============================================================================
+  # libcurl (Schannel on Windows, wolfSSL on Linux)
+  # ============================================================================
+  set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+  set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+  set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
+  set(BUILD_MISC_DOCS OFF CACHE BOOL "" FORCE)
+  set(ENABLE_CURL_MANUAL OFF CACHE BOOL "" FORCE)
+  set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+  set(CURL_ENABLE_EXPORT_TARGET OFF CACHE BOOL "" FORCE)
+  set(PICKY_COMPILER OFF CACHE BOOL "" FORCE)
+  # HTTP and HTTPS only. curl dropped its HTTP_ONLY option, so disable the
+  # other protocols one by one.
+  set(CURL_DISABLE_DICT ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_FILE ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_FTP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_GOPHER ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_IMAP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_IPFS ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_LDAP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_LDAPS ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_MQTT ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_POP3 ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_RTSP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_SMTP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_TELNET ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_TFTP ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_WEBSOCKETS ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_KERBEROS_AUTH ON CACHE BOOL "" FORCE)
+  set(CURL_DISABLE_NEGOTIATE_AUTH ON CACHE BOOL "" FORCE)
+  set(ENABLE_UNIX_SOCKETS OFF CACHE BOOL "" FORCE)
+  set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+  set(CURL_USE_PKGCONFIG OFF CACHE BOOL "" FORCE)
+  set(CURL_ZLIB OFF CACHE STRING "" FORCE)
+  set(CURL_BROTLI OFF CACHE STRING "" FORCE)
+  set(CURL_ZSTD OFF CACHE STRING "" FORCE)
+  set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
+  set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+  set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+  set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+
+  if(WIN32)
+    # Only the static library is built, so skip the shared object target.
+    set(SHARE_LIB_OBJECT OFF)
+    # curl compiles a test file on every configure to read _WIN32_WINNT, only
+    # to reject targets older than Vista. Defining the result skips that.
+    set(HAVE_WIN32_WINNT "")
+    set(CURL_USE_SCHANNEL ON CACHE BOOL "" FORCE)
+    set(CURL_WINDOWS_SSPI ON CACHE BOOL "" FORCE)
+    set(CURL_USE_WOLFSSL OFF CACHE BOOL "" FORCE)
+  else()
+    set(CURL_USE_WOLFSSL ON CACHE BOOL "" FORCE)
+    # These are runtime file paths, not embedded certificates. The Mozilla CA
+    # bundle is embedded below and applied per handle via SetCurlCABundle.
+    set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)
+    set(CURL_CA_PATH "none" CACHE STRING "" FORCE)
+
+    # Point curl's FindWolfSSL at the in-tree wolfssl target instead of
+    # searching the system.
+    set(WOLFSSL_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/wolfssl CACHE PATH "" FORCE)
+    set(WOLFSSL_LIBRARY wolfssl CACHE STRING "" FORCE)
+    # curl probes these by linking against wolfSSL at configure time, which
+    # isn't built yet, so preset the results for the WOLFSSL_CURL configuration.
+    set(HAVE_WOLFSSL_GET_PEER_CERTIFICATE 1 CACHE INTERNAL "")
+    set(HAVE_WOLFSSL_USEALPN 1 CACHE INTERNAL "")
+    set(HAVE_WOLFSSL_BIO_NEW 1 CACHE INTERNAL "")
+    set(HAVE_WC_DES_ECBENCRYPT 1 CACHE INTERNAL "")
+    set(HAVE_WOLFSSL_BIO_SET_SHUTDOWN 0 CACHE INTERNAL "")
+  endif()
+
+  # Only affects the libcurl subdirectory (static libs only).
+  set(BUILD_SHARED_LIBS OFF)
+  set(BUILD_TESTING OFF)
+  add_subdirectory(libcurl EXCLUDE_FROM_ALL)
+  unset(BUILD_SHARED_LIBS)
+  unset(BUILD_TESTING)
+endif()
+
+if(LINUX)
+  # ============================================================================
+  # cacert (Mozilla CA bundle from https://curl.se/docs/caextract.html)
+  # ============================================================================
+  set(XE_CACERT_PEM ${CMAKE_CURRENT_SOURCE_DIR}/cacert/cacert.pem)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${XE_CACERT_PEM})
+  file(READ ${XE_CACERT_PEM} _cacert_hex HEX)
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _cacert_bytes "${_cacert_hex}")
+  file(CONFIGURE
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cacert/cacert_pem.c
+    CONTENT "#include <stddef.h>\nconst unsigned char xe_cacert_pem[] = {@_cacert_bytes@};\nconst size_t xe_cacert_pem_size = sizeof(xe_cacert_pem);\n"
+    @ONLY
+  )
+  unset(_cacert_hex)
+  unset(_cacert_bytes)
+  add_library(cacert STATIC ${CMAKE_CURRENT_BINARY_DIR}/cacert/cacert_pem.c)
+endif()
+
+# ==============================================================================
+# miniupnp
+# ==============================================================================
+# Use upstream's CMake build. It generates miniupnpcstrings.h in the build
+# directory, sets the per-platform definitions and system libraries, and
+# exports MINIUPNP_STATICLIB to consumers.
+set(UPNPC_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(UPNPC_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(UPNPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+set(UPNPC_NO_INSTALL ON CACHE BOOL "" FORCE)
+add_subdirectory(miniupnp/miniupnpc EXCLUDE_FROM_ALL)
