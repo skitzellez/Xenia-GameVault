@@ -48,7 +48,8 @@ void ImGuiDialog::Draw() {
   // Delete on the frame after closing, so resources owned by the dialog, such
   // as immediate textures, outlive the draw list of the last frame it drew.
   if (has_close_pending_) {
-    Destroy();
+    Destroy();  // deletes this
+    return;
   }
 
   OnDraw(GetIO());

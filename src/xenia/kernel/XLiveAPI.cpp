@@ -38,7 +38,9 @@ DEFINE_string(
 DEFINE_bool(log_mask_ips, true, "Do not include P2P IPs inside the log",
             "Live");
 
-DEFINE_int32(network_mode, 2,
+// Game Vault: offline unless the player turns Online on for the game (Game Vault 360 game settings): Xbox Live
+// mode talks to a public server.
+DEFINE_int32(network_mode, 0,
              "Network mode types: 0 - Offline, 1 - Systemlink, 2 - Xbox Live.",
              "Live");
 
@@ -72,10 +74,8 @@ namespace xe {
 namespace kernel {
 
 XLiveAPI::XLiveAPI() {
-  if (cvars::network_mode == NETWORK_MODE::OFFLINE) {
-    initialized_ = InitState::Failed;
-  }
-
+  // Game Vault: offline or not is decided in Init() at game start, after the game's own settings (Online on or
+  // off for that game in Game Vault) are loaded; the main config alone keeps it off.
   PrintLibcurlDetails();
 }
 
@@ -329,6 +329,23 @@ std::string XLiveAPI::BuildEndpoint(std::string endpoint) {
 void XLiveAPI::Init() {
   if (GetInitState() != InitState::Pending) {
     return;
+  }
+
+  // Game Vault: with no server chosen (the address is still the desktop default for a home server), use the
+  // public Xenia Web Services server. A Game Vault setting can point it elsewhere later.
+  if (cvars::network_mode == NETWORK_MODE::XBOXLIVE &&
+      cvars::api_address == "192.168.0.1:36000/") {
+    SetAPIAddress(default_public_server_);
+    XELOGI("XLiveAPI: using the public server {}", default_public_server_);
+  }
+
+  // Game Vault: the desktop window asks the server for the public address at start; the Xbox app has no such
+  // window, so ask here, waiting up to 5 seconds before the game runs.
+  if (cvars::network_mode == NETWORK_MODE::XBOXLIVE && !whoami_result_.valid()) {
+    StartWhoamiAsync();
+    if (whoami_result_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      XELOGW("XLiveAPI: the server did not answer within 5 seconds");
+    }
   }
 
   RefreshNetworkMode(false);

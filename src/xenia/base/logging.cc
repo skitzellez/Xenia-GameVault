@@ -672,7 +672,14 @@ void InitializeLogging(const std::string_view app_name) {
 #if XE_PLATFORM_WINRT
   // Game Vault: the log of the last run goes where Game Vault picks up the logs it sends with a problem report
   // (the "games" folder shared by the publisher's apps, "logs"), 4 MB of it at most
-  if (cvars::log_file.empty()) {
+  // Debug switch: a file named gv_log_here.txt in the app's LocalState keeps the log there (the Device Portal can
+  // read LocalState, not the shared folder).
+  bool log_here = false;
+  if (std::string local = UWP::GetLocalState(); !local.empty()) {
+    std::error_code here_error;
+    log_here = std::filesystem::exists(std::filesystem::path(xe::to_path(local)) / "gv_log_here.txt", here_error);
+  }
+  if (cvars::log_file.empty() && !log_here) {
     std::string games = UWP::GetPublisherGames();
     if (!games.empty()) {
       auto file_path = std::filesystem::path(xe::to_path(games)) / "logs" / "Xenia (Xbox 360).log";

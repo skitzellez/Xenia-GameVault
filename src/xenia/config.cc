@@ -994,6 +994,8 @@ static void ApplyGameVaultSettings(const std::string_view title_id) {
       {"Content", "license_mask", [&](const toml::node* n) { return int_in(n, {0, 1}); }},
       {"Console", "user_language",
        [&](const toml::node* n) { return int_in(n, {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 16}); }},
+      // Online (Xbox Live through Xenia Web Services): 0 off, 2 on
+      {"Live", "network_mode", [&](const toml::node* n) { return int_in(n, {0, 1, 2}); }},
       {"Network", "systemlink_transport",
        [&](const toml::node* n) { return text_in(n, {"tunnel", "kai", "linkplay", "off"}); }},
       // Private Link Play room: letters and digits only, at most 16 (the relay address itself is never taken from here)
