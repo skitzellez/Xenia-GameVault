@@ -80,6 +80,9 @@
 #include "xenia/ui/windowed_app_context.h"
 
 #include "UWPUtil.h"
+#include "WinRTKeyboard.h"
+#include "xenia/base/string_util.h"
+#include "xenia/kernel/xam/profile_manager.h"
 #include "XeniaUWP.h"
 
 #if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
@@ -1703,6 +1706,7 @@ class GameMenu final : public ui::ImGuiDialog {
     Show(Page::kAchievements);
   }
   ~GameMenu() override {
+    OpenTyping(false);
     if (scheduler_) {
       scheduler_->SetPaused(false);
     } else {
@@ -1720,7 +1724,7 @@ class GameMenu final : public ui::ImGuiDialog {
 
  protected:
   enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
-                    kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements };
+                    kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements, kGamertag };
 
   void OnDraw(ImGuiIO& io) override {
     ++frames_;
@@ -1784,6 +1788,9 @@ class GameMenu final : public ui::ImGuiDialog {
       case Page::kAchievements:
         DrawAchievements(scale);
         break;
+      case Page::kGamertag:
+        DrawGamertag(scale);
+        break;
     }
     ImGui::End();
     ImGui::PopStyleColor(5);
@@ -1801,6 +1808,7 @@ class GameMenu final : public ui::ImGuiDialog {
       } else if (page_ == Page::kBaseCreate) {
         Show(Page::kBaseKind);
       } else {
+        OpenTyping(false);
         Show(Page::kMain);
       }
     }
@@ -1833,6 +1841,71 @@ class GameMenu final : public ui::ImGuiDialog {
     done_ = true;
   }
 
+  // Game Vault: player 1's profile (signed in), whose gamertag the Gamertag page changes.
+  kernel::xam::UserProfile* GvPlayerOne() const {
+    auto* ks = emulator_->kernel_state();
+    if (!ks || !ks->xam_state() || !ks->xam_state()->profile_manager()) return nullptr;
+    return ks->xam_state()->profile_manager()->GetProfile(uint8_t(0));
+  }
+  // The Xbox keyboard, and typed letters going to the menu (not the game), while the Gamertag box is up.
+  void OpenTyping(bool open) {
+    if (open == typing_) return;
+    typing_ = open;
+    UWP::SetUIOpen(open);
+    if (open) {
+      UWP::ShowKeyboard();
+    } else {
+      UWP::HideKeyboard();
+    }
+  }
+
+  // Game Vault: the player's name in games and online (System Link lobbies showed "hh", the name typed once
+  // when the profile was made, with no way to change it). Saved in the profile's Account file, like a real 360.
+  void DrawGamertag(float scale) {
+    Title("Gamertag", scale);
+    ImGui::PushItemWidth(-FLT_MIN);
+    if (frames_ == page_frame_ + 1) {
+      ImGui::SetKeyboardFocusHere();
+    }
+    const bool entered = ImGui::InputText("##gv_gamertag_text", gamertag_buf_.data(), 16,
+                                          ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopItemWidth();
+    ImGui::Spacing();
+    if (ImGui::Button(GvT("Save"), button_) || entered) {
+      std::string name(gamertag_buf_.data());
+      while (!name.empty() && name.back() == ' ') name.pop_back();
+      while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+      auto* profiles = emulator_->kernel_state()->xam_state()->profile_manager();
+      kernel::xam::UserProfile* user = GvPlayerOne();
+      const kernel::xam::X_XAMACCOUNTINFO* old = user ? profiles->GetAccount(user->xuid()) : nullptr;
+      if (!kernel::xam::ProfileManager::IsGamertagValid(name)) {
+        gamertag_message_ = GvT("Use 1 to 15 letters, numbers or spaces, starting with a letter");
+      } else if (!old) {
+        gamertag_message_ = GvT("No profile is signed in");
+      } else {
+        kernel::xam::X_XAMACCOUNTINFO changed = *old;
+        std::fill(std::begin(changed.gamertag), std::end(changed.gamertag), char16_t(0));
+        xe::string_util::copy_and_swap_truncating(changed.gamertag, xe::to_utf16(name),
+                                                  xe::countof(changed.gamertag));
+        if (profiles->UpdateAccount(user->xuid(), &changed)) {
+          XELOGI("Game Vault: gamertag changed ({} letters)", name.size());
+          OpenTyping(false);
+          Show(Page::kMain);
+        } else {
+          gamertag_message_ = GvT("Could not save it. Try again");
+        }
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      OpenTyping(false);
+      Show(Page::kMain);
+    }
+    if (!gamertag_message_.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "%s", gamertag_message_.c_str());
+    }
+    Hint("Your name in games and online. Some games show it after a restart.", scale);
+  }
+
   void DrawMain(float scale) {
     Title("Paused", scale);
     if (ImGui::Button(GvT("Resume"), button_)) {
@@ -1859,6 +1932,17 @@ class GameMenu final : public ui::ImGuiDialog {
     }
     if (ImGui::Button(GvT("Controllers"), button_)) {
       Show(Page::kControllers);
+    }
+    if (kernel::xam::UserProfile* user = GvPlayerOne()) {
+      const std::string label = fmt::format(fmt::runtime(GvT("Gamertag: {}###gv_gamertag")), user->name());
+      if (ImGui::Button(label.c_str(), button_)) {
+        gamertag_buf_.fill(0);
+        const std::string now = user->name();
+        std::memcpy(gamertag_buf_.data(), now.data(), std::min(now.size(), size_t(15)));
+        gamertag_message_.clear();
+        OpenTyping(true);
+        Show(Page::kGamertag);
+      }
     }
     if (!achievements_.items.empty()) {
       const std::string label = fmt::format(fmt::runtime(GvT("Achievements  ({} of {})###gv_achievements")),
@@ -2394,6 +2478,9 @@ class GameMenu final : public ui::ImGuiDialog {
   int scale_pick_ = 1;
   std::vector<std::filesystem::path> portal_files_;
   std::string portal_message_;
+  std::array<char, 16> gamertag_buf_{};
+  std::string gamertag_message_;
+  bool typing_ = false;
   int base_player_ = 0;
   std::vector<GvInfinityEntry> base_list_;
   GvAchievementList achievements_;   // the running game's, read when the menu opens
