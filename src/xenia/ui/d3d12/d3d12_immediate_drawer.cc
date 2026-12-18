@@ -680,8 +680,8 @@ void D3D12ImmediateDrawer::UploadTextures() {
   // Copy all at once, then transition all at once (not interleaving copying and
   // pipeline barriers).
   std::vector<D3D12_RESOURCE_BARRIER> barriers;
-  barriers.reserve(texture_uploads_pending_.size());
-  for (const PendingTextureUpload& pending_upload : texture_uploads_pending_) {
+  barriers.reserve(texture_uploads_pending.size());
+  for (const PendingTextureUpload& pending_upload : texture_uploads_pending) {
     ID3D12Resource* texture = pending_upload.texture.Get();
 
     D3D12_RESOURCE_DESC texture_desc = texture->GetDesc();
@@ -708,7 +708,6 @@ void D3D12ImmediateDrawer::UploadTextures() {
     texture_uploads_submitted_.emplace_back(
         texture, pending_upload.buffer.Get(), last_paint_submission_index_);
   }
-  texture_uploads_pending_.clear();
   assert_false(barriers.empty());
   command_list->ResourceBarrier(UINT(barriers.size()), barriers.data());
 }
