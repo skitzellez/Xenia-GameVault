@@ -211,6 +211,10 @@ class RenderTargetCache {
   // here), don't call from destructors (does work not needed for shutdown
   // also).
   virtual void ClearCache();
+  // Game Vault: render targets were kept until the game closed. When the app's
+  // memory is nearly full, those not used for some seconds and owning no EDRAM
+  // go. With dry_run, only counts them. The GPU must be idle otherwise.
+  size_t GvTrimUnused(uint64_t unused_ms, bool dry_run);
 
   virtual void BeginFrame();
 
@@ -371,6 +375,10 @@ class RenderTargetCache {
     RenderTarget(RenderTarget&& render_target) = delete;
     RenderTarget& operator=(RenderTarget&& render_target) = delete;
     RenderTargetKey key() const { return key_; }
+
+    // Game Vault: when it was last asked for, and its GPU memory (TrimUnused).
+    uint64_t gv_last_used_ms = 0;
+    uint64_t gv_bytes = 0;
 
    protected:
     RenderTarget(RenderTargetKey key) : key_(key) {}

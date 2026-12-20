@@ -17,6 +17,7 @@ DECLARE_bool(trace_gpu_stream);
 DECLARE_path(dump_shaders);
 
 DECLARE_int32(gv_wait_poll_us);
+DECLARE_int32(gv_memory_trim_percent);
 DECLARE_bool(vsync);
 
 DECLARE_uint64(framerate_limit);

@@ -5475,6 +5475,22 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     closed_frame_submissions_[(frame_current_++) % kQueueFrames] =
         GetCurrentSubmission() - 1;
 
+    // Game Vault: nearly out of memory (the Xbox driver writes to a null pointer
+    // when it cannot get more): render targets unused for 5 s go.
+    if (cvars::gv_memory_trim_percent > 0 &&
+        int32_t(xe::gv_perf::app_memory_percent.load(std::memory_order_relaxed)) >=
+            cvars::gv_memory_trim_percent) {
+      static uint64_t gv_last_trim = 0;
+      const uint64_t gv_now = xe::Clock::QueryHostUptimeMillis();
+      if (gv_now - gv_last_trim >= 2000) {
+        gv_last_trim = gv_now;
+        if (render_target_cache_->GvTrimUnused(5000, true) &&
+            AwaitAllQueueOperationsCompletion()) {
+          render_target_cache_->GvTrimUnused(5000, false);
+        }
+      }
+    }
+
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 

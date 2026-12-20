@@ -24,6 +24,12 @@
 #include "xenia/gpu/shared_memory.h"
 
 DEFINE_int32(
+    gv_memory_trim_percent, 88,
+    "Game Vault: from this part (%) of the app's memory limit, render targets and "
+    "textures not used for some seconds are let go. 0 = never.",
+    "GPU");
+
+DEFINE_int32(
     draw_resolution_scale_x, 1,
     "Integer pixel width scale used for scaling the rendering resolution "
     "opaquely to the game.\n"
@@ -238,6 +244,14 @@ void TextureCache::CompletedSubmissionUpdated(
       cvars::texture_cache_memory_limit_hard + limit_scaled_resolve_add_mb;
   uint32_t limit_soft_lifetime =
       cvars::texture_cache_memory_limit_soft_lifetime * 1000;
+  // Game Vault: nearly out of memory, textures not drawn lately go sooner (the
+  // game's memory still has them, they are loaded again when drawn).
+  const int32_t gv_trim = cvars::gv_memory_trim_percent;
+  const int32_t gv_used = int32_t(xe::gv_perf::app_memory_percent.load(std::memory_order_relaxed));
+  if (gv_trim > 0 && gv_used >= gv_trim) {
+    limit_soft_mb = std::min(limit_soft_mb, uint32_t(192));
+    limit_soft_lifetime = std::min(limit_soft_lifetime, uint32_t(3000));
+  }
   bool destroyed_any = false;
   xe::gv_perf::tex_count.store(textures_.size(), std::memory_order_relaxed);
   xe::gv_perf::tex_mb.store(textures_total_host_memory_usage_ >> 20, std::memory_order_relaxed);

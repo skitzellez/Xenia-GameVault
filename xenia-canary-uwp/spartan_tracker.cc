@@ -49,6 +49,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/gv_perf.h"
 #include "xenia/base/spartan_trace.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/thread_state.h"
@@ -499,6 +500,7 @@ void Watch(xe::Emulator* emulator) {
     g_app_peak.store(app_peak);
     g_gpu_peak.store(gpu_peak);
     if (limit) g_app_limit.store(limit);
+    if (limit) xe::gv_perf::app_memory_percent.store(uint32_t(app * 100 / limit));
     if (budget) g_gpu_budget.store(budget);
     if (limit) {
       app_levels.Check(100.0 * double(app) / double(limit), [&](int level) {
@@ -518,6 +520,9 @@ void Watch(xe::Emulator* emulator) {
       last_memory = now;
       XELOGI("Spartan memory: app {} MB of {} MB (peak {} MB), Xbox GPU memory {} MB of a {} MB budget (peak {} MB)",
              app >> 20, limit >> 20, app_peak >> 20, gpu >> 20, budget >> 20, gpu_peak >> 20);
+      XELOGI("Spartan memory: {} render targets {} MB ({} let go so far), {} textures {} MB", xe::gv_perf::rt_count.load(),
+             xe::gv_perf::rt_mb.load(), xe::gv_perf::rt_trimmed.load(), xe::gv_perf::tex_count.load(),
+             xe::gv_perf::tex_mb.load());
     }
     if (now - last_report >= minutes(5) && emulator->is_title_open()) {
       last_report = now;

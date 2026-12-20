@@ -13,7 +13,9 @@
 #include <cstring>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/gv_perf.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/spartan_trace.h"
 #include "xenia/base/math.h"
@@ -584,6 +586,60 @@ void RenderTargetCache::ClearCache() {
       }
     }
   }
+}
+
+size_t RenderTargetCache::GvTrimUnused(uint64_t unused_ms, bool dry_run) {
+  const uint64_t now = xe::Clock::QueryHostUptimeMillis();
+  std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher> keep;
+  for (const auto& range : ownership_ranges_) {
+    for (RenderTargetKey key :
+         {range.second.render_target, range.second.host_depth_render_target_unorm24,
+          range.second.host_depth_render_target_float24}) {
+      if (!key.IsEmpty()) keep.emplace(key);
+    }
+  }
+  const auto bound = [&](const RenderTarget* target) {
+    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      if (last_update_used_render_targets_[i] == target ||
+          last_update_accumulated_render_targets_[i] == target) {
+        return true;
+      }
+    }
+    return false;
+  };
+  size_t count = 0;
+  uint64_t bytes = 0;
+  for (auto it = render_targets_.begin(); it != render_targets_.end();) {
+    RenderTarget* target = it->second;
+    if (!target || target->gv_last_used_ms + unused_ms > now ||
+        keep.count(target->key()) || bound(target)) {
+      ++it;
+      continue;
+    }
+    ++count;
+    bytes += target->gv_bytes;
+    if (dry_run) {
+      ++it;
+      continue;
+    }
+    xe::gv_perf::rt_count.fetch_sub(1, std::memory_order_relaxed);
+    delete target;
+    it = render_targets_.erase(it);
+  }
+  if (!dry_run && count) {
+    uint64_t held = 0;
+    for (const auto& pair : render_targets_) {
+      if (pair.second) held += pair.second->gv_bytes;
+    }
+    xe::gv_perf::rt_mb.store(held >> 20, std::memory_order_relaxed);
+    xe::gv_perf::rt_trimmed.fetch_add(count, std::memory_order_relaxed);
+    XELOGW(
+        "Game Vault: memory {}% full: let {} unused render targets go ({} MB), "
+        "{} left ({} MB)",
+        xe::gv_perf::app_memory_percent.load(), count, bytes >> 20,
+        render_targets_.size(), held >> 20);
+  }
+  return count;
 }
 
 void RenderTargetCache::BeginFrame() { ResetAccumulatedRenderTargets(); }
@@ -1703,6 +1759,15 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
     }
     // Insert even if failed to create, not to try to create again.
     render_targets_.emplace(key, render_target);
+    uint64_t held = 0, count = 0;
+    for (const auto& pair : render_targets_) {
+      if (pair.second) held += pair.second->gv_bytes, ++count;
+    }
+    xe::gv_perf::rt_mb.store(held >> 20, std::memory_order_relaxed);
+    xe::gv_perf::rt_count.store(count, std::memory_order_relaxed);
+  }
+  if (render_target) {
+    render_target->gv_last_used_ms = xe::Clock::QueryHostUptimeMillis();
   }
   return render_target;
 }
