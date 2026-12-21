@@ -1025,6 +1025,29 @@ bool ProfileManager::ConvertToXboxLiveEnabledProfile(const uint64_t xuid) {
   return ModifyAccount(xuid, account, run);
 }
 
+bool ProfileManager::MakeSignedInProfileLive(const uint64_t xuid) {
+  const UserProfile* profile = GetProfile(xuid);
+  const X_XAMACCOUNTINFO* account = GetAccount(xuid);
+  if (!profile || !account) {
+    return false;
+  }
+  if (profile->IsLiveEnabled()) {
+    return true;
+  }
+
+  X_XAMACCOUNTINFO updated = *account;
+  SetDefaultXboxLiveEnabledAccountSettings(updated);
+  // UpdateAccount gives it an online XUID if it has none.
+  if (!UpdateAccount(xuid, &updated)) {
+    XELOGE("Game Vault: profile {:016X} could not be made ready for Xbox Live",
+           xuid);
+    return false;
+  }
+  user_tracker_->SetupDefaultProfileSettings(xuid);
+  XELOGI("Game Vault: profile {:016X} is now ready for Xbox Live", xuid);
+  return true;
+}
+
 bool ProfileManager::ConvertToOfflineProfile(const uint64_t xuid) {
   X_XAMACCOUNTINFO& account = accounts_[xuid];
 

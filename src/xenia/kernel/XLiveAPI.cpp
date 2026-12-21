@@ -351,6 +351,14 @@ void XLiveAPI::Init() {
     }
   }
 
+  // Game Vault: the player turned Online on, so player 1's profile must be a Live one. The profile made by itself at
+  // the first start is offline, and the server and the games' online menus turned it away.
+  if (cvars::network_mode == NETWORK_MODE::XBOXLIVE) {
+    if (const auto player_one = kernel_state()->xam_state()->GetUserProfile(static_cast<uint32_t>(0))) {
+      kernel_state()->xam_state()->profile_manager()->MakeSignedInProfileLive(player_one->xuid());
+    }
+  }
+
   RefreshNetworkMode(false);
 
   if (!IsConnectedToServer()) {

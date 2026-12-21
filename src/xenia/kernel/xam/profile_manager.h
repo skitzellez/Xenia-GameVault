@@ -121,6 +121,10 @@ class ProfileManager {
 
   bool ConvertToXboxLiveEnabledProfile(const uint64_t xuid);
 
+  // Game Vault: makes a signed-in offline profile ready for Xbox Live where it
+  // is (no sign out, same saves and achievements). True if it is ready.
+  bool MakeSignedInProfileLive(const uint64_t xuid);
+
   bool ConvertToOfflineProfile(const uint64_t xuid);
 
   std::vector<uint8_t> GetAccountIcon(const uint64_t xuid,

@@ -11,15 +11,45 @@
 
 #include <algorithm>
 
+#include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/ui/resources.h"
 
+#if XE_PLATFORM_WINRT
+// Game Vault (Xbox app, xenia-canary-uwp): see xam_ui.cc.
+namespace UWP {
+void ShowKeyboard();
+void HideKeyboard();
+void SetUIOpen(bool is_open);
+}  // namespace UWP
+#endif
+
 namespace xe {
 namespace kernel {
 namespace xam {
 namespace ui {
+
+void ProfileTyping::Set(bool open) {
+  if (open_ == open) {
+    return;
+  }
+  open_ = open;
+#if XE_PLATFORM_WINRT
+  UWP::SetUIOpen(open);
+  if (!open) {
+    UWP::HideKeyboard();
+  }
+#endif
+}
+
+void ProfileTyping::ShowKeyboard() {
+#if XE_PLATFORM_WINRT
+  XELOGI("Game Vault: Create Profile box, Xbox keyboard asked for");
+  UWP::ShowKeyboard();
+#endif
+}
 
 void CreateProfileUI::OnDraw(ImGuiIO& io) {
   if (!create_profile_args_.dialog_open) {
@@ -142,8 +172,11 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
                               ImGuiWindowFlags_NoCollapse |
                                   ImGuiWindowFlags_AlwaysAutoResize |
                                   ImGuiWindowFlags_HorizontalScrollbar)) {
+    args.typing.Set(false);
     return false;
   }
+
+  args.typing.Set(true);
 
   if (!args.big_gamerpic_texture && args.downloaded_gamerpics.valid() &&
       args.downloaded_gamerpics.wait_for(0s) == std::future_status::ready) {
@@ -182,6 +215,11 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
       "##Gamertag", "Enter a gamertag", args.gamertag, sizeof(args.gamertag),
       ImGuiInputTextFlags_EnterReturnsTrue);
 
+  // When the box opens, and again when the player picks the field with A.
+  if (ImGui::IsItemActivated()) {
+    args.typing.ShowKeyboard();
+  }
+
   if (ImGui::IsItemEdited() || enter_pressed) {
     args.valid_gamertag =
         profile_manager->IsGamertagValid(std::string(args.gamertag));
@@ -217,6 +255,7 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
   if (create_pressed || cancel_pressed) {
     std::ranges::fill(args.gamertag, '\0');
     args.valid_gamertag = false;
+    args.typing.Set(false);
     ImGui::CloseCurrentPopup();
   }
 

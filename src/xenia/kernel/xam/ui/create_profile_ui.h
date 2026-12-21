@@ -19,7 +19,25 @@ namespace kernel {
 namespace xam {
 namespace ui {
 
+// Game Vault: the Xbox keyboard, with typed letters going to the Create
+// Profile box (not the game), for as long as the box is up. Let go by itself
+// when the dialog that holds it goes away.
+class ProfileTyping {
+ public:
+  ProfileTyping() = default;
+  ProfileTyping(const ProfileTyping&) = delete;
+  ProfileTyping& operator=(const ProfileTyping&) = delete;
+  ~ProfileTyping() { Set(false); }
+
+  void Set(bool open);
+  void ShowKeyboard();
+
+ private:
+  bool open_ = false;
+};
+
 struct CreateProfileUIArgs {
+  ProfileTyping typing;
   bool dialog_open = false;
   bool migration = false;
   char gamertag[16] = {};
