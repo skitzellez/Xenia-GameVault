@@ -41,6 +41,10 @@ inline std::atomic<uint64_t> upload_bytes{0}, draws{0}, draws_skipped{0}, pipeli
 // Shared memory: writes by the game caught on watched pages, and requests that had to take the lock.
 inline std::atomic<uint64_t> mem_faults{0}, mem_slow_requests{0};
 inline std::atomic<uint64_t> tex_created{0}, tex_destroyed{0}, tex_count{0}, tex_mb{0};
+// Render targets held now and their GPU memory (MB), those let go to make room, and how full the app's memory is (%,
+// from the trackers' thread; 0 = not known).
+inline std::atomic<uint64_t> rt_count{0}, rt_mb{0}, rt_trimmed{0};
+inline std::atomic<uint32_t> app_memory_percent{0};
 
 // Time in each stage of a draw on the GPU thread, in processor clock ticks.
 inline std::atomic<uint64_t> draw_stage[8];
