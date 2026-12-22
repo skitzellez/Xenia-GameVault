@@ -1319,6 +1319,8 @@ void D3D12RenderTargetCache::BeginSubmission() {
   }
 }
 
+std::atomic<uint64_t> gv_rt_moves_cleared{0};
+std::atomic<uint64_t> gv_rt_stencil_passes{0}, gv_rt_stencil_passes_saved{0};
 std::atomic<uint64_t> gv_rt_updates{0}, gv_rt_moving_updates{0},
     gv_rt_moves{0}, gv_rt_binds{0};
 uint32_t GvTimingBegin(const ui::d3d12::D3D12Provider& provider,
@@ -1334,6 +1336,27 @@ static std::string GvRtName(bool present, uint32_t k) {
   return fmt::format("{}{}@{} p{} {}x", (k >> 21) & 1 ? "D" : "C",
                      (k >> 22) & 15, k & 2047, (k >> 11) & 255,
                      1u << ((k >> 19) & 3));
+}
+
+// Game Vault testing (gv_gpu_timing): what one frame draws to where, in order.
+std::mutex gv_frame_mutex;
+std::vector<std::string> gv_frame_lines;
+std::atomic<int> gv_frame_state{0};  // 1 = the next frame, 2 = this one
+static std::string gv_frame_last;
+static uint32_t gv_frame_count = 0;
+
+void GvFrameLine(const std::string& text) {
+  std::lock_guard<std::mutex> lock(gv_frame_mutex);
+  if (text == gv_frame_last) {
+    ++gv_frame_count;
+    return;
+  }
+  if (!gv_frame_last.empty() && gv_frame_lines.size() < 260) {
+    gv_frame_lines.push_back(
+        fmt::format("{}x {}", gv_frame_count, gv_frame_last));
+  }
+  gv_frame_last = text;
+  gv_frame_count = 1;
 }
 
 bool D3D12RenderTargetCache::Update(
@@ -1356,6 +1379,56 @@ bool D3D12RenderTargetCache::Update(
           gv_moves += gv_transfers[i].size();
         }
         ++gv_rt_updates;
+        if (gv_frame_state.load(std::memory_order_relaxed) == 2) {
+          const RegisterFile& regs = register_file();
+          std::string line;
+          for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+            RenderTarget* rt = last_update_used_render_targets()[i];
+            if (rt) line += GvRtName(true, rt->key().key) + ", ";
+            for (const Transfer& t : gv_transfers[i]) {
+              line += fmt::format("[from {} {}-{} st {:02X}] ",
+                                  GvRtName(true, t.source->key().key),
+                                  t.start_tiles, t.end_tiles,
+                                  t.gv_known ? 0xCCCu : t.gv_stencil_unknown);
+            }
+          }
+          auto draw = regs.Get<reg::VGT_DRAW_INITIATOR>();
+          line += fmt::format(
+              "{}dc {:08X} st {:06X} col {:04X} clip {} prim {} ",
+              gv_cutout_valid_
+                  ? fmt::format("OVER {},{} {}x{} ", gv_cutout_.x_pixels,
+                                gv_cutout_.y_pixels, gv_cutout_.width_pixels,
+                                gv_cutout_.height_pixels)
+                  : std::string(),
+              normalized_depth_control.value,
+              regs[XE_GPU_REG_RB_STENCILREFMASK] & 0xFFFFFF,
+              normalized_color_mask,
+              regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable ? "off" : "on",
+              uint32_t(draw.prim_type));
+          if (draw.num_indices <= 6 && normalized_depth_control.zfunc == xenos::CompareFunction::kAlways) {
+            line += fmt::format("n{} VS {:016X} vte {:03X} vp", uint32_t(draw.num_indices),
+                                vertex_shader.ucode_data_hash(),
+                                regs[XE_GPU_REG_PA_CL_VTE_CNTL]);
+            for (uint32_t r : {XE_GPU_REG_PA_CL_VPORT_XSCALE, XE_GPU_REG_PA_CL_VPORT_XOFFSET,
+                               XE_GPU_REG_PA_CL_VPORT_YSCALE, XE_GPU_REG_PA_CL_VPORT_YOFFSET}) {
+              line += fmt::format(" {:.1f}", regs.Get<float>(r));
+            }
+            line += fmt::format(" sc {:08X} {:08X} off {:08X}", regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL],
+                                regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+                                regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET]);
+            if (!vertex_shader.vertex_bindings().empty()) {
+              const auto& b = vertex_shader.vertex_bindings()[0];
+              auto fetch = regs.GetVertexFetch(b.fetch_constant);
+              const uint32_t* v = command_processor_.GvGuestWords(fetch.address << 2);
+              line += fmt::format(" stride {}:", b.stride_words);
+              for (uint32_t i = 0; v && i < 12; ++i) {
+                uint32_t w = xenos::GpuSwap(v[i], fetch.endian);
+                line += fmt::format(" {:.2f}", xe::memory::Reinterpret<float>(w));
+              }
+            }
+          }
+          GvFrameLine(line);
+        }
         uint32_t gv_timed = UINT32_MAX;
         if (gv_moves && cvars::gv_gpu_timing) {
           std::lock_guard<std::mutex> lock(gv_rt_kinds_mutex);
@@ -1370,6 +1443,16 @@ bool D3D12RenderTargetCache::Update(
           }
         }
         if (gv_moves) {
+          GvClearKnown(1 + xenos::kMaxColorRenderTargets,
+                       depth_and_color_render_targets,
+                       gv_last_update_transfers(),
+                       gv_cutout_valid_ ? &gv_cutout_ : nullptr);
+          gv_moves = 0;
+          for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+            gv_moves += gv_transfers[i].size();
+          }
+        }
+        if (gv_moves) {
           ++gv_rt_moving_updates;
           gv_rt_moves += gv_moves;
           gv_timed = GvTimingBegin(command_processor_.GetD3D12Provider(),
@@ -1379,7 +1462,9 @@ bool D3D12RenderTargetCache::Update(
         if (gv_moves) {
           PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                            depth_and_color_render_targets,
-                                           gv_transfers);
+                                           gv_transfers, nullptr,
+                                           gv_cutout_valid_ ? &gv_cutout_
+                                                            : nullptr);
         }
         GvTimingEnd(command_processor_.GetDeferredCommandList(), gv_timed);
       }
@@ -1708,6 +1793,13 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
           *written_scaled_out = copy_dest_scaled;
         }
         copied = true;
+        if (gv_frame_state.load(std::memory_order_relaxed) == 2) {
+          GvFrameLine(fmt::format(
+              "copy {} to {:08X} {} bytes",
+              resolve_info.IsCopyingDepth() ? "depth" : "colour",
+              resolve_info.copy_dest_extent_start,
+              resolve_info.copy_dest_extent_length));
+        }
       } else {
         XELOGE(
             "D3D12RenderTargetCache: Failed to obtain the resolve destination "
@@ -1733,6 +1825,20 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
                 resolve_info, clear_rectangle, clear_render_targets[0],
                 clear_transfers_[0], clear_render_targets[1],
                 clear_transfers_[1])) {
+          if (gv_frame_state.load(std::memory_order_relaxed) == 2) {
+            std::string line = fmt::format(
+                "clear rect {},{} {}x{} depth {:08X} colour {:08X}: ",
+                clear_rectangle.x_pixels, clear_rectangle.y_pixels,
+                clear_rectangle.width_pixels, clear_rectangle.height_pixels,
+                resolve_info.rb_depth_clear, resolve_info.rb_color_clear);
+            for (uint32_t i = 0; i < 2; ++i) {
+              if (clear_render_targets[i]) {
+                line += GvRtName(true, clear_render_targets[i]->key().key) + " ";
+              }
+              line += fmt::format("{} moves, ", clear_transfers_[i].size());
+            }
+            GvFrameLine(line);
+          }
           uint64_t clear_values[2];
           clear_values[0] = resolve_info.rb_depth_clear;
           // For 64bpp formats, RB_COLOR_CLEAR_LO is the lower 32 bits of the
@@ -1743,6 +1849,8 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
                   ? resolve_info.rb_color_clear_lo |
                         (uint64_t(resolve_info.rb_color_clear) << 32)
                   : resolve_info.rb_color_clear;
+          GvClearKnown(2, clear_render_targets, clear_transfers_,
+                       &clear_rectangle);
           PerformTransfersAndResolveClears(2, clear_render_targets,
                                            clear_transfers_, clear_values,
                                            &clear_rectangle);
@@ -4646,6 +4754,80 @@ D3D12RenderTargetCache::GetOrCreateTransferPipelines(TransferShaderKey key) {
   return pipelines;
 }
 
+void D3D12RenderTargetCache::GvClearKnown(
+    uint32_t render_target_count, RenderTarget* const* render_targets,
+    std::vector<Transfer>* transfers, const Transfer::Rectangle* cutout) {
+  DeferredCommandList& command_list =
+      command_processor_.GetDeferredCommandList();
+  for (uint32_t i = 0; i < render_target_count; ++i) {
+    if (!render_targets[i] || !render_targets[i]->key().is_depth) {
+      continue;
+    }
+    auto& rt = *static_cast<D3D12RenderTarget*>(render_targets[i]);
+    const RenderTargetKey key = rt.key();
+    auto& list = transfers[i];
+    for (size_t first = 0; first < list.size();) {
+      if (!list[first].gv_known) {
+        ++first;
+        continue;
+      }
+      const uint32_t depth = list[first].gv_known_depth;
+      const uint8_t stencil = list[first].gv_stencil_value;
+      gv_clear_rects_.clear();
+      size_t kept = first;
+      for (size_t j = first; j < list.size(); ++j) {
+        const Transfer& transfer = list[j];
+        if (!transfer.gv_known || transfer.gv_known_depth != depth ||
+            transfer.gv_stencil_value != stencil) {
+          if (kept != j) {
+            list[kept] = transfer;
+          }
+          ++kept;
+          continue;
+        }
+        ++gv_rt_moves_cleared;
+        Transfer::Rectangle rects[Transfer::kMaxRectanglesWithCutout];
+        const uint32_t count =
+            transfer.GetRectangles(key.base_tiles, key.GetPitchTiles(),
+                                   key.msaa_samples, false, rects, cutout);
+        for (uint32_t k = 0; k < count; ++k) {
+          D3D12_RECT rect;
+          rect.left = LONG(rects[k].x_pixels * GetKeyScaleX(key));
+          rect.top = LONG(rects[k].y_pixels * GetKeyScaleY(key));
+          rect.right = LONG((rects[k].x_pixels + rects[k].width_pixels) *
+                            GetKeyScaleX(key));
+          rect.bottom = LONG((rects[k].y_pixels + rects[k].height_pixels) *
+                             GetKeyScaleY(key));
+          if (!gv_clear_rects_.empty() &&
+              gv_clear_rects_.back().left == rect.left &&
+              gv_clear_rects_.back().right == rect.right &&
+              gv_clear_rects_.back().bottom == rect.top) {
+            gv_clear_rects_.back().bottom = rect.bottom;
+          } else {
+            gv_clear_rects_.push_back(rect);
+          }
+        }
+      }
+      list.erase(list.begin() + kept, list.end());
+      if (gv_clear_rects_.empty()) {
+        continue;
+      }
+      const float host_depth =
+          key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8
+              ? xenos::Float20e4To32(depth) * 0.5f
+              : xenos::UNorm24To32(depth);
+      command_processor_.PushTransitionBarrier(
+          rt.resource(), rt.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
+          D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      command_processor_.SubmitBarriers();
+      command_list.D3DClearDepthStencilView(
+          rt.descriptor_draw().GetHandle(),
+          D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, host_depth,
+          stencil, UINT(gv_clear_rects_.size()), gv_clear_rects_.data());
+    }
+  }
+}
+
 void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
     uint32_t render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
@@ -5085,6 +5267,10 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                 transfer.GetRectangles(dest_rt_key.base_tiles, dest_pitch_tiles,
                                        dest_rt_key.msaa_samples, dest_is_64bpp,
                                        nullptr, resolve_clear_rectangle);
+            if (!transfer.gv_stencil_unknown) {
+              // The clear is enough.
+              continue;
+            }
           } else {
             if (dest_rt_key.is_depth) {
               if (host_depth_source_d3d12_rt) {
@@ -5120,12 +5306,6 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
       // them.
       if (stencil_clear_rectangle_count) {
         command_processor_.SubmitBarriers();
-        D3D12_RECT* stencil_clear_rect_write_ptr =
-            command_list.ClearDepthStencilViewAllocatedRects(
-                dest_d3d12_rt.descriptor_draw().GetHandle(),
-                D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0,
-                stencil_clear_rectangle_count);
-        assert_not_null(stencil_clear_rect_write_ptr);
         for (const Transfer& transfer : current_transfers) {
           Transfer::Rectangle transfer_stencil_clear_rectangles
               [Transfer::kMaxRectanglesWithCutout];
@@ -5134,6 +5314,16 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
                                      dest_rt_key.msaa_samples, dest_is_64bpp,
                                      transfer_stencil_clear_rectangles,
                                      resolve_clear_rectangle);
+          if (!transfer_stencil_clear_rectangle_count) {
+            continue;
+          }
+          D3D12_RECT* stencil_clear_rect_write_ptr =
+              command_list.ClearDepthStencilViewAllocatedRects(
+                  dest_d3d12_rt.descriptor_draw().GetHandle(),
+                  D3D12_CLEAR_FLAG_STENCIL, 0.0f,
+                  transfer.gv_stencil_value & ~transfer.gv_stencil_unknown,
+                  transfer_stencil_clear_rectangle_count);
+          assert_not_null(stencil_clear_rect_write_ptr);
           for (uint32_t j = 0; j < transfer_stencil_clear_rectangle_count;
                ++j) {
             const Transfer::Rectangle& stencil_clear_rectangle =
@@ -5200,6 +5390,11 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
               dest_rt_key.msaa_samples, dest_is_64bpp, nullptr,
               resolve_clear_rectangle);
           it_merged_last = it_merge;
+        }
+        uint32_t gv_stencil_bits = 0;
+        for (auto it_bits = it_merged_first; it_bits <= it_merged_last;
+             ++it_bits) {
+          gv_stencil_bits |= it_bits->transfer.gv_stencil_unknown;
         }
         assert_not_zero(transfer_rectangle_count);
         // Skip the merged transfers in the subsequent iterations.
@@ -5519,6 +5714,11 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
         for (uint32_t j = 0; j <= uint32_t(is_stencil_bit) * 7; ++j) {
           if (is_stencil_bit) {
             uint32_t transfer_stencil_bit = uint32_t(1) << j;
+            if (!(gv_stencil_bits & transfer_stencil_bit)) {
+              ++gv_rt_stencil_passes_saved;
+              continue;
+            }
+            ++gv_rt_stencil_passes;
             command_list.D3DSetGraphicsRoot32BitConstants(
                 xe::bit_count(
                     transfer_root_parameters_used &

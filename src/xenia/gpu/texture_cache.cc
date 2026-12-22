@@ -285,6 +285,7 @@ void TextureCache::CompletedSubmissionUpdated(
     if (found_texture_it != textures_.end()) {
       assert_true(found_texture_it->second.get() == texture);
       textures_.erase(found_texture_it);
+      ++gv_textures_serial_;
       xe::gv_perf::tex_destroyed.fetch_add(1, std::memory_order_relaxed);
       // `texture` is invalid now.
     }
@@ -402,6 +403,26 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
       continue;
     }
     std::memcpy(gv_last.data(), &fetch, sizeof(gv_last));
+    // One of the textures used lately: what it led to is known. Only until a
+    // texture is destroyed.
+    GvBindingMemo& gv_memo =
+        gv_binding_memos_[((fetch.dword_1 >> 12) ^ (fetch.dword_1 >> 21) ^
+                           (fetch.dword_3 * 7) ^ (fetch.dword_2 >> 3) ^
+                           (fetch.dword_5 >> 12)) &
+                          (kGvBindingMemos - 1)];
+    if (!IsDrawResolutionScaled() && gv_memo.serial == gv_textures_serial_ &&
+        !std::memcmp(gv_memo.fetch.data(), &fetch, sizeof(gv_memo.fetch))) {
+      binding = gv_memo.binding;
+      texture_bindings_in_sync_ |= index_bit;
+      bindings_changed |= index_bit;
+      if (binding.texture) {
+        textures_to_load[num_textures_to_load++] = binding.texture;
+      }
+      if (binding.texture_signed) {
+        textures_to_load[num_textures_to_load++] = binding.texture_signed;
+      }
+      continue;
+    }
     TextureKey old_key = binding.key;
     uint32_t old_integer_scale_bits = binding.integer_scale_bits;
     uint8_t old_swizzled_signs = binding.swizzled_signs;
@@ -478,6 +499,11 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
     if (load_signed_data && binding.texture_signed != nullptr) {
       textures_to_load[num_textures_to_load++] = binding.texture_signed;
+    }
+    if (binding.texture || binding.texture_signed) {
+      gv_memo.serial = gv_textures_serial_;
+      std::memcpy(gv_memo.fetch.data(), &fetch, sizeof(gv_memo.fetch));
+      gv_memo.binding = binding;
     }
   }
 
@@ -677,6 +703,7 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
   textures_.clear();
+  ++gv_textures_serial_;
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
 

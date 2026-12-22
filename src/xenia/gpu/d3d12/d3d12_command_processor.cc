@@ -401,6 +401,11 @@ namespace d3d12 {
 
 // Render target moves (d3d12_render_target_cache.cc): updates that moved
 // anything, pieces moved, and render target binding changes.
+extern std::mutex gv_frame_mutex;
+extern std::vector<std::string> gv_frame_lines;
+extern std::atomic<int> gv_frame_state;
+extern std::atomic<uint64_t> gv_rt_moves_cleared;
+extern std::atomic<uint64_t> gv_rt_stencil_passes, gv_rt_stencil_passes_saved;
 extern std::atomic<uint64_t> gv_rt_updates, gv_rt_moving_updates, gv_rt_moves,
     gv_rt_binds;
 extern std::mutex gv_rt_kinds_mutex;
@@ -425,6 +430,22 @@ void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
         "Game Vault GPU time: render targets: {:.0f} updates/s, {:.0f} with "
         "moves ({:.0f} pieces/s), {:.0f} binding changes/s",
         updates / secs, moving / secs, moves / secs, binds / secs));
+    lines->push_back(fmt::format(
+        "Game Vault GPU time: moves left out: {:.0f}/s ({:.0f} tiles/s), "
+        "only clears {:.0f}/s, stencil passes {:.0f}/s, left out {:.0f}/s",
+        gv_moves_skipped.exchange(0) / secs,
+        gv_move_tiles_skipped.exchange(0) / secs,
+        gv_rt_moves_cleared.exchange(0) / secs,
+        gv_rt_stencil_passes.exchange(0) / secs,
+        gv_rt_stencil_passes_saved.exchange(0) / secs));
+    {
+      std::lock_guard<std::mutex> lock(gv_frame_mutex);
+      for (const std::string& line : gv_frame_lines) {
+        lines->push_back("Game Vault frame: " + line);
+      }
+      gv_frame_lines.clear();
+      gv_frame_state = 1;
+    }
     std::vector<std::pair<uint64_t, std::string>> kinds;
     {
       std::lock_guard<std::mutex> lock(gv_rt_kinds_mutex);
@@ -2754,6 +2775,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                       uint32_t frontbuffer_width,
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  if (int gv_state = gv_frame_state.load(std::memory_order_relaxed)) {
+    gv_frame_state = gv_state == 1 ? 2 : 0;
+  }
 
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
@@ -3793,6 +3817,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
             ? gv_timing::Begin(GetD3D12Provider(), deferred_command_list_,
                                {gv_timing::kRtKey, 0})
             : UINT32_MAX;
+    render_target_cache_->gv_pixel_shader_ = pixel_shader;
     const bool gv_rt_ok = render_target_cache_->Update(
         is_rasterization_done, normalized_depth_control, normalized_color_mask,
         *vertex_shader);

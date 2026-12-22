@@ -748,6 +748,14 @@ class TextureCache {
       texture_bindings_;
   std::array<std::array<uint32_t, 6>, xenos::kTextureFetchConstantCount>
       gv_binding_fetch_ = {};
+  struct GvBindingMemo {
+    uint64_t serial = 0;
+    std::array<uint32_t, 6> fetch;
+    TextureBinding binding;
+  };
+  static constexpr uint32_t kGvBindingMemos = 1024;
+  std::array<GvBindingMemo, kGvBindingMemos> gv_binding_memos_;
+  uint64_t gv_textures_serial_ = 1;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;

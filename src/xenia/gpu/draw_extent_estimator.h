@@ -38,7 +38,20 @@ class DrawExtentEstimator {
   uint32_t EstimateMaxY(bool try_to_estimate_vertex_max_y,
                         const Shader& vertex_shader);
 
+  // Game Vault: positions of the vertices of a draw with at most 6 of them,
+  // false if they can't be known on the CPU.
+  bool GvVertexPositions(const Shader& vertex_shader, uint32_t count,
+                         float (*positions_out)[4]);
+
  private:
+  class GvPositionExportSink : public ShaderInterpreter::ExportSink {
+   public:
+    void Export(ucode::ExportRegister export_register, const float* value,
+                uint32_t value_mask) override;
+    float position[4] = {};
+    uint32_t written = 0;
+    bool kill = false;
+  };
   class PositionYExportSink : public ShaderInterpreter::ExportSink {
    public:
     void Export(ucode::ExportRegister export_register, const float* value,

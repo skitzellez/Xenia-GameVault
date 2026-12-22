@@ -10,6 +10,7 @@
 #include "xenia/gpu/draw_extent_estimator.h"
 
 #include <cfloat>
+#include <cstring>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -69,6 +70,91 @@ void DrawExtentEstimator::PositionYExportSink::Export(
       vertex_kill_ = xe::memory::Reinterpret<uint32_t>(value[2]);
     }
   }
+}
+
+void DrawExtentEstimator::GvPositionExportSink::Export(
+    ucode::ExportRegister export_register, const float* value,
+    uint32_t value_mask) {
+  if (export_register == ucode::ExportRegister::kVSPosition) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (value_mask & (1u << i)) {
+        position[i] = value[i];
+      }
+    }
+    written |= value_mask;
+  } else if (export_register ==
+             ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
+    if (value_mask & 0b0100) {
+      kill = (xe::memory::Reinterpret<uint32_t>(value[2]) &
+              ~(UINT32_C(1) << 31)) != 0;
+    }
+  }
+}
+
+bool DrawExtentEstimator::GvVertexPositions(const Shader& vertex_shader,
+                                            uint32_t count,
+                                            float (*positions_out)[4]) {
+  const RegisterFile& regs = register_file_;
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  const bool indexed =
+      vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA;
+  if (vgt_draw_initiator.num_indices != count ||
+      (!indexed &&
+       vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex) ||
+      regs.Get<reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
+          xenos::VGTOutputPath::kTessellationEnable ||
+      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
+  const bool index_16 =
+      vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16;
+  xenos::Endian index_endian = vgt_dma_size.swap_mode;
+  const uint8_t* index_buffer = nullptr;
+  if (indexed) {
+    if (vgt_dma_size.num_words < count) {
+      return false;
+    }
+    if (index_16) {
+      if (index_endian == xenos::Endian::k8in32) {
+        index_endian = xenos::Endian::k8in16;
+      } else if (index_endian == xenos::Endian::k16in32) {
+        index_endian = xenos::Endian::kNone;
+      }
+    }
+    index_buffer = memory_.TranslatePhysical(regs[XE_GPU_REG_VGT_DMA_BASE] &
+                                             ~uint32_t(index_16 ? 1 : 3));
+  }
+  const uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  shader_interpreter_.SetShader(vertex_shader);
+  bool ok = true;
+  for (uint32_t i = 0; i < count && ok; ++i) {
+    uint32_t vertex_index = i;
+    if (indexed) {
+      vertex_index =
+          index_16
+              ? uint32_t(xenos::GpuSwap(
+                    reinterpret_cast<const uint16_t*>(index_buffer)[i],
+                    index_endian))
+              : xenos::GpuSwap(
+                    reinterpret_cast<const uint32_t*>(index_buffer)[i],
+                    index_endian) &
+                    0xFFFFFF;
+    }
+    vertex_index =
+        std::min(max_index,
+                 std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
+    GvPositionExportSink sink;
+    shader_interpreter_.SetExportSink(&sink);
+    shader_interpreter_.temp_registers()[0] = float(vertex_index);
+    shader_interpreter_.Execute();
+    ok = sink.written == 0b1111 && !sink.kill;
+    std::memcpy(positions_out[i], sink.position, sizeof(sink.position));
+  }
+  shader_interpreter_.SetExportSink(nullptr);
+  return ok;
 }
 
 uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {

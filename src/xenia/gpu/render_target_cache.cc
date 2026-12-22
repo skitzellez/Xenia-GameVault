@@ -24,6 +24,9 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/xenos.h"
 
+DEFINE_bool(gv_skip_same_moves, true, "Game Vault: do not copy EDRAM contents to a render target that has them already.", "GPU");
+DEFINE_bool(gv_skip_overwritten_moves, true, "Game Vault: do not copy EDRAM contents that the draw overwrites completely, as games do to clear the screen.", "GPU");
+DEFINE_bool(gv_known_stencil, true, "Game Vault: only copy the stencil bits that can differ between pixels.", "GPU");
 DEFINE_int32(gv_drop_msaa_transfers, 0, "Game Vault debugging: drop ownership transfers between different MSAA sample counts (1 = depth, 2 = color, 3 = both).", "GPU");
 DEFINE_bool(
     debug_msaa_2x_as_4x, false,
@@ -515,8 +518,316 @@ uint32_t RenderTargetCache::Transfer::AddRectangle(const Rectangle& rectangle,
 
 RenderTargetCache::~RenderTargetCache() { ShutdownCommon(); }
 
+std::atomic<uint64_t> gv_moves_skipped{0}, gv_move_tiles_skipped{0};
+
+void RenderTargetCache::GvTilesForget() {
+  for (uint32_t i = 0; i < xenos::kEdramTileCount; ++i) {
+    ++gv_tile_version_[i];
+  }
+  gv_tile_stencil_unknown_.fill(0xFF);
+  gv_tile_stencil_value_.fill(0);
+  gv_tile_depth_.fill(kGvDepthUnknown);
+}
+
+void RenderTargetCache::GvTilesKnown(
+    uint32_t base_tiles, uint32_t start_tiles_base_relative,
+    uint32_t length_tiles, uint32_t pitch_tiles,
+    xenos::MsaaSamples msaa_samples, uint32_t left, uint32_t top,
+    uint32_t right, uint32_t bottom, uint32_t depth, bool stencil,
+    uint8_t stencil_value) {
+  const uint32_t x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t y_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+  left <<= x_log2;
+  right <<= x_log2;
+  top <<= y_log2;
+  bottom <<= y_log2;
+  // Surfaces are padded to whole tiles: nothing is in the end of the last
+  // column when most of it is covered.
+  if (right > (pitch_tiles - 1) * xenos::kEdramTileWidthSamples +
+                  xenos::kEdramTileWidthSamples / 2) {
+    right = pitch_tiles * xenos::kEdramTileWidthSamples;
+  }
+  for (uint32_t i = 0; i < length_tiles; ++i) {
+    const uint32_t relative = start_tiles_base_relative + i;
+    const uint32_t tile_left =
+        relative % pitch_tiles * xenos::kEdramTileWidthSamples;
+    const uint32_t tile_right = tile_left + xenos::kEdramTileWidthSamples;
+    const uint32_t tile_top =
+        relative / pitch_tiles * xenos::kEdramTileHeightSamples;
+    const uint32_t tile_bottom = tile_top + xenos::kEdramTileHeightSamples;
+    if (tile_right <= left || tile_left >= right || tile_bottom <= top ||
+        tile_top >= bottom) {
+      continue;
+    }
+    const uint32_t tile =
+        (base_tiles + relative) & (xenos::kEdramTileCount - 1);
+    if (tile_left >= left && tile_top >= top && tile_bottom <= bottom &&
+        tile_right <= right) {
+      if (depth != kGvDepthUnknown) {
+        gv_tile_depth_[tile] = depth;
+      }
+      if (stencil) {
+        gv_tile_stencil_unknown_[tile] = 0;
+        gv_tile_stencil_value_[tile] = stencil_value;
+      }
+    }
+  }
+}
+
+bool RenderTargetCache::GvGetOverwrite(
+    reg::RB_DEPTHCONTROL depth_control, uint32_t normalized_color_mask,
+    const Shader& vertex_shader, uint32_t rts_used,
+    uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples,
+    GvOverwrite& out) {
+  const RegisterFile& regs = register_file_;
+  const auto draw = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  const bool rectangle = draw.prim_type == xenos::PrimitiveType::kRectangleList;
+  const uint32_t count = draw.num_indices;
+  if (!(rectangle && count == 3) &&
+      !(draw.prim_type == xenos::PrimitiveType::kTriangleList && count == 6)) {
+    return false;
+  }
+  if ((depth_control.z_enable &&
+       depth_control.zfunc != xenos::CompareFunction::kAlways) ||
+      (depth_control.stencil_enable &&
+       (depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+        (depth_control.backface_enable && !rectangle)))) {
+    return false;
+  }
+  const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  const Shader* pixel_shader = gv_pixel_shader_;
+  if (pixel_shader &&
+      (!pixel_shader->is_ucode_analyzed() || pixel_shader->kills_pixels() ||
+       rb_colorcontrol.alpha_to_mask_enable ||
+       (rb_colorcontrol.alpha_test_enable &&
+        rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways))) {
+    return false;
+  }
+  const bool z_written = depth_control.z_enable && depth_control.z_write_enable;
+  if (depth_control.stencil_enable &&
+      depth_control.stencilzpass == xenos::StencilOp::kReplace) {
+    const auto ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+    if (ref_mask.stencilwritemask == 0xFF) {
+      out.stencil = true;
+      out.stencil_value = uint8_t(ref_mask.stencilref);
+    }
+  }
+  const uint32_t colors_used = rts_used >> 1;
+  out.all = !(rts_used & 1) || (z_written && out.stencil);
+  if (colors_used & (colors_used - 1)) {
+    out.all = false;
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((colors_used & (1u << i)) &&
+        (((normalized_color_mask >> (4 * i)) & 0xF) != 0xF ||
+         (regs[reg::RB_BLENDCONTROL::rt_register_indices[i]] & 0x1FFF1FFF) !=
+             0x00010001)) {
+      out.all = false;
+    }
+  }
+  if (!out.all && !out.stencil && !z_written) {
+    return false;
+  }
+
+  float v[6][4];
+  if (!draw_extent_estimator_.GvVertexPositions(vertex_shader, count, v)) {
+    return false;
+  }
+  const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+  const auto mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  const float vp[6] = {
+      vte.vport_x_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
+                            : 1.0f,
+      vte.vport_x_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
+                             : 0.0f,
+      vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
+                            : 1.0f,
+      vte.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
+                             : 0.0f,
+      vte.vport_z_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE)
+                            : 1.0f,
+      vte.vport_z_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET)
+                             : 0.0f};
+  const auto clip = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  if (!clip.clip_disable && clip.ucp_ena) {
+    return false;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    if (v[i][3] != 1.0f || !(std::abs(v[i][0]) < 65536.0f) ||
+        !(std::abs(v[i][1]) < 65536.0f)) {
+      return false;
+    }
+    if (!clip.clip_disable && !(v[i][2] >= 0.0f && v[i][2] <= 1.0f)) {
+      return false;
+    }
+    if (v[i][2] != v[0][2]) {
+      return false;
+    }
+    v[i][0] = v[i][0] * vp[0] + vp[1];
+    v[i][1] = v[i][1] * vp[2] + vp[3];
+  }
+  float left = v[0][0], right = left, top = v[0][1], bottom = top;
+  for (uint32_t i = 1; i < count; ++i) {
+    left = std::min(left, v[i][0]);
+    right = std::max(right, v[i][0]);
+    top = std::min(top, v[i][1]);
+    bottom = std::max(bottom, v[i][1]);
+  }
+  if (!(left < right) || !(top < bottom)) {
+    return false;
+  }
+  // Every triangle must be made of 3 corners, and two of them of the opposite
+  // halves.
+  uint32_t missing[2] = {};
+  for (uint32_t t = 0; t < count / 3; ++t) {
+    uint32_t corners = 0;
+    for (uint32_t i = t * 3; i < t * 3 + 3; ++i) {
+      const bool is_right = v[i][0] == right, is_bottom = v[i][1] == bottom;
+      if ((!is_right && v[i][0] != left) || (!is_bottom && v[i][1] != top)) {
+        return false;
+      }
+      corners |= 1u << (uint32_t(is_right) | (uint32_t(is_bottom) << 1));
+    }
+    if (xe::bit_count(corners) != 3) {
+      return false;
+    }
+    missing[t] = 0b1111 & ~corners;
+    if (!rectangle) {
+      const float* a = v[t * 3];
+      const float* b = v[t * 3 + 1];
+      const float* d = v[t * 3 + 2];
+      // Y goes down.
+      const bool ccw = (b[0] - a[0]) * (d[1] - a[1]) -
+                           (b[1] - a[1]) * (d[0] - a[0]) <
+                       0.0f;
+      const bool front = ccw == (mode.face == 0);
+      if (front ? mode.cull_front : mode.cull_back) {
+        return false;
+      }
+    }
+  }
+  if (!rectangle && (missing[0] | missing[1]) != 0b1001 &&
+      (missing[0] | missing[1]) != 0b0110) {
+    return false;
+  }
+  if (mode.vtx_window_offset_enable) {
+    const auto offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    left += offset.window_x_offset;
+    right += offset.window_x_offset;
+    top += offset.window_y_offset;
+    bottom += offset.window_y_offset;
+  }
+  if (regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
+      xenos::PixelCenter::kD3DZero) {
+    left += 0.5f;
+    right += 0.5f;
+    top += 0.5f;
+    bottom += 0.5f;
+  }
+  if (!clip.clip_disable) {
+    // Clipped to the viewport: only simple if nothing is outside.
+    const float half_x = std::abs(vp[0]), half_y = std::abs(vp[2]);
+    const float extra =
+        regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero
+            ? 0.5f
+            : 0.0f;
+    if (!vte.vport_x_scale_ena || !vte.vport_y_scale_ena ||
+        mode.vtx_window_offset_enable) {
+      return false;
+    }
+    left = std::max(left, vp[1] - half_x + extra);
+    right = std::min(right, vp[1] + half_x + extra);
+    top = std::max(top, vp[3] - half_y + extra);
+    bottom = std::min(bottom, vp[3] + half_y + extra);
+  }
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  const float s_left = float(scissor.offset[0]);
+  const float s_top = float(scissor.offset[1]);
+  const float s_right = s_left + float(scissor.extent[0]);
+  const float s_bottom = s_top + float(scissor.extent[1]);
+  // Pixels are set at their centers, samples of them anywhere inside.
+  const bool msaa = msaa_samples != xenos::MsaaSamples::k1X;
+  const auto edge = [msaa](float value, bool up) {
+    return msaa ? (up ? std::ceil(value) : std::floor(value))
+                : std::ceil(value - 0.5f);
+  };
+  const auto pixels = [](float value, float lo, float hi) {
+    return uint32_t(std::min(std::max(value, lo), hi));
+  };
+  out.left = pixels(edge(left, true), s_left, s_right);
+  out.top = pixels(edge(top, true), s_top, s_bottom);
+  out.right = pixels(edge(right, false), s_left, s_right);
+  out.bottom = pixels(edge(bottom, false), s_top, s_bottom);
+  out.outer_left = pixels(std::floor(left), s_left, s_right);
+  out.outer_top = pixels(std::floor(top), s_top, s_bottom);
+  out.outer_right = pixels(std::ceil(right), s_left, s_right);
+  out.outer_bottom = pixels(std::ceil(bottom), s_top, s_bottom);
+  if (out.left >= out.right || out.top >= out.bottom) {
+    return false;
+  }
+  // The end of the last tile column of the surface is only padding.
+  const uint32_t x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t pitch_samples =
+      pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples;
+  if ((out.right << x_log2) >
+      pitch_samples - xenos::kEdramTileWidthSamples / 2) {
+    out.right = std::max(out.right, pitch_samples >> x_log2);
+  }
+  const float z = v[0][2] * vp[4] + vp[5];
+  if (z_written && !(pixel_shader && pixel_shader->writes_depth()) &&
+      !mode.poly_offset_front_enable && !mode.poly_offset_back_enable &&
+      !mode.poly_offset_para_enable && (z == 0.0f || z == 1.0f)) {
+    out.depth =
+        z == 0.0f ? 0
+        : regs.Get<reg::RB_DEPTH_INFO>().depth_format ==
+                xenos::DepthRenderTargetFormat::kD24FS8
+            ? xenos::Float32To20e4(1.0f, true)
+            : 0xFFFFFF;
+  }
+  return true;
+}
+
+void RenderTargetCache::GvTilesWritten(RenderTarget& render_target,
+                                       uint32_t start_tiles_base_relative,
+                                       uint32_t length_tiles,
+                                       uint32_t stencil_written,
+                                       bool depth_written) {
+  const uint32_t start =
+      render_target.key().base_tiles + start_tiles_base_relative;
+  for (uint32_t i = 0; i < length_tiles; ++i) {
+    const uint32_t tile = (start + i) & (xenos::kEdramTileCount - 1);
+    render_target.gv_tile_version[tile] = ++gv_tile_version_[tile];
+    gv_tile_stencil_unknown_[tile] |= uint8_t(stencil_written);
+    if (depth_written) {
+      gv_tile_depth_[tile] = kGvDepthUnknown;
+    }
+  }
+}
+
+void RenderTargetCache::GvMarkWritten(uint32_t written,
+                                      uint32_t stencil_written) {
+  if (!(written & ~gv_last_written_) &&
+      !(stencil_written & ~gv_last_stencil_written_)) {
+    return;
+  }
+  gv_last_written_ |= written;
+  gv_last_stencil_written_ |= stencil_written;
+  uint32_t remaining = written & 0x1F, i;
+  while (xe::bit_scan_forward(remaining, &i)) {
+    remaining &= remaining - 1;
+    if (last_update_used_render_targets_[i]) {
+      GvTilesWritten(*last_update_used_render_targets_[i], 0,
+                     gv_last_lengths_[i], i ? 0xFF : stencil_written,
+                     i || (written & 0x100));
+    }
+  }
+}
+
 void RenderTargetCache::InitializeCommon() {
   assert_true(ownership_ranges_.empty());
+  gv_tile_version_.fill(0);
+  GvTilesForget();
   ownership_ranges_.emplace(
       std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
       std::forward_as_tuple(xenos::kEdramTileCount, RenderTargetKey(),
@@ -536,6 +847,7 @@ void RenderTargetCache::InitializeCommon() {
 }
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
+  GvTilesForget();
   ownership_ranges_.clear();
   gv_last_targets_height_ = 0;
   if (!shutting_down) {
@@ -889,9 +1201,50 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       gv_targets.formats[i] = resource_formats[i];
     }
   }
-  if (gv_last_targets_height_ && height_used <= gv_last_targets_height_ &&
+  // What the draw writes.
+  uint32_t gv_written = depth_and_color_rts_used_bits & ~uint32_t(1);
+  uint32_t gv_stencil_written = 0;
+  if (depth_and_color_rts_used_bits & 1) {
+    if (normalized_depth_control.stencil_enable) {
+      const auto& dc = normalized_depth_control;
+      if (dc.stencilfail != xenos::StencilOp::kKeep ||
+          dc.stencilzpass != xenos::StencilOp::kKeep ||
+          dc.stencilzfail != xenos::StencilOp::kKeep ||
+          (dc.backface_enable &&
+           (dc.stencilfail_bf != xenos::StencilOp::kKeep ||
+            dc.stencilzpass_bf != xenos::StencilOp::kKeep ||
+            dc.stencilzfail_bf != xenos::StencilOp::kKeep))) {
+        gv_stencil_written = regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask;
+        if (dc.backface_enable) {
+          gv_stencil_written |=
+              regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF)
+                  .stencilwritemask;
+        }
+      }
+    }
+    if (gv_stencil_written) {
+      gv_written |= 1;
+    }
+    if (normalized_depth_control.z_enable &&
+        normalized_depth_control.z_write_enable) {
+      gv_written |= 0x101;
+    }
+  }
+  gv_cutout_valid_ = false;
+  GvOverwrite gv_overwrite;
+  const bool gv_is_overwrite =
+      cvars::gv_skip_overwritten_moves && !interlock_barrier_only &&
+      !scale_native && !IsDrawResolutionScaled() &&
+      GvGetOverwrite(normalized_depth_control, normalized_color_mask,
+                     vertex_shader, depth_and_color_rts_used_bits,
+                     pitch_tiles_at_32bpp, msaa_samples, gv_overwrite);
+  if (!gv_is_overwrite) {
+    gv_overwrite.all = false;
+  }
+  if (!gv_is_overwrite && gv_last_targets_height_ && height_used <= gv_last_targets_height_ &&
       are_accumulated_render_targets_valid_ && !interlock_barrier_only &&
       !std::memcmp(&gv_targets, &gv_last_targets_, sizeof(gv_targets))) {
+    GvMarkWritten(gv_written, gv_stencil_written);
     return true;
   }
   gv_last_targets_height_ = 0;
@@ -1015,6 +1368,58 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_bit_index = rt_base_index.second;
+    gv_last_lengths_[rt_bit_index] = rt_lengths_tiles[i];
+    if (gv_overwrite.all) {
+      // Only the tiles really drawn to, and nothing of what gets overwritten.
+      if (!gv_cutout_valid_) {
+        gv_cutout_valid_ = true;
+        gv_cutout_.x_pixels = gv_overwrite.left;
+        gv_cutout_.y_pixels = gv_overwrite.top;
+        gv_cutout_.width_pixels = gv_overwrite.right - gv_overwrite.left;
+        gv_cutout_.height_pixels = gv_overwrite.bottom - gv_overwrite.top;
+      }
+      const uint32_t gv_64bpp = (rts_are_64bpp >> rt_bit_index) & 1;
+      const uint32_t gv_pitch = pitch_tiles_at_32bpp << gv_64bpp;
+      const uint32_t gv_y_log2 =
+          uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+      const uint32_t gv_column =
+          std::min((gv_overwrite.outer_left << msaa_samples_x_log2) /
+                       xenos::kEdramTileWidthSamples,
+                   pitch_tiles_at_32bpp - 1)
+          << gv_64bpp;
+      const uint32_t gv_column_end =
+          std::min(((gv_overwrite.outer_right << msaa_samples_x_log2) +
+                    xenos::kEdramTileWidthSamples - 1) /
+                       xenos::kEdramTileWidthSamples,
+                   pitch_tiles_at_32bpp)
+          << gv_64bpp;
+      const uint32_t gv_row = (gv_overwrite.outer_top << gv_y_log2) /
+                              xenos::kEdramTileHeightSamples;
+      const uint32_t gv_row_end =
+          ((gv_overwrite.outer_bottom << gv_y_log2) +
+           xenos::kEdramTileHeightSamples - 1) /
+          xenos::kEdramTileHeightSamples;
+      const bool gv_whole_rows = !gv_column && gv_column_end == gv_pitch;
+      for (uint32_t row = gv_row; row < gv_row_end;
+           row = gv_whole_rows ? gv_row_end : row + 1) {
+        const uint32_t gv_start = row * gv_pitch + gv_column;
+        if (gv_start >= rt_lengths_tiles[i]) {
+          break;
+        }
+        const uint32_t gv_end = std::min(
+            (gv_whole_rows ? gv_row_end - 1 : row) * gv_pitch + gv_column_end,
+            rt_lengths_tiles[i]);
+        if (gv_end <= gv_start) {
+          continue;
+        }
+        ChangeOwnership(rt_keys[rt_bit_index], gv_start, gv_end - gv_start,
+                        &last_update_transfers_[rt_bit_index], &gv_cutout_);
+        GvTilesWritten(*rts[rt_bit_index], gv_start, gv_end - gv_start,
+                       rt_bit_index ? 0xFF : gv_stencil_written,
+                       rt_bit_index || (gv_written & 0x100));
+      }
+      continue;
+    }
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only
                         ? nullptr
@@ -1048,6 +1453,17 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     last_update_used_render_targets_[i] =
         (depth_and_color_rts_used_bits & (uint32_t(1) << i)) ? rts[i] : nullptr;
+  }
+  gv_last_written_ = 0;
+  gv_last_stencil_written_ = 0;
+  if (!gv_overwrite.all) {
+    GvMarkWritten(gv_written, gv_stencil_written);
+  }
+  if (gv_is_overwrite && (depth_and_color_rts_used_bits & 1)) {
+    GvTilesKnown(edram_bases[0], 0, gv_last_lengths_[0], pitch_tiles_at_32bpp,
+                 msaa_samples, gv_overwrite.left, gv_overwrite.top,
+                 gv_overwrite.right, gv_overwrite.bottom, gv_overwrite.depth,
+                 gv_overwrite.stencil, gv_overwrite.stencil_value);
   }
   if (are_accumulated_render_targets_valid_) {
     // Check if the only re-enabling a previously bound render target.
@@ -1115,7 +1531,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   }
 
   gv_last_targets_ = gv_targets;
-  gv_last_targets_height_ = cvars::gv_same_render_targets ? height_used : 0;
+  gv_last_targets_height_ =
+      cvars::gv_same_render_targets && !gv_overwrite.all ? height_used : 0;
   return true;
 }
 
@@ -1691,6 +2108,20 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     ChangeOwnership(
         color_render_target_key, color_clear_start_tiles_base_relative,
         color_clear_length_tiles, &color_transfers_out, &clear_rectangle);
+    GvTilesWritten(*color_render_target, color_clear_start_tiles_base_relative,
+                   color_clear_length_tiles, 0xFF, true);
+  }
+  if (depth_render_target) {
+    GvTilesWritten(*depth_render_target, depth_clear_start_tiles_base_relative,
+                   depth_clear_length_tiles, 0xFF, true);
+    GvTilesKnown(resolve_info.depth_original_base,
+                 depth_clear_start_tiles_base_relative,
+                 depth_clear_length_tiles, pitch_tiles_at_32bpp, msaa_samples,
+                 clear_rectangle.x_pixels, clear_rectangle.y_pixels,
+                 clear_rectangle.x_pixels + clear_rectangle.width_pixels,
+                 clear_rectangle.y_pixels + clear_rectangle.height_pixels,
+                 resolve_info.rb_depth_clear >> 8, true,
+                 uint8_t(resolve_info.rb_depth_clear));
   }
   return true;
 }
@@ -1731,6 +2162,8 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   }
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
+  GvTilesForget();
+  render_target->gv_tile_version = gv_tile_version_;
   ownership_ranges_.clear();
   gv_last_targets_height_ = 0;
   ownership_ranges_.emplace(
@@ -1896,6 +2329,13 @@ void RenderTargetCache::ChangeOwnership(
       dest.is_depth && !dest.scale_native &&
       GetPath() == Path::kHostRenderTargets &&
       IsHostDepthEncodingDifferent(dest.GetDepthFormat());
+  RenderTarget* gv_dest = nullptr;
+  if (transfers_append_out) {
+    auto gv_dest_it = render_targets_.find(dest);
+    if (gv_dest_it != render_targets_.end()) {
+      gv_dest = gv_dest_it->second;
+    }
+  }
   auto change_ownership_in_extent = [&](uint32_t extent_start,
                                         uint32_t extent_end) {
     // The map contains consecutive ranges, merged if the adjacent ones are the
@@ -1942,11 +2382,51 @@ void RenderTargetCache::ChangeOwnership(
         if (!transfer_source.IsEmpty() && transfer_source != dest) {
           uint32_t transfer_end_tiles =
               std::min(it->second.end_tiles, extent_end);
-          if (!resolve_clear_cutout ||
-              Transfer::GetRangeRectangles(it->first, transfer_end_tiles,
-                                           dest.base_tiles, dest_pitch_tiles,
-                                           dest.msaa_samples, dest_is_64bpp,
-                                           nullptr, resolve_clear_cutout)) {
+          uint32_t transfer_start_tiles = it->first;
+          if (gv_dest && cvars::gv_skip_same_moves) {
+            // Leave out what the destination has already.
+            const uint32_t gv_all = transfer_end_tiles - transfer_start_tiles;
+            while (transfer_start_tiles < transfer_end_tiles &&
+                   gv_dest->gv_tile_version[transfer_start_tiles] ==
+                       gv_tile_version_[transfer_start_tiles]) {
+              ++transfer_start_tiles;
+            }
+            while (transfer_start_tiles < transfer_end_tiles &&
+                   gv_dest->gv_tile_version[transfer_end_tiles - 1] ==
+                       gv_tile_version_[transfer_end_tiles - 1]) {
+              --transfer_end_tiles;
+            }
+            if (transfer_start_tiles == transfer_end_tiles) {
+              gv_moves_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            gv_move_tiles_skipped.fetch_add(
+                gv_all - (transfer_end_tiles - transfer_start_tiles),
+                std::memory_order_relaxed);
+          }
+          if (transfer_start_tiles < transfer_end_tiles &&
+              (!resolve_clear_cutout ||
+               Transfer::GetRangeRectangles(
+                   transfer_start_tiles, transfer_end_tiles, dest.base_tiles,
+                   dest_pitch_tiles, dest.msaa_samples, dest_is_64bpp, nullptr,
+                   resolve_clear_cutout))) {
+            bool gv_known = false;
+            uint32_t gv_known_depth = 0;
+            uint8_t gv_unknown = 0xFF, gv_value = 0;
+            if (dest.is_depth && cvars::gv_known_stencil) {
+              gv_unknown = 0;
+              gv_value = gv_tile_stencil_value_[transfer_start_tiles];
+              for (uint32_t i = transfer_start_tiles; i < transfer_end_tiles;
+                   ++i) {
+                gv_unknown |= gv_tile_stencil_unknown_[i] |
+                              (gv_tile_stencil_value_[i] ^ gv_value);
+              }
+              gv_known_depth = gv_tile_depth_[transfer_start_tiles];
+              gv_known = !gv_unknown && gv_known_depth != kGvDepthUnknown;
+              for (uint32_t i = transfer_start_tiles;
+                   gv_known && i < transfer_end_tiles; ++i) {
+                gv_known = gv_tile_depth_[i] == gv_known_depth;
+              }
+            }
             RenderTargetKey transfer_host_depth_source =
                 host_depth_encoding_different
                     ? it->second.GetHostDepthRenderTarget(dest.GetDepthFormat())
@@ -1956,7 +2436,13 @@ void RenderTargetCache::ChangeOwnership(
               transfer_host_depth_source = RenderTargetKey();
             }
             if (!transfers_append_out->empty() &&
-                transfers_append_out->back().end_tiles == it->first &&
+                transfers_append_out->back().end_tiles ==
+                    transfer_start_tiles &&
+                transfers_append_out->back().gv_known == gv_known &&
+                (!gv_known ||
+                 (transfers_append_out->back().gv_known_depth ==
+                      gv_known_depth &&
+                  transfers_append_out->back().gv_stencil_value == gv_value)) &&
                 transfers_append_out->back().source->key() == transfer_source &&
                 ((transfers_append_out->back().host_depth_source == nullptr) ==
                  transfer_host_depth_source.IsEmpty()) &&
@@ -1965,7 +2451,10 @@ void RenderTargetCache::ChangeOwnership(
                      transfer_host_depth_source)) {
               // Extend the last transfer if, for example, transferring color,
               // but host depth is different.
-              transfers_append_out->back().end_tiles = transfer_end_tiles;
+              Transfer& gv_back = transfers_append_out->back();
+              gv_back.end_tiles = transfer_end_tiles;
+              gv_back.gv_stencil_unknown |=
+                  gv_unknown | (gv_back.gv_stencil_value ^ gv_value);
             } else {
               auto transfer_source_rt_it =
                   render_targets_.find(transfer_source);
@@ -1981,11 +2470,15 @@ void RenderTargetCache::ChangeOwnership(
                                    render_targets_.end() &&
                                !transfer_host_depth_source_rt_it->second);
                   transfers_append_out->emplace_back(
-                      it->first, transfer_end_tiles,
+                      transfer_start_tiles, transfer_end_tiles,
                       transfer_source_rt_it->second,
                       transfer_host_depth_source_rt_it != render_targets_.end()
                           ? transfer_host_depth_source_rt_it->second
                           : nullptr);
+                  transfers_append_out->back().gv_stencil_unknown = gv_unknown;
+                  transfers_append_out->back().gv_stencil_value = gv_value;
+                  transfers_append_out->back().gv_known = gv_known;
+                  transfers_append_out->back().gv_known_depth = gv_known_depth;
                 }
               }
             }
@@ -2022,6 +2515,12 @@ void RenderTargetCache::ChangeOwnership(
         }
       }
       it = it_next;
+    }
+    if (gv_dest) {
+      // Everything here is in the destination now.
+      std::copy(gv_tile_version_.begin() + extent_start,
+                gv_tile_version_.begin() + extent_end,
+                gv_dest->gv_tile_version.begin() + extent_start);
     }
   };
   // start_tiles_base_relative may already be in the next 11 bits - wrap the

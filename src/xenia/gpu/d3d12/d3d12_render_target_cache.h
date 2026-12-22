@@ -723,6 +723,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // resolve_clear_rectangle is expected to be provided by
   // PrepareHostRenderTargetsResolveClear which should do all the needed size
   // bound checks.
+  // Game Vault: moves of depth known to be the same everywhere are only clears,
+  // done here and taken out of the lists.
+  void GvClearKnown(uint32_t render_target_count,
+                    RenderTarget* const* render_targets,
+                    std::vector<Transfer>* transfers,
+                    const Transfer::Rectangle* cutout);
+  std::vector<D3D12_RECT> gv_clear_rects_;
   void PerformTransfersAndResolveClears(
       uint32_t render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,

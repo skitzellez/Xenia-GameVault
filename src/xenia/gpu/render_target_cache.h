@@ -10,6 +10,8 @@
 #ifndef XENIA_GPU_RENDER_TARGET_CACHE_H_
 #define XENIA_GPU_RENDER_TARGET_CACHE_H_
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -40,6 +42,9 @@ DECLARE_bool(snorm16_render_target_full_range);
 
 namespace xe {
 namespace gpu {
+
+// Game Vault: counted for the log.
+extern std::atomic<uint64_t> gv_moves_skipped, gv_move_tiles_skipped;
 
 class RenderTargetCache {
  public:
@@ -237,6 +242,9 @@ class RenderTargetCache {
   uint32_t GvDryPredict(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
                         uint32_t normalized_color_mask, uint32_t* depth_and_color_formats_out);
 
+  // Game Vault: the pixel shader of the draw Update is called for.
+  const Shader* gv_pixel_shader_ = nullptr;
+
  protected:
   RenderTargetCache(const RegisterFile& register_file, const Memory& memory,
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,
@@ -379,6 +387,8 @@ class RenderTargetCache {
     // Game Vault: when it was last asked for, and its GPU memory (TrimUnused).
     uint64_t gv_last_used_ms = 0;
     uint64_t gv_bytes = 0;
+    // Game Vault: which contents of each EDRAM tile it has (gv_tile_version_).
+    std::array<uint32_t, xenos::kEdramTileCount> gv_tile_version = {};
 
    protected:
     RenderTarget(RenderTargetKey key) : key_(key) {}
@@ -392,6 +402,12 @@ class RenderTargetCache {
     uint32_t end_tiles;
     RenderTarget* source;
     RenderTarget* host_depth_source;
+    // Game Vault: the stencil bits not set here are gv_stencil_value everywhere.
+    uint8_t gv_stencil_unknown = 0xFF;
+    uint8_t gv_stencil_value = 0;
+    // The whole range has one depth and stencil value: it is cleared to that.
+    bool gv_known = false;
+    uint32_t gv_known_depth = 0;
     Transfer(uint32_t start_tiles, uint32_t end_tiles, RenderTarget* source,
              RenderTarget* host_depth_source)
         : start_tiles(start_tiles),
@@ -576,6 +592,15 @@ class RenderTargetCache {
 
   void ResetAccumulatedRenderTargets() {
     are_accumulated_render_targets_valid_ = false;
+  }
+  // Not needed inside this rectangle by the moves of the last update.
+  Transfer::Rectangle gv_cutout_ = {};
+  bool gv_cutout_valid_ = false;
+  std::vector<Transfer>* gv_last_update_transfers() {
+    return last_update_transfers_;
+  }
+  RenderTarget* const* last_update_used_render_targets() const {
+    return last_update_used_render_targets_;
   }
   RenderTarget* const* last_update_accumulated_render_targets() const {
     assert_true(GetPath() == Path::kHostRenderTargets);
@@ -795,6 +820,47 @@ class RenderTargetCache {
   // last_update_accumulated_render_targets_ - it's not beneficial or even
   // incorrect to keep the previously bound render targets.
   bool are_accumulated_render_targets_valid_ = false;
+
+  // Game Vault: the contents of the EDRAM, whichever render target they are in.
+  // The version of a tile changes when something is written to it: a render
+  // target that has the current version already needs no copying. Stencil bits
+  // known to be the same in the whole tile need no copying bit by bit.
+  std::array<uint32_t, xenos::kEdramTileCount> gv_tile_version_;
+  std::array<uint8_t, xenos::kEdramTileCount> gv_tile_stencil_unknown_;
+  std::array<uint8_t, xenos::kEdramTileCount> gv_tile_stencil_value_;
+  // 24 bits of depth, or kGvDepthUnknown.
+  static constexpr uint32_t kGvDepthUnknown = UINT32_MAX;
+  std::array<uint32_t, xenos::kEdramTileCount> gv_tile_depth_;
+  // A draw that sets every pixel of a rectangle, whatever was there.
+  struct GvOverwrite {
+    // Everything bound is overwritten completely in the rectangle.
+    bool all = false;
+    bool stencil = false;
+    uint8_t stencil_value = 0;
+    uint32_t depth = kGvDepthUnknown;
+    // Pixels surely overwritten, and touched at all.
+    uint32_t left, top, right, bottom;
+    uint32_t outer_left, outer_top, outer_right, outer_bottom;
+  };
+  bool GvGetOverwrite(reg::RB_DEPTHCONTROL depth_control,
+                      uint32_t normalized_color_mask,
+                      const Shader& vertex_shader, uint32_t rts_used,
+                      uint32_t pitch_tiles_at_32bpp,
+                      xenos::MsaaSamples msaa_samples, GvOverwrite& out);
+  void GvTilesKnown(uint32_t base_tiles, uint32_t start_tiles_base_relative,
+                    uint32_t length_tiles, uint32_t pitch_tiles,
+                    xenos::MsaaSamples msaa_samples, uint32_t left,
+                    uint32_t top, uint32_t right, uint32_t bottom,
+                    uint32_t depth, bool stencil, uint8_t stencil_value);
+  void GvTilesForget();
+  void GvTilesWritten(RenderTarget& render_target,
+                      uint32_t start_tiles_base_relative, uint32_t length_tiles,
+                      uint32_t stencil_written, bool depth_written);
+  // The written targets of the last update marked already.
+  uint32_t gv_last_lengths_[1 + xenos::kMaxColorRenderTargets] = {};
+  uint32_t gv_last_written_ = 0;
+  uint32_t gv_last_stencil_written_ = 0;
+  void GvMarkWritten(uint32_t written, uint32_t stencil_written);
 
   struct GvSameTargets {
     uint32_t bits, pitch, msaa, scale_native, rts_are_64bpp;

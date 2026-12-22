@@ -65,6 +65,10 @@ class D3D12CommandProcessor final : public CommandProcessor {
 #include "../pm4_command_processor_declare.h"
 #undef OVERRIDING_BASE_CMDPROCESSOR
  public:
+  const uint32_t* GvGuestWords(uint32_t address) {
+    return reinterpret_cast<const uint32_t*>(
+        memory_->TranslatePhysical(address));
+  }
   explicit D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
                                  kernel::KernelState* kernel_state);
   ~D3D12CommandProcessor();
