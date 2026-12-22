@@ -118,6 +118,7 @@ static void GvRecordFrame(Presenter& presenter) {
 void Presenter::FatalErrorHostGpuLossCallback(
     [[maybe_unused]] bool is_responsible,
     [[maybe_unused]] bool statically_from_ui_thread) {
+  if (gv_lost_at_start_hook && gv_lost_at_start_hook()) return;
   xe::FatalError("Graphics device lost (probably due to an internal error)");
 }
 

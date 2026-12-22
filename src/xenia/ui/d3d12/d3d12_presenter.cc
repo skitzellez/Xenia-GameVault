@@ -9,6 +9,7 @@
 
 #include "xenia/ui/d3d12/d3d12_presenter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -18,6 +19,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/gv_perf.h"
 #include "xenia/base/gv_display.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -45,6 +47,12 @@ DEFINE_bool(gv_smooth_motion, false,
             "Smooth motion: games that run at 30 fps are shown at 60 (60 at 120 on a 120 Hz TV) with a made picture "
             "between each two of the game's. Buttons react about one TV refresh later.",
             "Display");
+DEFINE_bool(gv_smooth_motion_any_speed, true,
+            "Smooth motion also for games that do not hold 30 fps: every refresh of the TV gets its own picture.",
+            "Display");
+DEFINE_int32(gv_test_lose_start, 0, "Game Vault testing: lose the graphics device at the first picture, this many starts long.",
+             "Display");
+DEFINE_uint32(gv_screen_buffers, 3, "Game Vault: pictures the display queue can hold (3 to 5).", "Display");
 DEFINE_bool(gv_present_never_waits, true,
             "Game Vault: showing a picture never holds up the thread that made it.", "Display");
 DEFINE_bool(gv_smooth_motion_only_made, false,
@@ -59,6 +67,8 @@ namespace d3d12 {
 std::atomic<uint64_t> gv_present_count{0}, gv_present_ns{0};
 // how long finished game pictures waited before they were painted
 std::atomic<uint64_t> gv_ready_count{0}, gv_ready_us{0};
+int gv_start_try = 0;                    // which try of this start it is (App.cpp)
+static uint64_t gv_shown_total = 0;
 uint64_t gv_smooth_made_total() { return GvSmoothMotion::made_total(); }
 std::string gv_smooth_status(double seconds) { return GvSmoothMotion::TakeStatus(seconds); }
 
@@ -340,7 +350,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
                      ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
                      : 0)));
     if (swap_chain_resized) {
-      for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
+      for (uint32_t i = 0; i < paint_context_.gv_buffers; ++i) {
         if (FAILED(paint_context_.swap_chain->GetBuffer(
                 i, IID_PPV_ARGS(&paint_context_.swap_chain_buffers[i])))) {
           swap_chain_resized = false;
@@ -370,7 +380,8 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     swap_chain_desc.SampleDesc.Count = 1;
     swap_chain_desc.SampleDesc.Quality = 0;
     swap_chain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    swap_chain_desc.BufferCount = UINT(PaintContext::kSwapChainBufferCount);
+    paint_context_.gv_buffers = std::clamp(cvars::gv_screen_buffers, uint32_t(3), PaintContext::kSwapChainBufferCount);
+    swap_chain_desc.BufferCount = paint_context_.gv_buffers;
     // DXGI_SCALING_STRETCH may cause the content to "shake" while resizing,
     // with relayout done for the guest output twice visually rather than once,
     // and the UI becoming stretched and then jumping to normal. If it's
@@ -450,7 +461,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
       return SurfacePaintConnectResult::kFailure;
     }
     if (gv_present_waitable_) {
-      paint_context_.swap_chain->SetMaximumFrameLatency(PaintContext::kSwapChainBufferCount);
+      paint_context_.swap_chain->SetMaximumFrameLatency(paint_context_.gv_buffers);
     }
     // From now on, in case of any failure, DestroySwapChain must be called
     // before returning.
@@ -458,12 +469,12 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     paint_context_.swap_chain_height = new_swap_chain_height;
     paint_context_.swap_chain_allows_tearing =
         (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
-    for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
+    for (uint32_t i = 0; i < paint_context_.gv_buffers; ++i) {
       if (FAILED(paint_context_.swap_chain->GetBuffer(
               i, IID_PPV_ARGS(&paint_context_.swap_chain_buffers[i])))) {
         XELOGE(
             "D3D12Presenter: Failed to get buffer {} of a {}-buffer swap chain",
-            i, PaintContext::kSwapChainBufferCount);
+            i, paint_context_.gv_buffers);
         paint_context_.DestroySwapChain();
         return SurfacePaintConnectResult::kFailure;
       }
@@ -479,7 +490,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
   rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
   rtv_desc.Texture2D.MipSlice = 0;
   rtv_desc.Texture2D.PlaneSlice = 0;
-  for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
+  for (uint32_t i = 0; i < paint_context_.gv_buffers; ++i) {
     ID3D12Resource* swap_chain_buffer =
         paint_context_.swap_chain_buffers[i].Get();
     rtv_desc.Format = kSwapChainFormat;
@@ -598,17 +609,18 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
     if (index != UINT32_MAX) picture = guest_output_resources_[index].second;
   }
   if (!gv_smooth_motion_) gv_smooth_motion_ = std::make_unique<GvSmoothMotion>();
-  UINT interval = 1;
-  if (!picture || !gv_smooth_motion_->OnPicture(provider_, picture.Get(), kGuestOutputInternalState, interval)) {
-    return GvPaintAndPresentOnce(execute_ui_drawers);
-  }
+  GvSmoothMotion::Plan plan;
+  if (picture) gv_smooth_motion_->OnPicture(provider_, picture.Get(), kGuestOutputInternalState, plan);
+  if (!plan.count) return plan.nothing ? PaintResult::kPresented : GvPaintAndPresentOnce(execute_ui_drawers);
   // The made picture now (it takes the place of anything still waiting), the game's own one `interval` refreshes later:
   // the display queue does the waiting, no thread sleeps for it.
-  gv_paint_instead_ = gv_smooth_motion_->made();
-  GvPaintAndPresentOnce(execute_ui_drawers);
-  if (!cvars::gv_smooth_motion_only_made) gv_paint_instead_ = nullptr;
-  gv_sync_interval_ = interval;
-  const PaintResult result = GvPaintAndPresentOnce(execute_ui_drawers);
+  PaintResult result = PaintResult::kPresented;
+  for (int i = 0; i < plan.count; ++i) {
+    if (plan.show[i].made || !cvars::gv_smooth_motion_only_made) gv_paint_instead_ = plan.show[i].made;
+    gv_sync_interval_ = plan.show[i].interval;
+    result = GvPaintAndPresentOnce(execute_ui_drawers);
+    if (result != PaintResult::kPresented) break;
+  }
   gv_sync_interval_ = 0;
   gv_paint_instead_ = nullptr;
   return result;
@@ -1239,6 +1251,10 @@ Presenter::PaintResult D3D12Presenter::GvPaintAndPresentOnce(
   // fullscreen is ever used in, the allow tearing flag must not be passed in
   // fullscreen, but DXGI fullscreen is largely unneeded with the flip
   // presentation model used in Direct3D 12).
+  if (gv_start_try < cvars::gv_test_lose_start && !gv_present_count) {
+    Microsoft::WRL::ComPtr<ID3D12Device5> device_5;
+    if (SUCCEEDED(provider_.GetDevice()->QueryInterface(IID_PPV_ARGS(&device_5)))) device_5->RemoveDevice();
+  }
   const auto gv_present_start = std::chrono::steady_clock::now();
   HRESULT present_result = paint_context_.swap_chain->Present(
       gv_sync_interval_,
@@ -1251,9 +1267,14 @@ Presenter::PaintResult D3D12Presenter::GvPaintAndPresentOnce(
                                 std::chrono::steady_clock::now() - gv_present_start)
                                 .count());
   ++gv_present_count;
+  if (SUCCEEDED(present_result)) ++gv_shown_total;
   if (gv_smooth_motion_) {
     DXGI_FRAME_STATISTICS gv_stats = {};
-    if (SUCCEEDED(paint_context_.swap_chain->GetFrameStatistics(&gv_stats))) gv_smooth_motion_->OnStatistics(gv_stats);
+    UINT gv_last = 0;
+    if (SUCCEEDED(paint_context_.swap_chain->GetFrameStatistics(&gv_stats)) &&
+        SUCCEEDED(paint_context_.swap_chain->GetLastPresentCount(&gv_last))) {
+      gv_smooth_motion_->OnStatistics(gv_stats, gv_last);
+    }
   }
   if (cvars::gv_vblank_display_lock) {
     DXGI_FRAME_STATISTICS gv_stats = {};
@@ -1268,8 +1289,12 @@ Presenter::PaintResult D3D12Presenter::GvPaintAndPresentOnce(
   if (present_result == DXGI_ERROR_DEVICE_REMOVED ||
       present_result == DXGI_ERROR_DEVICE_RESET) {
     // Game Vault: the reason and what DRED recorded (d3d12_dred)
-    XELOGE("Game Vault: graphics device lost on present, reason {:08X}",
-           uint32_t(provider_.GetDevice()->GetDeviceRemovedReason()));
+    XELOGE("Game Vault: graphics device lost on present, reason {:08X}, present said {:08X}, {} pictures shown before, "
+           "{} ms after the start, {}x{}, {} buffers",
+           uint32_t(provider_.GetDevice()->GetDeviceRemovedReason()), uint32_t(present_result), gv_shown_total,
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 gv_perf::process_start).count(),
+           paint_context_.swap_chain_width, paint_context_.swap_chain_height, paint_context_.gv_buffers);
     if (gv_device_lost_hook) gv_device_lost_hook("device lost on present");
     provider_.LogDeviceRemovedData();
   }

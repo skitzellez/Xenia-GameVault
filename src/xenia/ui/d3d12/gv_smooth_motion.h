@@ -13,10 +13,13 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/gv_display.h"
 #include "xenia/base/logging.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
+
+DECLARE_bool(gv_smooth_motion_any_speed);
 
 namespace xe {
 namespace ui {
@@ -33,15 +36,25 @@ class GvSmoothMotion {
     if (!pictures && !other) return "";
     return fmt::format(
         "Game Vault: smooth motion: {:.0f} game pictures + {:.0f} made a second ({:.0f}/s only for a menu), {:.2f} ms "
-        "between pictures, TV {:.2f} Hz, {:.2f} ms of graphics work each, stepped back {} times{}",
+        "between pictures, TV {:.2f} Hz, {:.2f} ms of graphics work each, stepped back {} times{}; any speed: {:.0f} game pictures shown as {:.0f} a second, {:.1f} not needed; of {:.0f} refreshes {:.0f} got a new picture",
         pictures / seconds, made / seconds, other / seconds, said_average_ / 1000.0, said_rate_ / 1000.0,
-        said_chip_ / 1000.0, said_rests_.load(), said_failed_ ? ", FAILED" : "");
+        said_chip_ / 1000.0, said_rests_.load(), said_failed_ ? ", FAILED" : "",
+        said_any_pictures_.exchange(0) / seconds, said_any_.exchange(0) / seconds, said_nothing_.exchange(0) / seconds,
+        said_refreshes_.exchange(0) / seconds, said_shown_.exchange(0) / seconds);
   }
   static void NoteOther() { ++said_other_; }
   static uint64_t made_total() { return made_total_; }
 
   // The TV's refresh, from the frame statistics of the swap chain.
-  void OnStatistics(const DXGI_FRAME_STATISTICS& s) {
+  void OnStatistics(const DXGI_FRAME_STATISTICS& s, UINT last_present) {
+    waiting_ = int(last_present - s.PresentCount);
+    if (seen_refresh_ && s.SyncRefreshCount > seen_refresh_ && s.SyncRefreshCount - seen_refresh_ < 60 &&
+        s.PresentCount >= seen_present_) {
+      said_refreshes_ += int(s.SyncRefreshCount - seen_refresh_);
+      said_shown_ += int(s.PresentCount - seen_present_);
+    }
+    seen_refresh_ = s.SyncRefreshCount;
+    seen_present_ = s.PresentCount;
     if (stats_.SyncQPCTime.QuadPart && s.SyncRefreshCount > stats_.SyncRefreshCount &&
         s.SyncRefreshCount - stats_.SyncRefreshCount < 30) {
       const double p = double(s.SyncQPCTime.QuadPart - stats_.SyncQPCTime.QuadPart) /
@@ -57,8 +70,17 @@ class GvSmoothMotion {
     last_time_ = 0;
   }
 
-  // A new game picture. True: made() is to be shown first, then the game's picture `interval` refreshes later.
-  bool OnPicture(const D3D12Provider& provider, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, UINT& interval) {
+  // What to show for a new game picture. count 0: the picture itself, right away; or nothing at all when `nothing`
+  // (the refreshes up to the next one have their pictures already).
+  struct Plan {
+    int count = 0;
+    bool nothing = false;
+    struct {
+      ID3D12Resource* made;   // null: the game's picture
+      UINT interval;          // refreshes after the one before it; 0: right away, in place of anything still waiting
+    } show[3];
+  };
+  void OnPicture(const D3D12Provider& provider, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, Plan& plan) {
     const int64_t now = gv_display::Qpc();
     const double took = last_time_ ? double(now - last_time_) / double(gv_display::QpcFrequency()) : 0.0;
     last_time_ = now;
@@ -94,22 +116,78 @@ class GvSmoothMotion {
     ++said_pictures_;
     said_average_ = int(average_ * 1e6);
     said_rate_ = period_ ? int(1e3 / period_) : 0;
-    if (failed_ || !picture) return false;
-    if (!Prepare(provider, picture)) return false;
-    interval = UINT(whole / 2 > 0 ? whole / 2 : 1);
-    const bool make = on_ && have_older_;
-    if (!Record(provider, picture, state, make, 1.0f - float(interval) / float(whole > 1 ? whole : 2))) return false;
+    if (failed_ || !picture || !Prepare(provider, picture)) return;
+    float at[3];
+    int made = 0;
+    const bool any = !on_ && cvars::gv_smooth_motion_any_speed && have_older_ && PlanAnySpeed(now, took, period, plan, at, made);
+    if (!any) next_refresh_ = 0;
+    if (on_ && have_older_) {
+      // the common case, half (or less) of the refresh rate exactly: one made picture, then the game's own
+      const UINT interval = UINT(whole / 2 > 0 ? whole / 2 : 1);
+      at[made++] = 1.0f - float(interval) / float(whole > 1 ? whole : 2);
+      plan.count = 2;
+      plan.show[0] = {out_[0].resource.Get(), 0};
+      plan.show[1] = {nullptr, interval};
+    }
+    if (!on_ && !any && average_ && average_ < period * 1.08) {   // as fast as the TV: nothing to prepare
+      have_older_ = false;
+      return;
+    }
+    if (!Record(provider, picture, state, made, at)) {
+      plan = {};
+      return;
+    }
     have_older_ = true;
-    if (make) ++said_made_, ++made_total_;
-    return make;
+    said_made_ += made;
+    made_total_ += made;
+    if (any) said_any_ += plan.count, ++said_any_pictures_;
+    if (plan.nothing) ++said_nothing_;
   }
-
-  ID3D12Resource* made() const { return out_.resource.Get(); }
 
   void Shutdown() { WaitIdle(); }
   ~GvSmoothMotion() { WaitIdle(); }
 
  private:
+  // Any other speed: each refresh of the TV gets the picture of its own moment, a little behind the game. A refresh at V
+  // shows the game as it was at V - delay_, between the last two pictures (which came at `now - took` and `now`).
+  bool PlanAnySpeed(int64_t now_ticks, double took, double period, Plan& plan, float* at, int& made) {
+    const double frequency = double(gv_display::QpcFrequency());
+    const double now = double(now_ticks) / frequency, sync = double(stats_.SyncQPCTime.QuadPart) / frequency;
+    spread_ += (std::abs(took - average_) - spread_) * 0.1;
+    const bool fits = period_ && steady_ > 8 && average_ > period * 1.12 && average_ < period * 3.2 &&
+                      took < average_ * 2.5 && now - sync < 0.25 && now > sync;
+    if (!fits) return false;
+    // Long enough that the refreshes up to the next game picture are always covered; it changes slowly, as a change
+    // makes everything move a little faster or slower.
+    double want = average_ + 1.5 * spread_ + 0.003;
+    if (want < 0.004) want = 0.004;
+    if (want > 0.060) want = 0.060;
+    delay_ = delay_ && next_refresh_ ? delay_ + (want - delay_) * 0.02 : want;
+    const auto time_of = [&](int64_t n) { return sync + double(n - int64_t(stats_.SyncRefreshCount)) * period; };
+    int64_t n = int64_t(stats_.SyncRefreshCount) + int64_t(std::floor((now + 0.002 - sync) / period)) + 1;
+    const int64_t last = n + 1;           // two may wait while one is on the screen: the display queue holds three
+    const bool behind = waiting_ > 2;   // more waits than planned (the chip was late): start over with what is due
+    if (next_refresh_ > n && next_refresh_ < n + 4 && !behind) n = next_refresh_;
+    for (; plan.count < 3 && n <= last; ++n) {
+      double t = (time_of(n) - delay_ - (now - took)) / took;
+      if (t > 1.0 + 0.02 && plan.count) break;
+      if (t > 1.02) break;
+      if (t < 0.0) t = 0.0;
+      auto& show = plan.show[plan.count];
+      show.interval = plan.count || !behind ? 1 : 0;
+      if (t > 0.96) {
+        show.made = nullptr;
+      } else {
+        show.made = out_[made].resource.Get();
+        at[made++] = float(t);
+      }
+      ++plan.count;
+    }
+    next_refresh_ = n;
+    plan.nothing = !plan.count;
+    return true;
+  }
+
   template <typename T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
   static constexpr uint32_t kLevels = 5, kInFlight = 4, kViews = 6;
@@ -186,7 +264,7 @@ class GvSmoothMotion {
     for (auto& h : hud_) ok &= Make(device, h, lw[0], lh[0], one, true);
     ok &= Make(device, wide_, lw[0], lh[0], one, true);
     ok &= Make(device, camera_, 1, 1, four, true);
-    ok &= Make(device, out_, width_, height_, format_, true, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    for (auto& o : out_) ok &= Make(device, o, width_, height_, format_, true, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (!ok) return Fail("no memory");
 
     // The same passes for each picture; what is older and newer swaps every time.
@@ -215,7 +293,7 @@ class GvSmoothMotion {
       }
       add(kHud, &lo[0], &ln[0], &hud_[p ^ 1], &camera_, nullptr, &hud_[p], lw[0], lh[0]);
       add(kWiden, &hud_[p], nullptr, nullptr, nullptr, nullptr, &wide_, lw[0], lh[0]);
-      add(kMid, &history_[p ^ 1], &history_[p], &step_[0], &camera_, &wide_, &out_, width_, height_);
+      for (auto& o : out_) add(kMid, &history_[p ^ 1], &history_[p], &step_[0], &camera_, &wide_, &o, width_, height_);
     }
     D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                             UINT(passes_[0].size() * 2 * kViews),
@@ -308,7 +386,7 @@ class GvSmoothMotion {
     list_->ResourceBarrier(1, &b);
   }
 
-  bool Record(const D3D12Provider& provider, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, bool make, float t) {
+  bool Record(const D3D12Provider& provider, ID3D12Resource* picture, D3D12_RESOURCE_STATES state, int make, const float* t) {
     const uint64_t turn = fence_value_ + 1;
     const uint32_t slot = uint32_t(turn % kInFlight);
     if (turn > kInFlight && fence_->GetCompletedValue() < turn - kInFlight) {
@@ -331,6 +409,7 @@ class GvSmoothMotion {
     if (FAILED(allocators_[slot]->Reset()) || FAILED(list_->Reset(allocators_[slot].Get(), nullptr))) {
       return Fail("command list");
     }
+    copied_[slot] = picture;   // the presenter lets go of it as soon as the game changes its picture size
     parity_ ^= 1;
     if (make) list_->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
     Change(picture, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -345,13 +424,13 @@ class GvSmoothMotion {
     const UINT step = provider.GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_GPU_DESCRIPTOR_HANDLE at = views_->GetGPUDescriptorHandleForHeapStart();
     at.ptr += UINT64(parity_) * passes.size() * kViews * step;
-    const size_t count = make ? passes.size() : kLevels;   // the brightness levels are always kept up to date
+    const size_t count = make ? passes.size() - 3 + make : kLevels;   // the brightness levels are always kept up to date
     for (size_t i = 0; i < count; ++i, at.ptr += UINT64(kViews) * step) {
       const Pass& pass = passes[i];
       float c[8];
       std::memcpy(c, pass.c, sizeof(c));
-      if (pass.shader == kMid) c[6] = t;
-      const D3D12_RESOURCE_STATES rest = pass.out == &out_ ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : kRest;
+      if (pass.shader == kMid) c[6] = t[pass.out - out_];
+      const D3D12_RESOURCE_STATES rest = pass.shader == kMid ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : kRest;
       Change(pass.out->resource.Get(), rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       list_->SetPipelineState(pipelines_[pass.shader].Get());
       list_->SetComputeRootDescriptorTable(0, at);
@@ -381,23 +460,27 @@ class GvSmoothMotion {
   ComPtr<ID3D12DescriptorHeap> views_;
   ComPtr<ID3D12CommandAllocator> allocators_[kInFlight];
   ComPtr<ID3D12GraphicsCommandList> list_;
+  ComPtr<ID3D12Resource> copied_[kInFlight];
   ComPtr<ID3D12Fence> fence_;
   ComPtr<ID3D12QueryHeap> queries_;
   ComPtr<ID3D12Resource> times_;
   HANDLE event_ = nullptr;
   uint64_t fence_value_ = 0, chip_frequency_ = 0;
-  Texture history_[2], luma_[2][kLevels], step_[kLevels], raw_[kLevels], hud_[2], wide_, camera_, out_;
+  Texture history_[2], luma_[2][kLevels], step_[kLevels], raw_[kLevels], hud_[2], wide_, camera_, out_[3];
   std::vector<Pass> passes_[2];
   UINT width_ = 0, height_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   uint32_t parity_ = 0;
   bool have_older_ = false, failed_ = false, on_ = false, slot_made_[kInFlight] = {};
   DXGI_FRAME_STATISTICS stats_ = {};
-  double period_ = 0, average_ = 0, chip_ms_ = 0;
+  double period_ = 0, average_ = 0, chip_ms_ = 0, spread_ = 0.002, delay_ = 0;
+  int64_t next_refresh_ = 0;
+  int waiting_ = 0;
+  UINT seen_refresh_ = 0, seen_present_ = 0;
   int64_t last_time_ = 0, on_since_ = 0, rest_until_ = 0, rest_ = 0;
   int steady_ = 0;
   static inline std::atomic<int> said_pictures_{0}, said_made_{0}, said_other_{0}, said_average_{0}, said_rate_{0},
-      said_chip_{0}, said_rests_{0};
+      said_chip_{0}, said_rests_{0}, said_any_{0}, said_any_pictures_{0}, said_nothing_{0}, said_refreshes_{0}, said_shown_{0};
   static inline std::atomic<bool> said_failed_{false};
   static inline std::atomic<uint64_t> made_total_{0};
 };

@@ -190,7 +190,11 @@ class D3D12Presenter final : public Presenter {
     PaintContext(const PaintContext& paint_context) = delete;
     PaintContext& operator=(const PaintContext& paint_context) = delete;
 
-    static constexpr uint32_t kSwapChainBufferCount = 3;
+    // Game Vault: room for five.
+    static constexpr uint32_t kSwapChainBufferCount = 5;
+    uint32_t gv_buffers = 3;   // used of them (gv_screen_buffers)
+    // Pictures painted from: the mailbox's and smooth motion's own.
+    static constexpr uint32_t kGvPaintRefCount = kGuestOutputMailboxSize + 4;
 
     enum RTVIndex : UINT {
       // Swap chain buffers - updated when creating the swap chain
@@ -214,7 +218,7 @@ class D3D12Presenter final : public Presenter {
       // Intermediate textures - the last usage is
       // guest_output_intermediate_texture_paint_last_usage_.
       kViewIndexGuestOutputIntermediate0Srv =
-          kViewIndexGuestOutput0Srv + kGuestOutputMailboxSize,
+          kViewIndexGuestOutput0Srv + kGvPaintRefCount,
 
       kViewCount = kViewIndexGuestOutputIntermediate0Srv +
                    kMaxGuestOutputPaintEffects - 1,
@@ -267,7 +271,7 @@ class D3D12Presenter final : public Presenter {
     // needed, is replaced with the new one, awaiting the completion of the last
     // paint usage.
     std::array<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>,
-               kGuestOutputMailboxSize>
+               kGvPaintRefCount>
         guest_output_resource_paint_refs;
 
     // Current intermediate textures for guest output painting, refreshed when

@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <unknwn.h>
 
+#include <atomic>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,6 +48,7 @@ std::string gv_requested_home;
 #include "xenia/base/logging.h"
 #include "xenia/config.h"
 #include "xenia/ui/imgui_dialog.h"
+#include "xenia/ui/presenter.h"
 
 // A launcher in the package may start Xenia from this module (XeniaTopMain, beside wWinMain) and pass this table.
 struct XeniaBaseApi {
@@ -107,8 +110,48 @@ struct __declspec(uuid("5CA296B2-2C25-4D22-B785-B885C8201E6A")) GvStorageItemHan
   virtual HRESULT __stdcall Create(DWORD access, DWORD sharing, DWORD options, void* oplock, HANDLE* handle) = 0;
 };
 
+namespace xe::ui::d3d12 { extern int gv_start_try; }
+
 namespace {
 UWP::AppLaunchState launch_state;
+
+// Game Vault: the console sometimes takes the graphics device away before the first picture, mostly several starts in a
+// row; the game then just did not open. Xenia starts itself again with the same link, 3 times at most.
+constexpr std::wstring_view kStartAgain = L"gv-start-again ";
+std::wstring gv_start_link;   // (never written to a file: it can hold the sign-in of a shared folder)
+std::atomic<bool> gv_starting_again{false};
+
+winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
+  int32_t why = -1;
+  try {
+    why = int32_t(co_await CoreApplication::RequestRestartAsync(arguments));
+  } catch (const winrt::hresult_error& error) {
+    why = error.code().value;
+  }
+  // only here when it was refused
+  XELOGE("Game Vault: starting again was refused ({:08X})", uint32_t(why));
+  if (why != int32_t(AppRestartFailureReason::RestartPending)) {
+    xe::FatalError("Graphics device lost (probably due to an internal error)");
+  }
+}
+
+bool GvLostAtStart() {
+  if (gv_starting_again) return true;
+  const int next = xe::ui::d3d12::gv_start_try + 1;
+  if (xe::logging::GetFrameNumber() > 0 || gv_start_link.empty() || next > 3) return false;
+  if (gv_starting_again.exchange(true)) return true;
+  XELOGW("Game Vault: the graphics device was lost before the game began, starting again (try {} of 3)", next);
+  xe::FlushLog();
+  std::wstring arguments = std::wstring(kStartAgain) + std::to_wstring(next) + L" " + gv_start_link;
+  auto run = [arguments]() { GvStartAgain(arguments); };
+  try {
+    CoreApplication::MainView().CoreWindow().Dispatcher().RunAsync(CoreDispatcherPriority::High, run);
+  } catch (...) {
+    gv_starting_again = false;
+    return false;
+  }
+  return true;
+}
 
 // Game Vault (Xenia for Game Vault): the launcher shares the game file through the console and sends the
 // token with the link. Opened here, Xenia reads the game through that handle (xe::filesystem shared file):
@@ -286,7 +329,19 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
       UWP::SetDPI(displayInfo.LogicalDpi());
     }
 
+    // Game Vault: is the window really in front while the graphics start? (a device lost at the first picture)
+    static std::atomic<int> changes{0};
+    auto core_window = CoreWindow::GetForCurrentThread();
+    core_window.VisibilityChanged([](CoreWindow const&, VisibilityChangedEventArgs const& e) {
+      if (++changes < 20) XELOGI("Game Vault: window {}", e.Visible() ? "visible" : "hidden");
+    });
+    core_window.Activated([](CoreWindow const&, WindowActivatedEventArgs const& e) {
+      if (++changes < 20) XELOGI("Game Vault: window activation {}", int(e.WindowActivationState()));
+    });
+
     UWP::StartXenia();
+    XELOGI("Game Vault: try {} of this start, window visible {}, activation mode {}", xe::ui::d3d12::gv_start_try + 1,
+           core_window.Visible(), int(core_window.ActivationMode()));
 
     try {
       XELOGI(
@@ -338,12 +393,26 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
       const winrt::Windows::ApplicationModel::Core::CoreApplicationView& v,
       const winrt::Windows::ApplicationModel::Activation::IActivatedEventArgs&
           args) {
-    if (args.Kind() == winrt::Windows::ApplicationModel::Activation::
-                           ActivationKind::Protocol) {
-      auto protocol_args =
-          args.as<winrt::Windows::ApplicationModel::Activation::
-                      ProtocolActivatedEventArgs>();
-      auto query = protocol_args.Uri().QueryParsed();
+    using winrt::Windows::ApplicationModel::Activation::ActivationKind;
+    winrt::Windows::Foundation::Uri link{nullptr};
+    if (args.Kind() == ActivationKind::Protocol) {
+      link = args.as<winrt::Windows::ApplicationModel::Activation::ProtocolActivatedEventArgs>().Uri();
+      xe::ui::d3d12::gv_start_try = 0;
+    } else if (args.Kind() == ActivationKind::Launch) {
+      const std::wstring text{
+          args.as<winrt::Windows::ApplicationModel::Activation::LaunchActivatedEventArgs>().Arguments()};
+      if (text.starts_with(kStartAgain) && text.size() > kStartAgain.size() + 2) {
+        try {
+          link = winrt::Windows::Foundation::Uri(text.substr(kStartAgain.size() + 2));
+          xe::ui::d3d12::gv_start_try = text[kStartAgain.size()] - L'0';
+        } catch (const winrt::hresult_error&) {
+        }
+      }
+    }
+    if (link) {
+      gv_start_link = link.RawUri();
+      xe::ui::gv_lost_at_start_hook = &GvLostAtStart;
+      auto query = link.QueryParsed();
       std::vector<std::pair<std::string, std::string>> arguments;
       arguments.reserve(query.Size());
       winrt::hstring disctoken, netcred;

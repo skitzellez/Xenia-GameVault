@@ -51,6 +51,11 @@ DECLARE_bool(present_render_pass_clear);
 namespace xe {
 namespace ui {
 
+// Game Vault: the graphics device was lost before the game showed anything. True: the app starts itself again, nothing
+// more to do here. Set by the UWP app.
+inline bool (*gv_lost_at_start_hook)() = nullptr;
+
+
 class Presenter;
 class Window;
 class Win32Window;

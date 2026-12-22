@@ -39,13 +39,13 @@ float lum(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 #define UNSEEN 0.1
 #endif
 #ifndef EDGE
-#define EDGE 3.0
+#define EDGE 5.0
 #endif
 #ifndef GLOB
 #define GLOB 0.9
 #endif
 #ifndef OCCL
-#define OCCL 1.0
+#define OCCL 1.5
 #endif
 #ifndef HUDT
 #define HUDT 0.5
@@ -88,6 +88,36 @@ float lum(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 #endif
 #ifndef PREV
 #define PREV 1
+#endif
+#ifndef HBIG
+#define HBIG 0.02
+#endif
+#ifndef HTOL
+#define HTOL 0.5
+#endif
+#ifndef HUP
+#define HUP 0.3
+#endif
+#ifndef HDOWN
+#define HDOWN 0.4
+#endif
+#ifndef HREST
+#define HREST 0.8
+#endif
+#ifndef GAM
+#define GAM 1
+#endif
+#ifndef NORM
+#define NORM 0
+#endif
+#ifndef DARK
+#define DARK 0.5
+#endif
+#ifndef FALL0
+#define FALL0 0.5
+#endif
+#ifndef FALL1
+#define FALL1 2.0
 #endif
 #ifndef STILL
 #define STILL 0.9
@@ -230,8 +260,8 @@ groupshared float2 g_best[64];
   float cam = length(tex3.Load(int3(0, 0, 0)).xy);
   float r = old;
   if (cam > 4) {   // nothing to learn while the picture stands still
-    if (big > 0.03) r = abs(ha - hb) < big * 0.35 ? old + 0.3 : old * 0.4;
-    else r = old * 0.8;
+    if (big > HBIG) r = abs(ha - hb) < big * HTOL ? old + HUP : old * HDOWN;
+    else r = old * HREST;
   }
   out0[id.xy] = saturate(r);
 }
@@ -269,13 +299,15 @@ groupshared float2 g_best[64];
     if (old) continue;
     seen[seen_n++] = v;
     float2 pa = p - v * t, pb = p + v * (1 - t);
-    float e = 0; float3 a0 = 0, b1 = 0;
+    float e = 0, light = 0; float3 a0 = 0, b1 = 0;
     bool ina = all(pa > 0) && all(pa < c0.xy), inb = all(pb > 0) && all(pb < c0.xy);
     [unroll] for (int k = 0; k < 5; k++) {
       static const float2 o[5] = { float2(0, 0), float2(-WIDE, -WIDE), float2(WIDE, -WIDE), float2(-WIDE, WIDE), float2(WIDE, WIDE) };
       float3 a = tex0.SampleLevel(lin, (pa + o[k]) * c0.zw, 0).rgb;
       float3 b = tex1.SampleLevel(lin, (pb + o[k]) * c0.zw, 0).rgb;
-      e += dot(abs(a - b), float3(1, 1, 1)) * (k == 0 ? 2.0 : 1.0);
+      float3 da3 = GAM ? abs(sqrt(a) - sqrt(b)) : abs(a - b);
+      e += dot(da3, float3(1, 1, 1)) * (k == 0 ? 2.0 : 1.0) / (NORM > 0 ? NORM + dot(a + b, float3(0.33, 0.33, 0.33)) : 1.0);
+      light += dot(a + b, float3(0.16, 0.16, 0.16));
       if (k == 0) { a0 = a; b1 = b; }
     }
     if (n != 9 && dot(v, v) > 4) {   // something that stays in place covers it there
@@ -290,11 +322,22 @@ groupshared float2 g_best[64];
     }
     if (!ina || !inb) { e = min(e, EDGE); if (ina) b1 = a0; else if (inb) a0 = b1; else e = 9; }
     if (n < 9 && n != 4) e += VOTE * length(p / CELL - (b0 + int2(n % 3 - 1, n / 3 - 1)) - 0.5);
+    e += DARK * saturate(1 - light / 5 / 0.15);
     if (n == 9) e *= STILL;
     if (n == 10) e *= GLOB;
     if (e < bestE) { bestE = e; A = a0; B = b1; }
   }
   float3 r = lerp(A, B, t);
+  if (FALL1 < 90) {   // nothing fits here: a soft picture along the steps around instead of puzzle pieces
+    float2 vs = tex2.SampleLevel(lin, p * c0.zw, 0).xy;
+    float2 sa = p - vs * t, sb = p + vs * (1 - t);
+    // a side outside the picture or under something that stays in place says nothing
+    float wa = all(sa > 0) && all(sa < c0.xy) ? (1 - t) * saturate(1 - tex4.SampleLevel(lin, sa * c0.zw, 0).r / HUDT) : 0;
+    float wb = all(sb > 0) && all(sb < c0.xy) ? t * saturate(1 - tex4.SampleLevel(lin, sb * c0.zw, 0).r / HUDT) : 0;
+    float3 soft = (tex0.SampleLevel(lin, sa * c0.zw, 0).rgb * wa + tex1.SampleLevel(lin, sb * c0.zw, 0).rgb * wb +
+                   lerp(tex0.Load(int3(id.xy, 0)).rgb, tex1.Load(int3(id.xy, 0)).rgb, t) * 0.02) / (wa + wb + 0.02);
+    r = lerp(r, soft, saturate((bestE - FALL0) / (FALL1 - FALL0)));
+  }
   // where the steps around fit badly nothing is known about the motion: the newer picture as it is, no puzzle
   float bad = 0;
   for (int m = 0; m < 9; m++) bad += tex2.Load(int3(clamp(b0 + int2(m % 3 - 1, m / 3 - 1) * 2, int2(0, 0), btop), 0)).z / 9;
