@@ -438,6 +438,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
+    // A normal end: being near the memory limit did not close the game (spartan_tracker.cc).
+    DeleteFileW((std::wstring(winrt::to_hstring(UWP::GetLocalState())) + L"\\gv_scale_risk.txt").c_str());
     if (UWP::ShouldReturnToFrontend()) {
       try {
         XELOGI("UWP returning to launch frontend");
