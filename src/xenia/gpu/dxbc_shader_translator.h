@@ -184,7 +184,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
       uint32_t output_point_size : 1;
       // Dynamically indexable register count from SQ_PROGRAM_CNTL.
       uint32_t dynamic_addressable_register_count : 8;
-      uint32_t : 2;
+      // Game Vault: the shared memory is bound as a UAV because the pixel
+      // shader uses memexport (known without this if the vertex shader does).
+      uint32_t gv_shared_memory_uav : 1;
+      uint32_t : 1;
       // uint32_t 1.
       // Pipeline stage and input configuration.
       Shader::HostVertexShaderType host_vertex_shader_type
@@ -458,21 +461,6 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // Zero means no scale.
     uint32_t texture_integer_scale_bits[32];
 
-    // Game Vault (gv_compact_textures): what the fetch code otherwise works out
-    // for every sample from the fetch constant, the signs and the integer scale
-    // of the texture. result = round(sample * rounding) * scale + bias.
-    float gv_texture_scale[32][4];
-    float gv_texture_bias[32][4];
-    struct GvTexture {
-      // 1 / size of a 2D texture or of a cube face.
-      float inverse_size[2];
-      // LOD bias of the fetch constant, its gradient exponents included.
-      float lod_bias;
-      float rounding;
-    } gv_texture[32];
-    // Bits 0:3 - signed components, 4:7 - gamma components.
-    uint32_t gv_texture_flags[32];
-
     // Game Vault (gv_compact_output): the alpha test passes if alpha is within
     // the bounds, inverted (so also for NaN) if the last is 0xFFFFFFFF.
     float gv_alpha_test_bounds[2];
@@ -481,6 +469,23 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // sample) and how much of the dithering offset is subtracted from it.
     float gv_alpha_to_mask_offset_scale;
     float gv_alpha_to_mask_thresholds[4];
+
+    // Game Vault (gv_compact_textures): what the fetch code otherwise works out
+    // for every sample from the fetch constant, the signs and the integer scale
+    // of the texture. result = round(sample * rounding) * scale + bias.
+    // Last in the constants: only uploaded up to the last texture used.
+    struct GvTexture {
+      float scale[4];
+      float bias[4];
+      // 1 / size of a 2D texture or of a cube face.
+      float inverse_size[2];
+      // LOD bias of the fetch constant, its gradient exponents included.
+      float lod_bias;
+      float rounding;
+      // Bits 0:3 - signed components, 4:7 - gamma components.
+      uint32_t flags;
+      uint32_t padding[3];
+    } gv_textures[32];
 
    private:
     friend class DxbcShaderTranslator;
@@ -537,13 +542,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
 
       kTextureIntegerScaleBits,
 
-      kGvTextureScale,
-      kGvTextureBias,
-      kGvTexture,
-      kGvTextureFlags,
-
       kGvAlphaTest,
       kGvAlphaToMask,
+
+      kGvTextures,
 
       kCount,
     };
@@ -1241,7 +1243,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // User clip planes.
     kFloat4Array6,
     // Texture scales and biases.
-    kFloat4Array32,
+    kFloat4Array128,
     // Float constants - size written dynamically.
     kFloat4ConstantArray,
     // Bool constants, texture signedness, front/back stencil, render target
@@ -1387,6 +1389,15 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // Vector ALU or fetch result / scratch (since Xenos write masks can contain
   // swizzles).
   uint32_t system_temp_result_;
+  // Game Vault: reverses bytes in 16-bit halves of the words in
+  // value_temp & components if the condition is non-zero, then swaps the halves
+  // if the other condition is non-zero (gv_compact_vertex).
+  void GvSwapWords(uint32_t value_temp, uint32_t components,
+                   const dxbc::Src& is_8_in_16, const dxbc::Src& is_16_in_32);
+  bool GvCompactVertex() const;
+  // End of the buffer of the current vfetch_full in bytes, whether bytes in
+  // 16-bit halves and whether the halves are swapped.
+  uint32_t gv_vfetch_temp_ = UINT32_MAX;
   // Game Vault: samples a 2D or cube texture into system_temp_result_ and
   // brings the result to its guest range, gradients and formats prepared on the
   // CPU (gv_compact_textures).
@@ -1396,6 +1407,14 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // The part after sampling: gamma, rounding, scale and bias.
   void GvFinishTexture(uint32_t tfetch_index, uint32_t used_components,
                        bool check_gamma);
+  dxbc::Src GvTextureConstant(uint32_t tfetch_index, size_t offset,
+                              uint32_t swizzle) {
+    return LoadSystemConstant(
+        SystemConstants::Index::kGvTextures,
+        offsetof(SystemConstants, gv_textures) +
+            sizeof(SystemConstants::GvTexture) * tfetch_index + offset,
+        swizzle);
+  }
   void GvGammaToLinear(uint32_t tfetch_index, uint32_t used_components);
   // Game Vault: the texture setup this translation is for (gv_texture_setup slot), mask 0 if none.
   GvTextureSetup gv_texture_setup_;

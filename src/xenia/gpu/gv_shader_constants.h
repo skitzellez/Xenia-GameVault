@@ -24,9 +24,10 @@ inline bool GvUpdateTextureConstants(
     DxbcShaderTranslator::SystemConstants& constants, uint32_t index,
     const xenos::xe_gpu_texture_fetch_t& fetch, uint8_t signs,
     uint32_t integer_scale_bits) {
-  float scale[4], bias[4];
-  DxbcShaderTranslator::SystemConstants::GvTexture texture;
-  uint32_t flags = 0;
+  DxbcShaderTranslator::SystemConstants::GvTexture texture = {};
+  float(&scale)[4] = texture.scale;
+  float(&bias)[4] = texture.bias;
+  uint32_t& flags = texture.flags;
   // Rounding of normalized samples to 16 fractional bits. For other textures,
   // 2^60 - what has no fractional bits after that isn't changed by rounding.
   const bool is_rounded = (integer_scale_bits & (UINT32_C(1) << 24)) != 0;
@@ -66,16 +67,10 @@ inline bool GvUpdateTextureConstants(
   texture.lod_bias =
       float(fetch.lod_bias) * (1.0f / 32.0f) +
       0.5f * float(fetch.grad_exp_adjust_h + fetch.grad_exp_adjust_v);
-  if (constants.gv_texture_flags[index] == flags &&
-      !std::memcmp(constants.gv_texture_scale[index], scale, sizeof(scale)) &&
-      !std::memcmp(constants.gv_texture_bias[index], bias, sizeof(bias)) &&
-      !std::memcmp(&constants.gv_texture[index], &texture, sizeof(texture))) {
+  if (!std::memcmp(&constants.gv_textures[index], &texture, sizeof(texture))) {
     return false;
   }
-  constants.gv_texture_flags[index] = flags;
-  std::memcpy(constants.gv_texture_scale[index], scale, sizeof(scale));
-  std::memcpy(constants.gv_texture_bias[index], bias, sizeof(bias));
-  constants.gv_texture[index] = texture;
+  constants.gv_textures[index] = texture;
   return true;
 }
 

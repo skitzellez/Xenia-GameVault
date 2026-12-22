@@ -38,6 +38,7 @@ DEFINE_int32(gv_loop_cap, 0,
              "GPU.Debug");
 
 DECLARE_bool(gv_smart_multiply);
+DECLARE_bool(gv_compact_vertex);
 DEFINE_bool(gv_structured_loops, true,
             "Game Vault: shaders whose loops are simple (not nested, no jumps into or out of them) run them as real "
             "GPU loops, without jumping back to the start of the main loop (Halo 3 campaign: Xbox GPU hang).",
@@ -637,6 +638,17 @@ void DxbcShaderTranslator::StartVertexShader_LoadVertexIndex() {
     dxbc::Dest swap_temp_dest(dxbc::Dest::R(reg, 0b0010));
     dxbc::Src swap_temp_src(dxbc::Src::R(reg, dxbc::Src::kYYYY));
 
+    if (GvCompactVertex()) {
+      uint32_t endian_temp = PushSystemTemp();
+      dxbc::Src endian_temp_src(dxbc::Src::R(endian_temp));
+      a_.OpIAdd(dxbc::Dest::R(endian_temp, 0b0011), endian_src,
+                dxbc::Src::LU(1, 0, 0, 0));
+      a_.OpAnd(dxbc::Dest::R(endian_temp, 0b0011), endian_temp_src,
+               dxbc::Src::LU(2));
+      GvSwapWords(reg, 0b0001, endian_temp_src.Select(0),
+                  endian_temp_src.Select(1));
+      PopSystemTemp();
+    } else {
     // 8-in-16 or one half of 8-in-32.
     a_.OpSwitch(endian_src);
     a_.OpCase(dxbc::Src::LU(uint32_t(xenos::Endian::k8in16)));
@@ -663,6 +675,7 @@ void DxbcShaderTranslator::StartVertexShader_LoadVertexIndex() {
              swap_temp_src);
     a_.OpBreak();
     a_.OpEndSwitch();
+    }
 
     if (!uses_register_dynamic_addressing) {
       // Break register dependency.
@@ -1101,7 +1114,8 @@ void DxbcShaderTranslator::StartTranslation() {
   if (cvars::gv_pso_fake_tex_setup && is_pixel_shader() && !gv_texture_setup_.mask) {
     gv_texture_setup_.mask = UINT32_MAX;  // signs 0 = unsigned, no integer scale
   }
-  gv_track_values_ = cvars::gv_smart_multiply && is_pixel_shader() &&
+  gv_track_values_ = cvars::gv_smart_multiply &&
+                     (is_pixel_shader() || GvCompactVertex()) &&
                      !current_shader().uses_register_dynamic_addressing();
   for (auto& reg : gv_values_) reg.fill(GvValue());
   for (auto& reg : gv_versions_) reg.fill(1);
@@ -1235,6 +1249,7 @@ void DxbcShaderTranslator::StartTranslation() {
     system_temp_loop_count_ = PushSystemTemp(0b1111);
     system_temp_grad_h_lod_ = PushSystemTemp(0b1111);
     system_temp_grad_v_vfetch_address_ = PushSystemTemp(0b1111);
+    gv_vfetch_temp_ = GvCompactVertex() ? PushSystemTemp(0b0111) : UINT32_MAX;
     // Backward jump counter for the control flow guard.
     control_flow_guard_max_jumps_ = cvars::dxbc_control_flow_guard_max_jumps;
     if (control_flow_guard_max_jumps_) {
@@ -1272,6 +1287,25 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
 
   dxbc::Src flags_src(LoadFlagsSystemConstant());
 
+  if (GvCompactVertex()) {
+    // The same as below, without branches.
+    dxbc::Src position_src(dxbc::Src::R(system_temp_position_));
+    a_.OpAnd(dxbc::Dest::R(temp, 0b0111), flags_src,
+             dxbc::Src::LU(kSysFlag_XYDividedByW, kSysFlag_ZDividedByW,
+                           kSysFlag_WNotReciprocal, 0));
+    a_.OpDiv(dxbc::Dest::R(temp, 0b1000), dxbc::Src::LF(1.0f),
+             position_src.Select(3));
+    a_.OpMovC(dxbc::Dest::R(system_temp_position_, 0b1000),
+              dxbc::Src::R(temp, dxbc::Src::kZZZZ), position_src,
+              dxbc::Src::R(temp, dxbc::Src::kWWWW));
+    uint32_t multiplied_temp = PushSystemTemp();
+    a_.OpMul(dxbc::Dest::R(multiplied_temp, 0b0111), position_src,
+             position_src.Select(3));
+    a_.OpMovC(dxbc::Dest::R(system_temp_position_, 0b0111),
+              dxbc::Src::R(temp, 0b010000), dxbc::Src::R(multiplied_temp),
+              position_src);
+    PopSystemTemp();
+  } else {
   // Check if the shader already returns W, not 1/W, and if it doesn't, turn 1/W
   // into W. Using div rather than relaxed-precision rcp for safety.
   a_.OpAnd(temp_x_dest, flags_src, dxbc::Src::LU(kSysFlag_WNotReciprocal));
@@ -1296,6 +1330,7 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
            dxbc::Src::R(system_temp_position_, dxbc::Src::kZZZZ),
            dxbc::Src::R(system_temp_position_, dxbc::Src::kWWWW));
   a_.OpEndIf();
+  }
 
   Modification shader_modification = GetDxbcShaderModification();
   uint32_t clip_distance_next_component = 0;
@@ -1412,7 +1447,9 @@ void DxbcShaderTranslator::CompleteShaderCode() {
     // - system_temp_loop_count_.
     // - system_temp_grad_h_lod_.
     // - system_temp_grad_v_vfetch_address_.
-    PopSystemTemp(control_flow_guard_max_jumps_ ? 7 : 6);
+    // - gv_vfetch_temp_ (if allocated).
+    PopSystemTemp((control_flow_guard_max_jumps_ ? 7 : 6) +
+                  (gv_vfetch_temp_ != UINT32_MAX ? 1 : 0));
   }
 
   uint8_t memexport_eM_written = current_shader().memexport_eM_written();
@@ -2443,9 +2480,9 @@ constexpr DxbcShaderTranslator::ShaderRdefType
         // kFloat4Array6
         {nullptr, dxbc::RdefVariableClass::kVector,
          dxbc::RdefVariableType::kFloat, 1, 4, 6, ShaderRdefTypeIndex::kFloat4},
-        // kFloat4Array32
+        // kFloat4Array128
         {nullptr, dxbc::RdefVariableClass::kVector,
-         dxbc::RdefVariableType::kFloat, 1, 4, 32, ShaderRdefTypeIndex::kFloat4},
+         dxbc::RdefVariableType::kFloat, 1, 4, 128, ShaderRdefTypeIndex::kFloat4},
         // kFloat4ConstantArray - float constants - size written dynamically.
         {nullptr, dxbc::RdefVariableClass::kVector,
          dxbc::RdefVariableType::kFloat, 1, 4, 0, ShaderRdefTypeIndex::kFloat4},
@@ -2544,17 +2581,11 @@ constexpr DxbcShaderTranslator::SystemConstantRdef
         {"xe_texture_integer_scale_bits", ShaderRdefTypeIndex::kUint4Array8,
          sizeof(uint32_t) * 32},
 
-        {"xe_gv_texture_scale", ShaderRdefTypeIndex::kFloat4Array32,
-         sizeof(float) * 4 * 32},
-        {"xe_gv_texture_bias", ShaderRdefTypeIndex::kFloat4Array32,
-         sizeof(float) * 4 * 32},
-        {"xe_gv_texture", ShaderRdefTypeIndex::kFloat4Array32,
-         sizeof(float) * 4 * 32},
-        {"xe_gv_texture_flags", ShaderRdefTypeIndex::kUint4Array8,
-         sizeof(uint32_t) * 32},
         {"xe_gv_alpha_test", ShaderRdefTypeIndex::kFloat4, sizeof(float) * 4},
         {"xe_gv_alpha_to_mask", ShaderRdefTypeIndex::kFloat4,
          sizeof(float) * 4},
+        {"xe_gv_textures", ShaderRdefTypeIndex::kFloat4Array128,
+         sizeof(float) * 4 * 4 * 32},
 };
 
 void DxbcShaderTranslator::WriteResourceDefinition() {

@@ -2144,6 +2144,9 @@ bool D3D12CommandProcessor::SetupContext() {
 
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
+  std::memset(gv_texture_inputs_, 0xFF, sizeof(gv_texture_inputs_));
+  std::memset(gv_output_input_, 0xFF, sizeof(gv_output_input_));
+  gv_system_textures_uploaded_ = 0;
 
   gv_setup_mark("the rest");
   return true;
@@ -3344,6 +3347,8 @@ bool D3D12CommandProcessor::GvDryDraw(xenos::PrimitiveType primitive_type, uint3
                                                                          ps_param_gen_pos, normalized_depth_control,
                                                                          apply_host_depth_polygon_offset)
                    : DxbcShaderTranslator::Modification(0);
+  vertex_shader_modification.vertex.gv_shared_memory_uav =
+      pixel_shader && pixel_shader->memexport_eM_written() && !vertex_shader->memexport_eM_written();
   GvApplyTextureSetup(pixel_shader, *texture_cache_, pixel_shader_modification, true);
   uint32_t formats[1 + xenos::kMaxColorRenderTargets];
   uint32_t bits = render_target_cache_->GvDryPredict(is_rasterization_done, normalized_depth_control,
@@ -3718,6 +3723,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                 *pixel_shader, interpolator_mask, ps_param_gen_pos,
                 normalized_depth_control, apply_host_depth_polygon_offset)
           : DxbcShaderTranslator::Modification(0);
+  vertex_shader_modification.vertex.gv_shared_memory_uav =
+      memexport_used_pixel && !memexport_used_vertex;
   GvApplyTextureSetup(pixel_shader, *texture_cache_, pixel_shader_modification);
 
   // Set up the render targets - this may perform dispatches and draws.
@@ -5996,10 +6003,21 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
         uint32_t(texture_cache_->IsActiveTextureResolutionScaled(texture_index))
         << texture_index;
     if (cvars::gv_compact_textures) {
-      dirty |= (uint32_t)GvUpdateTextureConstants(
-          system_constants_, texture_index,
-          regs.GetTextureFetch(texture_index), texture_signs,
-          texture_integer_scale_bits);
+      // Usually the same as for the previous draw.
+      const xenos::xe_gpu_texture_fetch_t gv_fetch =
+          regs.GetTextureFetch(texture_index);
+      const GvTextureInput gv_input = {
+          {gv_fetch.dword_2, gv_fetch.dword_3, gv_fetch.dword_4,
+           gv_fetch.dword_5},
+          texture_signs,
+          texture_integer_scale_bits};
+      if (std::memcmp(&gv_texture_inputs_[texture_index], &gv_input,
+                      sizeof(gv_input))) {
+        gv_texture_inputs_[texture_index] = gv_input;
+        dirty |= (uint32_t)GvUpdateTextureConstants(
+            system_constants_, texture_index, gv_fetch, texture_signs,
+            texture_integer_scale_bits);
+      }
     }
   }
 
@@ -6031,11 +6049,17 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
   update_dirty_uint32_cmp(system_constants_.alpha_to_mask, alpha_to_mask);
   system_constants_.alpha_to_mask = alpha_to_mask;
   if (cvars::gv_compact_output && !edram_rov_used) {
-    dirty |= (uint32_t)GvUpdateOutputConstants(
-        system_constants_,
-        (flags >> DxbcShaderTranslator::kSysFlag_AlphaPassIfLess_Shift) & 0b111,
-        rb_alpha_ref, sample_count_log2_x + sample_count_log2_y,
-        render_target_cache_->msaa_2x_supported());
+    const uint32_t gv_function =
+        (flags >> DxbcShaderTranslator::kSysFlag_AlphaPassIfLess_Shift) & 0b111;
+    const uint32_t gv_samples_log2 = sample_count_log2_x + sample_count_log2_y;
+    const uint32_t gv_input[2] = {gv_function | (gv_samples_log2 << 3),
+                                  regs[XE_GPU_REG_RB_ALPHA_REF]};
+    if (std::memcmp(gv_output_input_, gv_input, sizeof(gv_input))) {
+      std::memcpy(gv_output_input_, gv_input, sizeof(gv_input));
+      dirty |= (uint32_t)GvUpdateOutputConstants(
+          system_constants_, gv_function, rb_alpha_ref, gv_samples_log2,
+          render_target_cache_->msaa_2x_supported());
+    }
   }
 
   uint32_t edram_tile_dwords_scaled =
@@ -6468,16 +6492,30 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   }
 
   // Write the constant buffer data.
-  if (!cbuffer_binding_system_.up_to_date) {
+  // Game Vault: the prepared texture constants only up to the last one used.
+  uint32_t gv_textures_used =
+      cvars::gv_compact_textures
+          ? 32 - xe::lzcnt(
+                     vertex_shader->GetUsedTextureMaskAfterTranslation() |
+                     (pixel_shader
+                          ? pixel_shader->GetUsedTextureMaskAfterTranslation()
+                          : 0))
+          : 0;
+  if (!cbuffer_binding_system_.up_to_date ||
+      gv_textures_used > gv_system_textures_uploaded_) {
+    const size_t gv_system_size =
+        offsetof(DxbcShaderTranslator::SystemConstants, gv_textures) +
+        sizeof(DxbcShaderTranslator::SystemConstants::GvTexture) *
+            gv_textures_used;
+    gv_system_textures_uploaded_ = gv_textures_used;
     uint8_t* system_constants = constant_buffer_pool_->Request(
-        frame_current_, sizeof(system_constants_),
+        frame_current_, gv_system_size,
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, nullptr, nullptr,
         &cbuffer_binding_system_.address);
     if (system_constants == nullptr) {
       return false;
     }
-    std::memcpy(system_constants, &system_constants_,
-                sizeof(system_constants_));
+    std::memcpy(system_constants, &system_constants_, gv_system_size);
     cbuffer_binding_system_.up_to_date = true;
     current_graphics_root_up_to_date_ &=
         ~(1u << root_parameter_system_constants);
@@ -6503,10 +6541,9 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                   &float_constant_index)) {
         float_constant_map_entry =
             xe::clear_lowest_bit(float_constant_map_entry);
-        std::memcpy(float_constants,
-                    &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) +
-                          (float_constant_index << 2)],
-                    4 * sizeof(float));
+        GvCopyFiniteConstant(
+            float_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) +
+                                   (float_constant_index << 2)]);
         float_constants += 4 * sizeof(float);
       }
     }

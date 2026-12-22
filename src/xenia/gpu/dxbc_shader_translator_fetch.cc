@@ -18,11 +18,39 @@
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/render_target_cache.h"
 
+DEFINE_bool(gv_compact_vertex, true, "Game Vault: byte order and buffer end of vertices are worked out once per vertex stream without branches, and the zero rule of multiplications is only applied where needed - much shorter vertex shaders. Same picture.", "D3D12");
 DEFINE_bool(gv_compact_textures, true, "Game Vault: signs, scales, sizes and LOD biases of textures are worked out once on the CPU instead of in every texture read of every shader - much shorter shaders the Xbox builds and runs faster. Same picture.", "D3D12");
 
 namespace xe {
 namespace gpu {
 using namespace ucode;
+
+bool DxbcShaderTranslator::GvCompactVertex() const {
+  return cvars::gv_compact_vertex && is_vertex_shader() && !edram_rov_used_;
+}
+
+void DxbcShaderTranslator::GvSwapWords(uint32_t value_temp, uint32_t components,
+                                       const dxbc::Src& is_8_in_16,
+                                       const dxbc::Src& is_16_in_32) {
+  dxbc::Dest value_dest(dxbc::Dest::R(value_temp, components));
+  dxbc::Src value_src(dxbc::Src::R(value_temp));
+  uint32_t low_temp = PushSystemTemp();
+  uint32_t high_temp = PushSystemTemp();
+  dxbc::Dest low_dest(dxbc::Dest::R(low_temp, components));
+  dxbc::Src low_src(dxbc::Src::R(low_temp));
+  dxbc::Dest high_dest(dxbc::Dest::R(high_temp, components));
+  dxbc::Src high_src(dxbc::Src::R(high_temp));
+  a_.OpAnd(low_dest, value_src, dxbc::Src::LU(0x00FF00FF));
+  a_.OpUShR(high_dest, value_src, dxbc::Src::LU(8));
+  a_.OpAnd(high_dest, high_src, dxbc::Src::LU(0x00FF00FF));
+  a_.OpUMAd(low_dest, low_src, dxbc::Src::LU(256), high_src);
+  a_.OpMovC(value_dest, is_8_in_16, low_src, value_src);
+  a_.OpUShR(high_dest, value_src, dxbc::Src::LU(16));
+  a_.OpBFI(high_dest, dxbc::Src::LU(16), dxbc::Src::LU(16), value_src,
+           high_src);
+  a_.OpMovC(value_dest, is_16_in_32, high_src, value_src);
+  PopSystemTemp(2);
+}
 
 void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     const ParsedVertexFetchInstruction& instr) {
@@ -113,6 +141,21 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     }
   }
 
+  if (!instr.is_mini_fetch && gv_vfetch_temp_ != UINT32_MAX) {
+    dxbc::Src stream_src(dxbc::Src::R(gv_vfetch_temp_));
+    // X - exclusive end of the buffer in bytes.
+    a_.OpAnd(dxbc::Dest::R(gv_vfetch_temp_, 0b0011), fetch_constant_src,
+             dxbc::Src::LU(~uint32_t(3), 0x03FFFFFC, 0, 0));
+    a_.OpIAdd(dxbc::Dest::R(gv_vfetch_temp_, 0b0001), stream_src.Select(0),
+              stream_src.Select(1));
+    // Y - 8in16 or 8in32 (1 or 2), Z - 8in32 or 16in32 (2 or 3).
+    a_.OpIAdd(dxbc::Dest::R(gv_vfetch_temp_, 0b0110),
+              fetch_constant_src.SelectFromSwizzled(1),
+              dxbc::Src::LU(0, 1, 0, 0));
+    a_.OpAnd(dxbc::Dest::R(gv_vfetch_temp_, 0b0110), stream_src,
+             dxbc::Src::LU(2));
+  }
+
   if (!needed_words) {
     // The vfetch_full address has been loaded for the subsequent vfetch_mini,
     // but there's no data to load.
@@ -156,6 +199,22 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
   // words of the element fall inside it.
   uint32_t bounds_temp = PushSystemTemp(0, 2);
   uint32_t word_mask_temp = bounds_temp + 1;
+  const bool gv_compact = gv_vfetch_temp_ != UINT32_MAX;
+  if (gv_compact) {
+    dxbc::Src end_src(dxbc::Src::R(gv_vfetch_temp_, dxbc::Src::kXXXX));
+    if (needed_words == (uint32_t(1) << first_word_index)) {
+      a_.OpULT(dxbc::Dest::R(word_mask_temp, needed_words), address_src,
+               end_src);
+    } else {
+      a_.OpIAdd(dxbc::Dest::R(word_mask_temp, needed_words), address_src,
+                dxbc::Src::LI((0 - int32_t(first_word_index)) * 4,
+                              (1 - int32_t(first_word_index)) * 4,
+                              (2 - int32_t(first_word_index)) * 4,
+                              (3 - int32_t(first_word_index)) * 4));
+      a_.OpULT(dxbc::Dest::R(word_mask_temp, needed_words),
+               dxbc::Src::R(word_mask_temp), end_src);
+    }
+  } else {
   // bounds_temp.x = buffer size in words (bits 2:25 of the second fetch
   // constant word).
   a_.OpUBFE(dxbc::Dest::R(bounds_temp, 0b0001), dxbc::Src::LU(24),
@@ -178,6 +237,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
   a_.OpULT(dxbc::Dest::R(word_mask_temp, needed_words),
            dxbc::Src::R(word_mask_temp),
            dxbc::Src::R(bounds_temp, dxbc::Src::kXXXX));
+  }
 
   // - Load needed words to system_temp_result_, words 0, 1, 2, 3 to X, Y, Z, W
   //   respectively.
@@ -190,10 +250,15 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
   // memexport is used), fetch from the appropriate binding. Extract whether
   // shared memory is a UAV to system_temp_result_.x and check. In the `if`, put
   // the more likely case (SRV), in the `else`, the less likely one (UAV).
+  const bool gv_uav =
+      gv_compact && (current_shader().memexport_eM_written() ||
+                     GetDxbcShaderModification().vertex.gv_shared_memory_uav);
+  if (!gv_compact) {
   a_.OpAnd(dxbc::Dest::R(system_temp_result_, 0b0001),
            LoadFlagsSystemConstant(),
            dxbc::Src::LU(kSysFlag_SharedMemoryIsUAV));
   a_.OpIf(false, dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX));
+  }
   if (srv_index_shared_memory_ == kBindingIndexUnallocated) {
     srv_index_shared_memory_ = srv_count_++;
   }
@@ -201,7 +266,10 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     uav_index_shared_memory_ = uav_count_++;
   }
   for (uint32_t i = 0; i < 2; ++i) {
-    if (i) {
+    if (gv_compact && i != uint32_t(gv_uav)) {
+      continue;
+    }
+    if (i && !gv_compact) {
       a_.OpElse();
     }
     dxbc::Src shared_memory_src(
@@ -249,7 +317,9 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
       }
     }
   }
-  a_.OpEndIf();
+  if (!gv_compact) {
+    a_.OpEndIf();
+  }
 
   a_.OpAnd(dxbc::Dest::R(system_temp_result_, needed_words),
            dxbc::Src::R(system_temp_result_), dxbc::Src::R(word_mask_temp));
@@ -259,7 +329,11 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
 
   // - Endian swap the words.
 
-  {
+  if (gv_compact) {
+    GvSwapWords(system_temp_result_, needed_words,
+                dxbc::Src::R(gv_vfetch_temp_, dxbc::Src::kYYYY),
+                dxbc::Src::R(gv_vfetch_temp_, dxbc::Src::kZZZZ));
+  } else {
     uint32_t swap_temp = PushSystemTemp();
 
     // Extract the endianness from the fetch constant.
@@ -449,6 +523,13 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
                   dxbc::Src::LU(0, 16, 0, 16),
                   dxbc::Src::R(system_temp_result_, 0b01010000));
         a_.OpF16ToF32(result_unpacked_dest, result_src);
+        if (gv_track_values_) {
+          // Game Vault: there are no infinities and NaNs in this format, the
+          // values are treated as finite in multiplications.
+          a_.OpMax(result_unpacked_dest, result_src,
+                   dxbc::Src::LF(-131008.0f));
+          a_.OpMin(result_unpacked_dest, result_src, dxbc::Src::LF(131008.0f));
+        }
         break;
       case xenos::VertexFormat::k_32:
       case xenos::VertexFormat::k_32_32:
@@ -659,10 +740,8 @@ void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
   a_.OpAdd(value_dest, value_src, scale_src);
   a_.OpMul(value_dest, value_src, dxbc::Src::LF(1.0f / 1023.0f));
   a_.OpAnd(scale_dest,
-           LoadSystemConstant(SystemConstants::Index::kGvTextureFlags,
-                              offsetof(SystemConstants, gv_texture_flags) +
-                                  sizeof(uint32_t) * tfetch_index,
-                              dxbc::Src::kXXXX),
+           GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, flags), dxbc::Src::kXXXX),
            dxbc::Src::LU(1 << 4, 1 << 5, 1 << 6, 1 << 7));
   a_.OpMovC(result_dest, scale_src, value_src, result_src);
   PopSystemTemp(3);
@@ -676,10 +755,8 @@ void DxbcShaderTranslator::GvFinishTexture(uint32_t tfetch_index,
   if (check_gamma) {
     uint32_t gamma_temp = PushSystemTemp();
     a_.OpAnd(dxbc::Dest::R(gamma_temp, 0b0001),
-             LoadSystemConstant(SystemConstants::Index::kGvTextureFlags,
-                                offsetof(SystemConstants, gv_texture_flags) +
-                                    sizeof(uint32_t) * tfetch_index,
-                                dxbc::Src::kXXXX),
+             GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, flags), dxbc::Src::kXXXX),
              dxbc::Src::LU(used_components << 4));
     a_.OpIf(true, dxbc::Src::R(gamma_temp, dxbc::Src::kXXXX));
     PopSystemTemp();
@@ -687,20 +764,14 @@ void DxbcShaderTranslator::GvFinishTexture(uint32_t tfetch_index,
     a_.OpEndIf();
   }
   a_.OpMul(result_dest, result_src,
-           LoadSystemConstant(SystemConstants::Index::kGvTexture,
-                              offsetof(SystemConstants, gv_texture) +
-                                  sizeof(float) * (4 * tfetch_index + 3),
-                              dxbc::Src::kXXXX));
+           GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, rounding), dxbc::Src::kXXXX));
   a_.OpRoundNE(result_dest, result_src);
   a_.OpMAd(result_dest, result_src,
-           LoadSystemConstant(SystemConstants::Index::kGvTextureScale,
-                              offsetof(SystemConstants, gv_texture_scale) +
-                                  sizeof(float) * 4 * tfetch_index,
-                              dxbc::Src::kXYZW),
-           LoadSystemConstant(SystemConstants::Index::kGvTextureBias,
-                              offsetof(SystemConstants, gv_texture_bias) +
-                                  sizeof(float) * 4 * tfetch_index,
-                              dxbc::Src::kXYZW));
+           GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, scale), dxbc::Src::kXYZW),
+           GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, bias), dxbc::Src::kXYZW));
 }
 
 void DxbcShaderTranslator::GvSampleTexture(
@@ -729,10 +800,8 @@ void DxbcShaderTranslator::GvSampleTexture(
     // Fetch constant bias (with the gradient exponents if it's a bias to what
     // the gradients give) + register LOD + instruction LOD bias.
     if (use_bias) {
-      lod_src = LoadSystemConstant(SystemConstants::Index::kGvTexture,
-                                   offsetof(SystemConstants, gv_texture) +
-                                       sizeof(float) * (4 * tfetch_index + 2),
-                                   dxbc::Src::kXXXX);
+      lod_src = GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, lod_bias), dxbc::Src::kXXXX);
     } else {
       a_.OpIBFE(lod_dest, dxbc::Src::LU(10), dxbc::Src::LU(12),
                 RequestTextureFetchConstantWord(tfetch_index, 4));
@@ -796,9 +865,8 @@ void DxbcShaderTranslator::GvSampleTexture(
     }
   };
   dxbc::Src flags(
-      GetSystemConstantSrc(offsetof(SystemConstants, gv_texture_flags) +
-                               sizeof(uint32_t) * tfetch_index,
-                           dxbc::Src::kXXXX));
+      GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, flags), dxbc::Src::kXXXX));
   dxbc::Dest index_dest(dxbc::Dest::R(temp, 0b0010));
   dxbc::Src signed_src(dxbc::Src::R(temp, dxbc::Src::kZZZZ));
   dxbc::Src all_signed_src(dxbc::Src::R(temp, dxbc::Src::kWWWW));
@@ -807,7 +875,6 @@ void DxbcShaderTranslator::GvSampleTexture(
              known_signed == used_components ? index_signed : index_unsigned);
   } else {
     // Z - signed ones of the needed components, W - whether that's all of them.
-    MarkSystemConstantUsed(SystemConstants::Index::kGvTextureFlags);
     a_.OpAnd(dxbc::Dest::R(temp, 0b0100), flags,
              dxbc::Src::LU(used_components));
     a_.OpIEq(dxbc::Dest::R(temp, 0b1000), signed_src,
@@ -1491,10 +1558,8 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
         a_.OpMAd(dxbc::Dest::R(coord_and_sampler_temp,
                                normalized_components_with_offsets),
                  offsets_src,
-                 LoadSystemConstant(SystemConstants::Index::kGvTexture,
-                                    offsetof(SystemConstants, gv_texture) +
-                                        sizeof(float) * 4 * tfetch_index,
-                                    dxbc::Src::kXYZW),
+                 GvTextureConstant(
+                 tfetch_index, offsetof(SystemConstants::GvTexture, inverse_size), dxbc::Src::kXYZW),
                  coord_operand);
       } else if (normalized_components_with_offsets) {
         // FIXME(Triang3l): Offsets need to be applied at the LOD being fetched.

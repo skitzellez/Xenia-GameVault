@@ -859,6 +859,15 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // System shader constants.
   alignas(XE_HOST_CACHE_LINE_SIZE)
       DxbcShaderTranslator::SystemConstants system_constants_;
+  // Game Vault: what the prepared texture and output constants were worked out
+  // from last, and how many textures the uploaded constants include.
+  struct GvTextureInput {
+    uint32_t fetch[4];
+    uint32_t signs;
+    uint32_t integer_scale_bits;
+  } gv_texture_inputs_[32];
+  uint32_t gv_output_input_[2];
+  uint32_t gv_system_textures_uploaded_;
 
   // Float constant usage masks of the last draw call.
   // chrispy: make sure accesses to these cant cross cacheline boundaries
