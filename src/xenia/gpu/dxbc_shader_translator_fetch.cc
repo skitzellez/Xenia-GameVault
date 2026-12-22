@@ -11,11 +11,14 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string.h"
 #include "xenia/gpu/dxbc_shader_translator.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/render_target_cache.h"
+
+DEFINE_bool(gv_compact_textures, true, "Game Vault: signs, scales, sizes and LOD biases of textures are worked out once on the CPU instead of in every texture read of every shader - much shorter shaders the Xbox builds and runs faster. Same picture.", "D3D12");
 
 namespace xe {
 namespace gpu {
@@ -39,6 +42,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     // Nothing to load - just constant 0/1 writes, or the swizzle includes only
     // components that don't exist in the format (writing zero instead of them).
     // Unpacking assumes at least some word is needed.
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -112,6 +116,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
   if (!needed_words) {
     // The vfetch_full address has been loaded for the subsequent vfetch_mini,
     // but there's no data to load.
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -505,6 +510,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
              dxbc::Src::LF(0.0f));
   }
 
+  GvStoreFetched(instr.result, instr.is_predicated);
   StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
 }
 
@@ -620,6 +626,236 @@ uint32_t DxbcShaderTranslator::FindOrAddSamplerBinding(
   return uint32_t(sampler_bindings_.size() - 1);
 }
 
+void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
+                                           uint32_t used_components) {
+  // PWLGammaToLinear for all components at once, for the ones that have gamma.
+  dxbc::Dest result_dest(dxbc::Dest::R(system_temp_result_, used_components));
+  dxbc::Src result_src(dxbc::Src::R(system_temp_result_));
+  uint32_t scale_temp = PushSystemTemp();
+  uint32_t offset_temp = PushSystemTemp();
+  uint32_t value_temp = PushSystemTemp();
+  dxbc::Dest scale_dest(dxbc::Dest::R(scale_temp, used_components));
+  dxbc::Dest offset_dest(dxbc::Dest::R(offset_temp, used_components));
+  dxbc::Dest value_dest(dxbc::Dest::R(value_temp, used_components));
+  dxbc::Src scale_src(dxbc::Src::R(scale_temp));
+  dxbc::Src offset_src(dxbc::Src::R(offset_temp));
+  dxbc::Src value_src(dxbc::Src::R(value_temp));
+  a_.OpMov(scale_dest, dxbc::Src::LF(1.0f / 1024.0f));
+  a_.OpMov(offset_dest, dxbc::Src::LF(0.0f));
+  constexpr float kPieces[3][3] = {{64.0f / 255.0f, 2.0f / 1024.0f, -64.0f},
+                                   {96.0f / 255.0f, 4.0f / 1024.0f, -256.0f},
+                                   {192.0f / 255.0f, 8.0f / 1024.0f, -1024.0f}};
+  for (const float* piece : kPieces) {
+    // False for NaN, which becomes 0.
+    a_.OpGE(value_dest, result_src, dxbc::Src::LF(piece[0]));
+    a_.OpMovC(scale_dest, value_src, dxbc::Src::LF(piece[1]), scale_src);
+    a_.OpMovC(offset_dest, value_src, dxbc::Src::LF(piece[2]), offset_src);
+  }
+  a_.OpMov(value_dest, result_src, true);
+  a_.OpMul(value_dest, value_src, dxbc::Src::LF(255.0f * 1024.0f));
+  a_.OpMAd(value_dest, value_src, scale_src, offset_src);
+  a_.OpMul(scale_dest, value_src, scale_src);
+  a_.OpRoundZ(scale_dest, scale_src);
+  a_.OpAdd(value_dest, value_src, scale_src);
+  a_.OpMul(value_dest, value_src, dxbc::Src::LF(1.0f / 1023.0f));
+  a_.OpAnd(scale_dest,
+           LoadSystemConstant(SystemConstants::Index::kGvTextureFlags,
+                              offsetof(SystemConstants, gv_texture_flags) +
+                                  sizeof(uint32_t) * tfetch_index,
+                              dxbc::Src::kXXXX),
+           dxbc::Src::LU(1 << 4, 1 << 5, 1 << 6, 1 << 7));
+  a_.OpMovC(result_dest, scale_src, value_src, result_src);
+  PopSystemTemp(3);
+}
+
+void DxbcShaderTranslator::GvFinishTexture(uint32_t tfetch_index,
+                                           uint32_t used_components,
+                                           bool check_gamma) {
+  dxbc::Dest result_dest(dxbc::Dest::R(system_temp_result_, used_components));
+  dxbc::Src result_src(dxbc::Src::R(system_temp_result_));
+  if (check_gamma) {
+    uint32_t gamma_temp = PushSystemTemp();
+    a_.OpAnd(dxbc::Dest::R(gamma_temp, 0b0001),
+             LoadSystemConstant(SystemConstants::Index::kGvTextureFlags,
+                                offsetof(SystemConstants, gv_texture_flags) +
+                                    sizeof(uint32_t) * tfetch_index,
+                                dxbc::Src::kXXXX),
+             dxbc::Src::LU(used_components << 4));
+    a_.OpIf(true, dxbc::Src::R(gamma_temp, dxbc::Src::kXXXX));
+    PopSystemTemp();
+    GvGammaToLinear(tfetch_index, used_components);
+    a_.OpEndIf();
+  }
+  a_.OpMul(result_dest, result_src,
+           LoadSystemConstant(SystemConstants::Index::kGvTexture,
+                              offsetof(SystemConstants, gv_texture) +
+                                  sizeof(float) * (4 * tfetch_index + 3),
+                              dxbc::Src::kXXXX));
+  a_.OpRoundNE(result_dest, result_src);
+  a_.OpMAd(result_dest, result_src,
+           LoadSystemConstant(SystemConstants::Index::kGvTextureScale,
+                              offsetof(SystemConstants, gv_texture_scale) +
+                                  sizeof(float) * 4 * tfetch_index,
+                              dxbc::Src::kXYZW),
+           LoadSystemConstant(SystemConstants::Index::kGvTextureBias,
+                              offsetof(SystemConstants, gv_texture_bias) +
+                                  sizeof(float) * 4 * tfetch_index,
+                              dxbc::Src::kXYZW));
+}
+
+void DxbcShaderTranslator::GvSampleTexture(
+    const ParsedTextureFetchInstruction& instr, uint32_t used_components,
+    bool use_computed_lod, uint32_t coord_and_sampler_temp) {
+  uint32_t tfetch_index = instr.operands[1].storage_index;
+  const bool known = ((gv_texture_setup_.mask >> tfetch_index) & 1) != 0;
+  uint32_t known_signed = 0;
+  if (known) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (xenos::TextureSign((gv_texture_setup_.signs[tfetch_index] >> (i * 2)) &
+                             0b11) == xenos::TextureSign::kSigned) {
+        known_signed |= 1 << i;
+      }
+    }
+    known_signed &= used_components;
+  }
+  // X - LOD or LOD bias, Y - texture descriptor index, ZW - signs.
+  uint32_t temp = PushSystemTemp();
+  dxbc::Dest lod_dest(dxbc::Dest::R(temp, 0b0001));
+  dxbc::Src lod_src(dxbc::Src::LF(0.0f));
+  const bool use_bias =
+      use_computed_lod &&
+      instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap;
+  if (instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap) {
+    // Fetch constant bias (with the gradient exponents if it's a bias to what
+    // the gradients give) + register LOD + instruction LOD bias.
+    if (use_bias) {
+      lod_src = LoadSystemConstant(SystemConstants::Index::kGvTexture,
+                                   offsetof(SystemConstants, gv_texture) +
+                                       sizeof(float) * (4 * tfetch_index + 2),
+                                   dxbc::Src::kXXXX);
+    } else {
+      a_.OpIBFE(lod_dest, dxbc::Src::LU(10), dxbc::Src::LU(12),
+                RequestTextureFetchConstantWord(tfetch_index, 4));
+      lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
+      a_.OpIToF(lod_dest, lod_src);
+      a_.OpMul(lod_dest, lod_src, dxbc::Src::LF(1.0f / 32.0f));
+    }
+    if (instr.attributes.use_register_lod) {
+      a_.OpAdd(lod_dest, lod_src,
+               dxbc::Src::R(system_temp_grad_h_lod_, dxbc::Src::kWWWW));
+      lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
+    }
+    if (instr.attributes.lod_bias) {
+      a_.OpAdd(lod_dest, lod_src, dxbc::Src::LF(instr.attributes.lod_bias));
+      lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
+    }
+  }
+  if (cbuffer_index_descriptor_indices_ == kBindingIndexUnallocated) {
+    cbuffer_index_descriptor_indices_ = cbuffer_count_++;
+  }
+  auto descriptor_index = [&](uint32_t index) {
+    return dxbc::Src::CB(cbuffer_index_descriptor_indices_,
+                         uint32_t(CbufferRegister::kDescriptorIndices),
+                         index >> 2)
+        .Select(index & 3);
+  };
+  // Explicit LOD doesn't go with anisotropic filtering (4D5307F2).
+  uint32_t sampler_binding_index = FindOrAddSamplerBinding(
+      tfetch_index, instr.attributes.mag_filter, instr.attributes.min_filter,
+      instr.attributes.mip_filter,
+      use_computed_lod ? instr.attributes.aniso_filter
+                       : xenos::AnisoFilter::kDisabled);
+  a_.OpMov(
+      dxbc::Dest::R(coord_and_sampler_temp, 0b1000),
+      descriptor_index(
+          sampler_bindings_[sampler_binding_index].bindless_descriptor_index));
+  dxbc::Src sampler(dxbc::Src::S(0, dxbc::Index(coord_and_sampler_temp, 3)));
+  uint32_t binding_unsigned =
+      FindOrAddTextureBinding(tfetch_index, instr.dimension, false);
+  uint32_t binding_signed =
+      FindOrAddTextureBinding(tfetch_index, instr.dimension, true);
+  dxbc::Src index_unsigned(descriptor_index(
+      texture_bindings_[binding_unsigned].bindless_descriptor_index));
+  dxbc::Src index_signed(descriptor_index(
+      texture_bindings_[binding_signed].bindless_descriptor_index));
+  uint32_t& srv_index = instr.dimension == xenos::FetchOpDimension::kCube
+                            ? srv_index_bindless_textures_cube_
+                            : srv_index_bindless_textures_2d_;
+  if (srv_index == kBindingIndexUnallocated) {
+    srv_index = srv_count_++;
+  }
+  dxbc::Src srv(dxbc::Src::T(srv_index, dxbc::Index(temp, 1)));
+  auto sample = [&](uint32_t target_temp) {
+    dxbc::Dest target(dxbc::Dest::R(target_temp, used_components));
+    if (use_bias) {
+      a_.OpSampleB(target, dxbc::Src::R(coord_and_sampler_temp), 3, srv,
+                   sampler, lod_src);
+    } else {
+      a_.OpSampleL(target, dxbc::Src::R(coord_and_sampler_temp), 3, srv,
+                   sampler, lod_src);
+    }
+  };
+  dxbc::Src flags(
+      GetSystemConstantSrc(offsetof(SystemConstants, gv_texture_flags) +
+                               sizeof(uint32_t) * tfetch_index,
+                           dxbc::Src::kXXXX));
+  dxbc::Dest index_dest(dxbc::Dest::R(temp, 0b0010));
+  dxbc::Src signed_src(dxbc::Src::R(temp, dxbc::Src::kZZZZ));
+  dxbc::Src all_signed_src(dxbc::Src::R(temp, dxbc::Src::kWWWW));
+  if (known) {
+    a_.OpMov(index_dest,
+             known_signed == used_components ? index_signed : index_unsigned);
+  } else {
+    // Z - signed ones of the needed components, W - whether that's all of them.
+    MarkSystemConstantUsed(SystemConstants::Index::kGvTextureFlags);
+    a_.OpAnd(dxbc::Dest::R(temp, 0b0100), flags,
+             dxbc::Src::LU(used_components));
+    a_.OpIEq(dxbc::Dest::R(temp, 0b1000), signed_src,
+             dxbc::Src::LU(used_components));
+    a_.OpMovC(index_dest, all_signed_src, index_signed, index_unsigned);
+  }
+  sample(system_temp_result_);
+  const bool multiple = (used_components & (used_components - 1)) != 0;
+  auto merge_signed = [&]() {
+    uint32_t signed_temp = PushSystemTemp();
+    a_.OpMov(index_dest, index_signed);
+    sample(signed_temp);
+    uint32_t is_signed_temp = PushSystemTemp();
+    a_.OpAnd(dxbc::Dest::R(is_signed_temp, used_components),
+             known ? dxbc::Src::LU(known_signed) : flags,
+             dxbc::Src::LU(1, 2, 4, 8));
+    a_.OpMovC(dxbc::Dest::R(system_temp_result_, used_components),
+              dxbc::Src::R(is_signed_temp), dxbc::Src::R(signed_temp),
+              dxbc::Src::R(system_temp_result_));
+    PopSystemTemp(2);
+  };
+  if (known) {
+    if (known_signed && known_signed != used_components) {
+      merge_signed();
+    }
+  } else {
+    // Rare: gamma, or signed and unsigned components in one texture.
+    dxbc::Dest rare_dest(dxbc::Dest::R(temp, 0b1000));
+    if (multiple) {
+      a_.OpMovC(dxbc::Dest::R(temp, 0b0100), all_signed_src, dxbc::Src::LU(0),
+                signed_src);
+    }
+    a_.OpAnd(rare_dest, flags, dxbc::Src::LU(used_components << 4));
+    if (multiple) {
+      a_.OpOr(rare_dest, all_signed_src, signed_src);
+    }
+    a_.OpIf(true, all_signed_src);
+    if (multiple) {
+      a_.OpIf(true, signed_src);
+      merge_signed();
+      a_.OpEndIf();
+    }
+    GvGammaToLinear(tfetch_index, used_components);
+    a_.OpEndIf();
+  }
+  PopSystemTemp();
+}
+
 void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     const ParsedTextureFetchInstruction& instr) {
   if (emit_source_map_) {
@@ -684,6 +920,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
   }
   if (!used_result_nonzero_components) {
     // Nothing to fetch, only constant 0/1 writes.
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -711,6 +948,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     if (grad_operand_temp_pushed) {
       PopSystemTemp();
     }
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
     return;
   }
@@ -724,6 +962,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     // border color fraction (in the X component of the result).
     assert_always();
     EmitTranslationError("getBCF is unimplemented", false);
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -734,6 +973,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       instr.opcode != FetchOpcode::kGetTextureWeights) {
     assert_unhandled_case(instr.opcode);
     EmitTranslationError("Unknown texture fetch operation");
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -755,6 +995,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     EmitTranslationError(
         "getCompTexLOD used with explicit LOD or gradients - contradicts MSDN",
         false);
+    GvStoreFetched(instr.result, instr.is_predicated);
     StoreResult(instr.result, dxbc::Src::LF(0.0f));
     return;
   }
@@ -907,6 +1148,21 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
         size_needed_components &= 0b0011;
         break;
     }
+  }
+  // Game Vault: 2D and cube textures with nothing unusual about the coordinates.
+  const bool gv_compact =
+      cvars::gv_compact_textures && instr.opcode == FetchOpcode::kTextureFetch;
+  const bool gv_simple =
+      gv_compact && bindless_resources_used_ &&
+      coordinate_dimension == instr.dimension &&
+      (instr.dimension == xenos::FetchOpDimension::k2D ||
+       instr.dimension == xenos::FetchOpDimension::kCube) &&
+      !(use_computed_lod && instr.attributes.use_register_gradients);
+  const bool gv_inverse_size =
+      gv_simple && !instr.attributes.unnormalized_coordinates &&
+      draw_resolution_scale_x_ <= 1 && draw_resolution_scale_y_ <= 1;
+  if (gv_inverse_size) {
+    size_needed_components = 0;
   }
   if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked &&
       size_needed_components) {
@@ -1110,7 +1366,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       }
     }
     uint32_t signs_temp = UINT32_MAX;
-    if (instr.opcode == FetchOpcode::kTextureFetch) {
+    if (instr.opcode == FetchOpcode::kTextureFetch && !gv_simple) {
       signs_temp = PushSystemTemp();
       MarkSystemConstantUsed(SystemConstants::Index::kTextureSwizzledSigns);
       a_.OpUBFE(dxbc::Dest::R(signs_temp, used_result_nonzero_components),
@@ -1231,7 +1487,16 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     } else {
       // Normalized coordinates - apply offsets to XY or copy them to
       // coord_and_sampler_temp, and if stacked, denormalize Z.
-      if (normalized_components_with_offsets) {
+      if (gv_inverse_size && normalized_components_with_offsets) {
+        a_.OpMAd(dxbc::Dest::R(coord_and_sampler_temp,
+                               normalized_components_with_offsets),
+                 offsets_src,
+                 LoadSystemConstant(SystemConstants::Index::kGvTexture,
+                                    offsetof(SystemConstants, gv_texture) +
+                                        sizeof(float) * 4 * tfetch_index,
+                                    dxbc::Src::kXYZW),
+                 coord_operand);
+      } else if (normalized_components_with_offsets) {
         // FIXME(Triang3l): Offsets need to be applied at the LOD being fetched.
         assert_true(
             (size_needed_components & normalized_components_with_offsets) ==
@@ -1647,6 +1912,9 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       }
       // Release is_unsigned_temp.
       PopSystemTemp();
+    } else if (gv_simple) {
+      GvSampleTexture(instr, used_result_nonzero_components, use_computed_lod,
+                      coord_and_sampler_temp);
     } else {
       // - Gradients or LOD to be passed to the sample_d/sample_l.
 
@@ -2240,7 +2508,22 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     // Apply the bias and gamma correction (gamma is after filtering here,
     // likely should be before, but it's outside Xenia's control for host
     // sampler filtering).
-    if (instr.opcode == FetchOpcode::kTextureFetch) {
+    if (gv_compact) {
+      if (gv_known) {
+        // Only what the known signs need.
+        for (uint32_t i = 0; i < 4; ++i) {
+          if ((used_result_nonzero_components & (1 << i)) &&
+              gv_sign(i) == xenos::TextureSign::kGamma) {
+            uint32_t gamma_temp = PushSystemTemp();
+            PWLGammaToLinear(a_, system_temp_result_, i, system_temp_result_, i,
+                             false, gamma_temp, 0, gamma_temp, 1);
+            PopSystemTemp();
+          }
+        }
+      }
+      GvFinishTexture(tfetch_index, used_result_nonzero_components,
+                      !gv_known && !gv_simple);
+    } else if (instr.opcode == FetchOpcode::kTextureFetch) {
       assert_true(signs_temp != UINT32_MAX);
       for (uint32_t i = 0; i < 4; ++i) {
         if (!(used_result_nonzero_components & (1 << i))) {
@@ -2363,7 +2646,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     PopSystemTemp();
   }
 
-  if (instr.opcode == FetchOpcode::kTextureFetch) {
+  if (instr.opcode == FetchOpcode::kTextureFetch && !gv_compact) {
     // Apply the result exponent bias.
     uint32_t exp_adjust_temp = PushSystemTemp();
     a_.OpIBFE(dxbc::Dest::R(exp_adjust_temp, 0b0001), dxbc::Src::LU(6),
@@ -2385,6 +2668,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     a_.OpMov(dxbc::Dest::R(system_temp_result_, used_result_zero_components),
              dxbc::Src::LF(0.0f));
   }
+  GvStoreFetched(instr.result, instr.is_predicated);
   StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
 }
 

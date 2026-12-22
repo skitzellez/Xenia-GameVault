@@ -37,6 +37,7 @@ DEFINE_int32(gv_loop_cap, 0,
              "Game Vault testing: the most passes a shader loop may make (0 = as the game says, up to 255).",
              "GPU.Debug");
 
+DECLARE_bool(gv_smart_multiply);
 DEFINE_bool(gv_structured_loops, true,
             "Game Vault: shaders whose loops are simple (not nested, no jumps into or out of them) run them as real "
             "GPU loops, without jumping back to the start of the main loop (Halo 3 campaign: Xbox GPU hang).",
@@ -1100,6 +1101,13 @@ void DxbcShaderTranslator::StartTranslation() {
   if (cvars::gv_pso_fake_tex_setup && is_pixel_shader() && !gv_texture_setup_.mask) {
     gv_texture_setup_.mask = UINT32_MAX;  // signs 0 = unsigned, no integer scale
   }
+  gv_track_values_ = cvars::gv_smart_multiply && is_pixel_shader() &&
+                     !current_shader().uses_register_dynamic_addressing();
+  for (auto& reg : gv_values_) reg.fill(GvValue());
+  for (auto& reg : gv_versions_) reg.fill(1);
+  gv_version_last_ = 1;
+  gv_vectors_.clear();
+  gv_value_ps_ = GvValue();
   // Set up the input and output registers.
   Modification shader_modification = GetDxbcShaderModification();
   uint32_t interpolator_register_mask = GetModificationInterpolatorMask();
@@ -2109,6 +2117,8 @@ void DxbcShaderTranslator::JumpToLabel(uint32_t address,
 }
 
 void DxbcShaderTranslator::ProcessLabel(uint32_t cf_index) {
+  // Reached from more than one place.
+  GvForgetValues();
   if (cf_index == 0) {
     // 0 already added in the beginning.
     return;
@@ -2172,6 +2182,7 @@ void DxbcShaderTranslator::ProcessExecInstructionEnd(
 
 void DxbcShaderTranslator::ProcessLoopStartInstruction(
     const ParsedLoopStartInstruction& instr) {
+  GvForgetValues();
   // loop il<idx>, L<idx> - loop with loop data il<idx>, end @ L<idx>
 
   // Loop control is outside execs - actually close the last exec.
@@ -2239,6 +2250,7 @@ void DxbcShaderTranslator::ProcessLoopStartInstruction(
 
 void DxbcShaderTranslator::ProcessLoopEndInstruction(
     const ParsedLoopEndInstruction& instr) {
+  GvForgetValues();
   // endloop il<idx>, L<idx> - end loop w/ data il<idx>, head @ L<idx>
 
   // Loop control is outside execs - actually close the last exec.
@@ -2431,6 +2443,9 @@ constexpr DxbcShaderTranslator::ShaderRdefType
         // kFloat4Array6
         {nullptr, dxbc::RdefVariableClass::kVector,
          dxbc::RdefVariableType::kFloat, 1, 4, 6, ShaderRdefTypeIndex::kFloat4},
+        // kFloat4Array32
+        {nullptr, dxbc::RdefVariableClass::kVector,
+         dxbc::RdefVariableType::kFloat, 1, 4, 32, ShaderRdefTypeIndex::kFloat4},
         // kFloat4ConstantArray - float constants - size written dynamically.
         {nullptr, dxbc::RdefVariableClass::kVector,
          dxbc::RdefVariableType::kFloat, 1, 4, 0, ShaderRdefTypeIndex::kFloat4},
@@ -2528,6 +2543,18 @@ constexpr DxbcShaderTranslator::SystemConstantRdef
 
         {"xe_texture_integer_scale_bits", ShaderRdefTypeIndex::kUint4Array8,
          sizeof(uint32_t) * 32},
+
+        {"xe_gv_texture_scale", ShaderRdefTypeIndex::kFloat4Array32,
+         sizeof(float) * 4 * 32},
+        {"xe_gv_texture_bias", ShaderRdefTypeIndex::kFloat4Array32,
+         sizeof(float) * 4 * 32},
+        {"xe_gv_texture", ShaderRdefTypeIndex::kFloat4Array32,
+         sizeof(float) * 4 * 32},
+        {"xe_gv_texture_flags", ShaderRdefTypeIndex::kUint4Array8,
+         sizeof(uint32_t) * 32},
+        {"xe_gv_alpha_test", ShaderRdefTypeIndex::kFloat4, sizeof(float) * 4},
+        {"xe_gv_alpha_to_mask", ShaderRdefTypeIndex::kFloat4,
+         sizeof(float) * 4},
 };
 
 void DxbcShaderTranslator::WriteResourceDefinition() {

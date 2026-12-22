@@ -3239,7 +3239,10 @@ void GameVaultXeniaApp::EmulatorThread() {
       double stage[8] = {};
       uint64_t now_count = 0;
       double now_ms = 0;
+      uint64_t jit = 0;
+      double jit_ms = 0;
     } good;
+    uint64_t jit_count_seen = 0, jit_us_seen = 0;
     uint64_t good_seconds = 0, last_tsc = __rdtsc();
     const auto path = std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_dips.log";
     std::ofstream(path, std::ios::trunc) << "Game Vault dip log: each second under 52 fps, then the average of the good seconds\n";
@@ -3251,11 +3254,11 @@ void GameVaultXeniaApp::EmulatorThread() {
           "{:.0f} ms, longest {:.0f} | uploads {:.1f} MB {:.1f} ms | draws {} skipped {} generic {} | new pipelines {} built now {} {:.0f} ms, not waited for {}, built in background {}, left {} | cpus {} | "
           "draw ms: setup {:.0f} prim {:.0f} rt {:.0f} pipe {:.0f} tex {:.0f} state {:.0f} bind+vfetch {:.0f} memexport+rest {:.0f} | "
           "texcache {} held {} MB, made {} destroyed {} | memory: faults {} locked requests {} uploads {} | "
-          "network pieces: on demand {} ahead {} used {} waited {}\n",
+          "network pieces: on demand {} ahead {} used {} waited {} | code translated {} {:.0f} ms\n",
           what, second, r.fps, r.frame_max, r.frames25, r.frames50, r.cpu, r.gpu, r.net, r.net_ms, r.net_max, r.drive, r.drive_ms, r.drive_max, r.tex, r.tex_ms, r.tex_max, r.up_mb, r.up_ms,
           r.draws, r.skipped, gp::draws_generic.exchange(0), r.queued, r.now_count, r.now_ms, gp::pipelines_not_waited.exchange(0), gp::pipelines_built.exchange(0), gp::pipelines_left.load(), cpus, r.stage[0], r.stage[1], r.stage[2], r.stage[3], r.stage[4], r.stage[5],
           r.stage[6], r.stage[7], gp::tex_count.load(), gp::tex_mb.load(), r.tex_made, r.tex_gone, gp::mem_faults.exchange(0), gp::mem_slow_requests.exchange(0), r.up_count,
-          gp::net_demand.exchange(0), gp::net_ahead.exchange(0), gp::net_ahead_used.exchange(0), gp::net_ahead_waits.exchange(0));
+          gp::net_demand.exchange(0), gp::net_ahead.exchange(0), gp::net_ahead_used.exchange(0), gp::net_ahead_waits.exchange(0), r.jit, r.jit_ms);
     };
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -3294,6 +3297,11 @@ void GameVaultXeniaApp::EmulatorThread() {
       r.now_count = gp::pipeline_now.count.exchange(0);
       r.now_ms = gp::pipeline_now.us.exchange(0) / 1000.0;
       gp::pipeline_now.max_us.exchange(0);
+      {
+        const uint64_t jit_count = gp::jit_compile.count.load(), jit_us = gp::jit_compile.us.load();
+        r.jit = jit_count - jit_count_seen, r.jit_ms = (jit_us - jit_us_seen) / 1000.0;
+        jit_count_seen = jit_count, jit_us_seen = jit_us;
+      }
       const uint64_t tsc = __rdtsc();
       const double ticks_per_ms = secs > 0 ? double(tsc - last_tsc) / (secs * 1000.0) : 1.0;
       last_tsc = tsc;
@@ -3313,6 +3321,7 @@ void GameVaultXeniaApp::EmulatorThread() {
           good.up_ms += r.up_ms, good.up_mb += r.up_mb, good.net += r.net, good.tex += r.tex, good.draws += r.draws;
           good.skipped += r.skipped, good.queued += r.queued;
           good.now_count += r.now_count, good.now_ms += r.now_ms;
+          good.jit += r.jit, good.jit_ms += r.jit_ms;
           good.net_max = std::max(good.net_max, r.net_max), good.tex_max = std::max(good.tex_max, r.tex_max);
           for (int i = 0; i < 8; ++i) good.stage[i] += r.stage[i];
         }
@@ -3324,6 +3333,7 @@ void GameVaultXeniaApp::EmulatorThread() {
           a.net = uint64_t(a.net / n), a.tex = uint64_t(a.tex / n), a.draws = uint64_t(a.draws / n);
           a.skipped = uint64_t(a.skipped / n), a.queued = uint64_t(a.queued / n);
           a.now_count = uint64_t(a.now_count / n), a.now_ms /= n;
+          a.jit = uint64_t(a.jit / n), a.jit_ms /= n;
           for (int i = 0; i < 8; ++i) a.stage[i] /= n;
           write("good", seconds, a, std::to_string(good_seconds) + " seconds");
           good = Row{};

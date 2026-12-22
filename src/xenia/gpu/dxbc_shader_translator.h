@@ -458,6 +458,30 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // Zero means no scale.
     uint32_t texture_integer_scale_bits[32];
 
+    // Game Vault (gv_compact_textures): what the fetch code otherwise works out
+    // for every sample from the fetch constant, the signs and the integer scale
+    // of the texture. result = round(sample * rounding) * scale + bias.
+    float gv_texture_scale[32][4];
+    float gv_texture_bias[32][4];
+    struct GvTexture {
+      // 1 / size of a 2D texture or of a cube face.
+      float inverse_size[2];
+      // LOD bias of the fetch constant, its gradient exponents included.
+      float lod_bias;
+      float rounding;
+    } gv_texture[32];
+    // Bits 0:3 - signed components, 4:7 - gamma components.
+    uint32_t gv_texture_flags[32];
+
+    // Game Vault (gv_compact_output): the alpha test passes if alpha is within
+    // the bounds, inverted (so also for NaN) if the last is 0xFFFFFFFF.
+    float gv_alpha_test_bounds[2];
+    uint32_t gv_alpha_test_invert;
+    // Alpha to coverage: threshold of each host sample (NaN if there's no such
+    // sample) and how much of the dithering offset is subtracted from it.
+    float gv_alpha_to_mask_offset_scale;
+    float gv_alpha_to_mask_thresholds[4];
+
    private:
     friend class DxbcShaderTranslator;
 
@@ -512,6 +536,14 @@ class DxbcShaderTranslator : public ShaderTranslator {
       kEdramBlendConstant,
 
       kTextureIntegerScaleBits,
+
+      kGvTextureScale,
+      kGvTextureBias,
+      kGvTexture,
+      kGvTextureFlags,
+
+      kGvAlphaTest,
+      kGvAlphaToMask,
 
       kCount,
     };
@@ -1050,6 +1082,66 @@ class DxbcShaderTranslator : public ShaderTranslator {
   void KillPixel(bool condition, const dxbc::Src& condition_src,
                  uint8_t memexport_eM_potentially_written_before);
 
+  // Game Vault: what is known about a value while translating a pixel shader,
+  // so the Xbox 360 "0 * anything = +0" rule is only written out where the
+  // other factor may really be infinite or not a number.
+  struct GvValue {
+    // May be +-Infinity or NaN.
+    bool special = false;
+    // May be -0 where the Xbox 360 has +0 (from a multiply without the rule).
+    bool minus_zero = false;
+    // 1 - dot product of a vector with itself, 2 - 1 / sqrt of such a product,
+    // of the register values in gv_vectors_[vector].
+    uint8_t kind = 0;
+    uint32_t vector = 0;
+  };
+  struct GvVector {
+    uint32_t reg;
+    // Values of the register's components (gv_versions_), 0 if not used.
+    uint32_t versions[4];
+  };
+  bool gv_track_values_ = false;
+  std::array<std::array<GvValue, 4>, 64> gv_values_;
+  std::array<std::array<uint32_t, 4>, 64> gv_versions_;
+  uint32_t gv_version_last_ = 0;
+  std::vector<GvVector> gv_vectors_;
+  GvValue gv_value_ps_;
+  // The instruction being translated: which factors of each multiply need the
+  // zero check (bit 0 - first, bit 1 - second), and its results.
+  uint8_t gv_vector_zero_check_[4];
+  uint8_t gv_scalar_zero_check_ = 0b11;
+  bool gv_scalar_plus_zero_ = false;
+  std::array<GvValue, 4> gv_result_vector_;
+  GvValue gv_result_scalar_;
+  void GvForgetValues();
+  GvValue GvGetValue(const InstructionOperand& operand,
+                     uint32_t component) const;
+  GvValue GvMultiply(const InstructionOperand& operand_0, uint32_t component_0,
+                     const InstructionOperand& operand_1, uint32_t component_1,
+                     uint8_t& zero_check_out) const;
+  bool GvIsVectorComponent(const GvValue& inverse_length,
+                           const InstructionOperand& operand,
+                           uint32_t component) const;
+  void GvAnalyzeAlu(const ParsedAluInstruction& instr);
+  void GvStoreValues(const InstructionResult& result, const GvValue* values,
+                     bool replicate, bool conditional);
+  // The value being stored may not be, because of a predicate or a condition.
+  bool GvInConditional() const {
+    return cf_exec_bool_constant_ != kCfExecBoolConstantNone ||
+           cf_exec_predicated_;
+  }
+  void GvStoreFetched(const InstructionResult& result, bool is_predicated) {
+    // Not infinite in any Xbox 360 texture format games sample in practice.
+    const GvValue values[4] = {};
+    GvStoreValues(result, values, false, is_predicated || GvInConditional());
+  }
+  void GvScalarZeroCheck(const dxbc::Src& factor_0, const dxbc::Src& factor_1);
+  // Writes result = zero check failed ? 0 : result for a multiply.
+  void GvZeroCheck(const dxbc::Dest& result_dest, const dxbc::Src& result_src,
+                   const dxbc::Dest& temp_dest, const dxbc::Src& temp_src,
+                   const dxbc::Src& factor_0, const dxbc::Src& factor_1,
+                   uint8_t zero_check);
+
   void ProcessVectorAluOperation(
       const ParsedAluInstruction& instr,
       uint8_t memexport_eM_potentially_written_before, uint32_t& result_swizzle,
@@ -1148,6 +1240,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
     kFloat4Array4,
     // User clip planes.
     kFloat4Array6,
+    // Texture scales and biases.
+    kFloat4Array32,
     // Float constants - size written dynamically.
     kFloat4ConstantArray,
     // Bool constants, texture signedness, front/back stencil, render target
@@ -1293,6 +1387,16 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // Vector ALU or fetch result / scratch (since Xenos write masks can contain
   // swizzles).
   uint32_t system_temp_result_;
+  // Game Vault: samples a 2D or cube texture into system_temp_result_ and
+  // brings the result to its guest range, gradients and formats prepared on the
+  // CPU (gv_compact_textures).
+  void GvSampleTexture(const ParsedTextureFetchInstruction& instr,
+                       uint32_t used_components, bool use_computed_lod,
+                       uint32_t coord_and_sampler_temp);
+  // The part after sampling: gamma, rounding, scale and bias.
+  void GvFinishTexture(uint32_t tfetch_index, uint32_t used_components,
+                       bool check_gamma);
+  void GvGammaToLinear(uint32_t tfetch_index, uint32_t used_components);
   // Game Vault: the texture setup this translation is for (gv_texture_setup slot), mask 0 if none.
   GvTextureSetup gv_texture_setup_;
   // Temporary register ID for previous scalar result, program counter,

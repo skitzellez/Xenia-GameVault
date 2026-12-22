@@ -266,6 +266,9 @@ class XexModule : public xe::cpu::Module {
   // Compiles the CRT static initializers and their callees. Call after all
   // code patching and before the entry point runs.
   void PrecompileStaticInitializers();
+  // Game Vault: where early precompilation is off (Series S), compiles the
+  // functions the game ran in earlier sessions before it starts.
+  void GvPrecompileUsedFunctions();
 
  protected:
   std::unique_ptr<Function> CreateFunction(uint32_t address) override;

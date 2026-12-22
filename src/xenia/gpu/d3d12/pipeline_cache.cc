@@ -86,6 +86,11 @@ DEFINE_int32(gv_build_now_max_wait_ms, 0,   // 1.1.8.497: 0 = wait, as before .4
              "skipped for this frame (the pipeline goes on being built in the "
              "background). 0 = build it at once and wait as long as it takes.",
              "D3D12");
+DEFINE_bool(gv_raise_awaited_builder, true,
+            "Game Vault: while a draw waits for a pipeline a creation thread is building, that thread runs above "
+            "normal priority (it is at the lowest while the stored pipelines are built, so the game's own threads "
+            "kept it off the CPU while the picture stood still).",
+            "D3D12");
 DEFINE_int32(gv_quiet_draws_per_s, 0,
              "Game Vault: while the game draws fewer than this many draws a "
              "second (menus, loading), every creation thread builds the stored "
@@ -3981,6 +3986,8 @@ void PipelineCache::CreationThread(size_t thread_index) {
       continue;
     }
 
+    pipeline_to_create->gv_builder.store(int32_t(thread_index), std::memory_order_release);
+
     // Spartan Test trackers: what this builder is on, for the freeze reports.
     const uint64_t spartan_start = xe::spartan::NowUs();
     uint64_t spartan_vs = 0, spartan_ps = 0;
@@ -4288,8 +4295,31 @@ bool PipelineCache::GvBuildPipelineNow(void* handle, bool must_wait) {
     const uint64_t spartan_start = xe::spartan::NowUs();
     xe::spartan::gpu_pipeline_current.Write(spartan_start, spartan_vs, spartan_ps);
     xe::spartan::gpu_pipeline_kind.store(2, std::memory_order_relaxed);
-    while (!pipeline->gv_done.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    int32_t gv_raised = -1;
+    for (uint32_t gv_looks = 0; !pipeline->gv_done.load(std::memory_order_acquire); ++gv_looks) {
+      if (!cvars::gv_raise_awaited_builder) {
+        std::this_thread::yield();
+        continue;
+      }
+      if (gv_raised < 0) {
+        const int32_t builder = pipeline->gv_builder.load(std::memory_order_acquire);
+        if (builder >= 0 && size_t(builder) < creation_threads_.size()) {
+          gv_raised = builder;
+          creation_threads_[gv_raised]->set_priority(xe::threading::ThreadPriority::kAboveNormal);
+        }
+      }
+      // Nearly there at first: look often. Then leave the core to the builder.
+      if (gv_looks < 64) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(300));
+      }
+    }
+    if (gv_raised >= 0) {
+      std::lock_guard<xe_mutex> lock(creation_request_lock_);
+      creation_threads_[gv_raised]->set_priority(gv_startup_build_low_priority_
+                                                     ? xe::threading::ThreadPriority::kLowest
+                                                     : xe::threading::ThreadPriority::kNormal);
     }
     const uint64_t spartan_us = xe::spartan::NowUs() - spartan_start;
     xe::spartan::gpu_pipeline_kind.store(0, std::memory_order_relaxed);

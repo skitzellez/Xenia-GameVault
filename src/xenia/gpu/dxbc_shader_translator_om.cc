@@ -18,6 +18,8 @@
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/texture_cache.h"
 
+DEFINE_bool(gv_compact_output, true, "Game Vault: the bounds of the alpha test and alpha to coverage are worked out on the CPU - shorter pixel shaders. Same picture.", "D3D12");
+
 DEFINE_bool(use_fuzzy_alpha_epsilon, false,
             "Use approximate compare for alpha values to prevent flickering on "
             "NVIDIA graphics cards",
@@ -2246,6 +2248,36 @@ void DxbcShaderTranslator::CompletePixelShader_AlphaToMask() {
             alpha_to_mask_constant_src);
   a_.OpUToF(temp_x_dest, temp_x_src);
 
+  if (cvars::gv_compact_output && !edram_rov_used_) {
+    // All samples at once.
+    dxbc::Src all_src(dxbc::Src::R(temp));
+    a_.OpMAd(dxbc::Dest::R(temp), temp_x_src,
+             -LoadSystemConstant(
+                 SystemConstants::Index::kGvAlphaTest,
+                 offsetof(SystemConstants, gv_alpha_to_mask_offset_scale),
+                 dxbc::Src::kXXXX),
+             LoadSystemConstant(
+                 SystemConstants::Index::kGvAlphaToMask,
+                 offsetof(SystemConstants, gv_alpha_to_mask_thresholds),
+                 dxbc::Src::kXYZW));
+    a_.OpGE(dxbc::Dest::R(temp),
+            dxbc::Src::R(system_temps_color_[0], dxbc::Src::kWWWW), all_src);
+    a_.OpAnd(dxbc::Dest::R(temp), all_src, dxbc::Src::LU(1, 2, 4, 8));
+    a_.OpOr(dxbc::Dest::R(temp, 0b0011), all_src,
+            dxbc::Src::R(temp, 0b1110));
+    a_.OpOr(temp_x_dest, temp_x_src, dxbc::Src::R(temp, dxbc::Src::kYYYY));
+    if (gv_kill_temp_ != UINT32_MAX) {
+      a_.OpAnd(dxbc::Dest::OMask(), temp_x_src,
+               dxbc::Src::R(gv_kill_temp_, dxbc::Src::kXXXX));
+    } else {
+      a_.OpDiscard(false, temp_x_src);
+      a_.OpMov(dxbc::Dest::OMask(), temp_x_src);
+    }
+    PopSystemTemp();
+    a_.OpEndIf();
+    return;
+  }
+
   // Write the result to temp.z for RTV or to system_temp_rov_params_.x for ROV.
   // temp.x = alpha to coverage offset as float 0.0...3.0.
   // temp.z = without ROV, accumulated coverage.
@@ -3512,6 +3544,27 @@ void DxbcShaderTranslator::CompletePixelShader() {
         dxbc::Dest::R(alpha_test_temp, 0b0100));
     dxbc::Src alpha_test_fuzzy_diff_src(
         dxbc::Src::R(alpha_test_temp, dxbc::Src::kZZZZ));
+    if (cvars::gv_compact_output && !edram_rov_used_) {
+      dxbc::Src bounds_src(
+          LoadSystemConstant(SystemConstants::Index::kGvAlphaTest,
+                             offsetof(SystemConstants, gv_alpha_test_bounds),
+                             dxbc::Src::kXYZW));
+      dxbc::Src alpha_src(
+          dxbc::Src::R(system_temps_color_[0], dxbc::Src::kWWWW));
+      a_.OpGE(alpha_test_mask_dest, alpha_src,
+              bounds_src.SelectFromSwizzled(0));
+      a_.OpGE(alpha_test_op_dest, bounds_src.SelectFromSwizzled(1), alpha_src);
+      a_.OpAnd(alpha_test_mask_dest, alpha_test_mask_src, alpha_test_op_src);
+      a_.OpXOr(alpha_test_mask_dest, alpha_test_mask_src,
+               bounds_src.SelectFromSwizzled(2));
+      if (gv_kill_temp_ != UINT32_MAX) {
+        a_.OpAnd(dxbc::Dest::R(gv_kill_temp_, 0b0001),
+                 dxbc::Src::R(gv_kill_temp_, dxbc::Src::kXXXX),
+                 alpha_test_mask_src);
+      } else {
+        a_.OpDiscard(false, alpha_test_mask_src);
+      }
+    } else {
     // Extract the comparison mask to check if the test needs to be done at all.
     // Don't care about flow control being somewhat dynamic - early Z is forced
     // using a special version of the shader anyway.
@@ -3616,6 +3669,7 @@ void DxbcShaderTranslator::CompletePixelShader() {
     }
     // Close the "not always" check.
     a_.OpEndIf();
+    }
     // Release alpha_test_temp.
     PopSystemTemp();
 

@@ -364,6 +364,12 @@ void WriteReport(const char* when) {
       io.reads, io.read_bytes / 1048576.0, io.read_us / 1e6, io.slow_reads, slowest_read, io.writes,
       io.write_bytes / 1048576.0, io.slow_writes, slowest_write, io.drive_wait_us / 1e6);
 
+  XELOGI(
+      "Spartan report: game code translated while the game ran: {} functions, {:.1f} s in all, the slowest {:.1f} ms; "
+      "{} translated ahead",
+      xe::gv_perf::jit_compile.count.load(), xe::gv_perf::jit_compile.us.load() / 1e6,
+      xe::gv_perf::jit_compile.max_us.load() / 1000.0, xe::gv_perf::jit_ahead.count.load());
+
   const uint64_t decode_max = g_sound.decode_max.load();
   XELOGI(
       "Spartan report: sound making: the game's sound code ran {} times, {} longer than one sound frame, the slowest "

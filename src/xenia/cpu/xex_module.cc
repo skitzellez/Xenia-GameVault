@@ -20,6 +20,7 @@
 
 #include "xenia/base/byte_order.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/gv_perf.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
@@ -62,6 +63,11 @@ DEFINE_bool(
 UPDATE_from_bool(enable_early_precompilation, 2026, 9, 14, 13, false);
 
 DECLARE_bool(allow_plugins);
+
+DEFINE_int32(gv_precompile_used_functions, 40000,
+             "Game Vault: when enable_early_precompilation is off (Series S), compile up to this many functions the "
+             "game ran in earlier sessions before it starts. 0 = none.",
+             "CPU");
 
 static constexpr uint8_t xe_xex1_retail_key[16] = {
     0xA2, 0x6C, 0x10, 0xF7, 0x1F, 0xD9, 0x35, 0xE9,
@@ -1606,6 +1612,32 @@ void XexModule::PrecompileDiscoveredFunctions() {
       std::chrono::steady_clock::now() - start_time);
   XELOGI("Precompiled {} discovered functions in {} ms", compiled,
          elapsed.count());
+}
+void XexModule::GvPrecompileUsedFunctions() {
+  if (cvars::enable_early_precompilation || cvars::gv_precompile_used_functions <= 0) {
+    return;
+  }
+  auto flags = info_cache_.LookupFlags(0);
+  if (!flags) {
+    return;
+  }
+  auto start_time = std::chrono::steady_clock::now();
+  std::vector<uint32_t> used;
+  const uint32_t end = (high_address_ - low_address_) / 4;
+  for (uint32_t i = 0; i < end; ++i) {
+    if (flags[i].was_resolved && IsCodeAddress(low_address_ + i * 4)) {
+      used.push_back(low_address_ + i * 4);
+    }
+  }
+  const size_t known = used.size();
+  if (used.size() > size_t(cvars::gv_precompile_used_functions)) {
+    used.resize(size_t(cvars::gv_precompile_used_functions));
+  }
+  gv_perf::jit_is_ahead.store(true, std::memory_order_relaxed);
+  const size_t compiled = processor_->ResolveFunctionsInParallel(std::move(used));
+  gv_perf::jit_is_ahead.store(false, std::memory_order_relaxed);
+  XELOGI("Game Vault: {} of {} functions used in earlier sessions translated ahead in {} ms", compiled, known,
+         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time).count());
 }
 void XexModule::PrecompileKnownFunctions() {
   if (!cvars::enable_early_precompilation) {

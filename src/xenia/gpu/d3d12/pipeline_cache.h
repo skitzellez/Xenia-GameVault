@@ -409,6 +409,8 @@ class PipelineCache {
     // Game Vault: whoever sets this first builds the pipeline; gv_done when it has finished, well or not.
     std::atomic_flag gv_claimed = ATOMIC_FLAG_INIT;
     std::atomic<bool> gv_done{false};
+    // Game Vault: the creation thread building it, for the GPU thread to raise when it has to wait (-1 = none yet).
+    std::atomic<int32_t> gv_builder{-1};
     // Game Vault: a draw already waited its short while for this one (later draws do not wait again).
     bool gv_waited = false;
     PipelineRuntimeDescription description;

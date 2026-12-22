@@ -2364,6 +2364,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   if (module->xex_module()) {
     module->xex_module()->PrecompileDiscoveredFunctions();
     module->xex_module()->PrecompileStaticInitializers();
+    module->xex_module()->GvPrecompileUsedFunctions();
   }
 
   // Drops only the launch suspend, so a debugger break still holds.

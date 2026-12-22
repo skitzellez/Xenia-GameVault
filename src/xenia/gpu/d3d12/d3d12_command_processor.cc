@@ -9,6 +9,7 @@
 
 #include "xenia/base/gv_perf.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
+#include "xenia/gpu/gv_shader_constants.h"
 
 #include "xenia/base/gv_display.h"
 #include <optional>
@@ -146,6 +147,9 @@ DEFINE_bool(readback_resolve_deferred, true,
             "previous copy (and waiting for the GPU when there is none).",
             "GPU");
 
+DECLARE_bool(gv_compact_textures);
+DECLARE_bool(gv_compact_output);
+DECLARE_bool(use_fuzzy_alpha_epsilon);
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(readback_resolve_half_pixel_offset);
 
@@ -5664,6 +5668,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
     }
   }
 }
+
 template <bool primitive_polygonal, bool edram_rov_used>
 XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
     bool shared_memory_is_uav, uint32_t line_loop_closing_index,
@@ -5990,6 +5995,12 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
     textures_resolution_scaled |=
         uint32_t(texture_cache_->IsActiveTextureResolutionScaled(texture_index))
         << texture_index;
+    if (cvars::gv_compact_textures) {
+      dirty |= (uint32_t)GvUpdateTextureConstants(
+          system_constants_, texture_index,
+          regs.GetTextureFetch(texture_index), texture_signs,
+          texture_integer_scale_bits);
+    }
   }
 
   update_dirty_uint32_cmp(system_constants_.textures_resolution_scaled,
@@ -6019,6 +6030,13 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
 
   update_dirty_uint32_cmp(system_constants_.alpha_to_mask, alpha_to_mask);
   system_constants_.alpha_to_mask = alpha_to_mask;
+  if (cvars::gv_compact_output && !edram_rov_used) {
+    dirty |= (uint32_t)GvUpdateOutputConstants(
+        system_constants_,
+        (flags >> DxbcShaderTranslator::kSysFlag_AlphaPassIfLess_Shift) & 0b111,
+        rb_alpha_ref, sample_count_log2_x + sample_count_log2_y,
+        render_target_cache_->msaa_2x_supported());
+  }
 
   uint32_t edram_tile_dwords_scaled =
       xenos::kEdramTileWidthSamples * xenos::kEdramTileHeightSamples *
@@ -6334,6 +6352,30 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   }
 }
 
+// Game Vault: pixel shaders are translated as if float constants were finite
+// (gv_smart_multiply), so that 0 * constant is 0 like on the Xbox 360. Games do
+// upload 1 / 0 for lights and fogs they turn off by a zero factor.
+static void GvCopyFiniteConstant(void* target, const void* source) {
+  __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source));
+  const __m128i exponent = _mm_set1_epi32(0x7F800000);
+  __m128i special =
+      _mm_cmpeq_epi32(_mm_and_si128(value, exponent), exponent);
+  if (_mm_movemask_epi8(special)) {
+    uint32_t components[4];
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(components), value);
+    for (uint32_t& component : components) {
+      if ((component & 0x7FFFFFFF) == 0x7F800000) {
+        // +-1e18: large, but its square and products still are finite.
+        component = (component & 0x80000000) | 0x5D5E0B6B;
+      } else if ((component & 0x7FFFFFFF) > 0x7F800000) {
+        component = 0;
+      }
+    }
+    value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(components));
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(target), value);
+}
+
 bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                            const D3D12Shader* pixel_shader,
                                            ID3D12RootSignature* root_signature,
@@ -6492,10 +6534,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                     &float_constant_index)) {
           float_constant_map_entry =
               xe::clear_lowest_bit(float_constant_map_entry);
-          std::memcpy(float_constants,
-                      &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) +
-                            (float_constant_index << 2)],
-                      4 * sizeof(float));
+          GvCopyFiniteConstant(
+              float_constants,
+              &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) +
+                    (float_constant_index << 2)]);
           float_constants += 4 * sizeof(float);
         }
       }
