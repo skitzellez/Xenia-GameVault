@@ -28,6 +28,7 @@
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/spartan_trace.h"
 #include "xenia/base/mapped_memory.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
@@ -84,6 +85,8 @@
 #include "xenia/cpu/backend/a64/a64_backend.h"
 
 #endif  // XE_ARCH
+
+DEFINE_bool(gv_test_restart_hang, false, "Game Vault test: a restarting game never stops.", "General");
 
 DEFINE_double(time_scalar, 1.0,
               "Scalar used to speed or slow time (1x, 2x, 1/2x, etc).",
@@ -325,8 +328,12 @@ void Emulator::Shutdown() {
   memory_.reset();
   GV_TEARDOWN_LOG("Emulator::Shutdown: memory freed");
 
-  upnp_.reset();
-  network_adapter_manager_.reset();
+  // Game Vault: made once in the constructor, so the next part of a game (RelaunchTitle) needs them kept. Without them
+  // the multiplayer part of a Call of Duty read through nothing as soon as it hosted or asked for its own address.
+  if (!relaunching_) {
+    upnp_.reset();
+    network_adapter_manager_.reset();
+  }
 
   ExceptionHandler::Uninstall(Emulator::ExceptionCallbackThunk, this);
 
@@ -1631,6 +1638,20 @@ void Emulator::RelaunchTitle(const std::string& host_path,
 
   // Tell WaitUntilExit not to fire on_exit when main thread dies.
   relaunching_ = true;
+  // Game Vault: a game thread that never gets to a safe point kept the old game from stopping, with its last picture on
+  // the screen for good. The same game from its start needs nothing from this one, so the app can start it again.
+  auto gv_stopped = std::make_shared<std::atomic<bool>>(false);
+  if (launch_module.empty() && launch_data.empty() && xe::spartan::can_start_lower.load()) {
+    std::thread([gv_stopped]() {
+      for (int i = 0; i < 150; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (gv_stopped->load()) return;
+      }
+      XELOGW("RelaunchTitle: the old game did not stop within 15 s, Xenia starts again with it");
+      xe::spartan::start_again = true;
+    }).detach();
+  }
+  while (cvars::gv_test_restart_hang) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   on_title_closing();
 
   // Stop the dispatch thread gracefully before force-terminating threads,
@@ -1684,6 +1705,7 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   if (!keep_xbox_game) {
     EjectXboxGame();
   }
+  gv_stopped->store(true);
   GV_TEARDOWN_LOG("RelaunchTitle: old game gone");
   SetupAgain();
   GV_TEARDOWN_LOG("RelaunchTitle: set up again");

@@ -73,6 +73,7 @@
 #include "third_party/imgui/imgui_internal.h"
 #include "xenia/ui/imgui_dialog.h"
 #include "xenia/ui/imgui_drawer.h"
+#include "xenia/ui/imgui_host_notification.h"
 #include "xenia/ui/immediate_drawer.h"
 #include "xenia/ui/presenter.h"
 #include "xenia/ui/window.h"
@@ -104,6 +105,7 @@ DECLARE_int32(draw_resolution_scale_x);
 DECLARE_int32(draw_resolution_scale_y);
 extern std::string gv_requested_home;   // App.cpp: home= in the start link, Game Vault's folder on the games drive
 extern uint32_t gv_requested_title;   // App.cpp: titleid= in the start link (Game Vault), 0 = not said
+extern bool gv_started_lower;   // App.cpp
 extern int gv_requested_fsr_pct;   // App.cpp: fsrs=<percent>, Game Vault's FSR strength
 extern bool gv_requested_fsr;   // App.cpp: fsr=1 in the start link (Game Vault's Sharper picture option)
 extern int gv_requested_scale;   // App.cpp: scale= in the start link (Game Vault), 0 = none
@@ -3102,6 +3104,20 @@ static void GvRememberMenuScale(uint32_t title, int link_scale, int pick) {
   }
 }
 void GvApplyGameScale() {
+  // The game was at the memory limit and Xenia was gone without a normal leave: one size lower, as after a crash.
+  static bool gv_risk_read = false;
+  if (!std::exchange(gv_risk_read, true)) {
+    const auto local = std::filesystem::path(xe::to_path(UWP::GetLocalState()));
+    std::ifstream risk(local / "gv_scale_risk.txt");
+    std::string line;
+    if (risk && std::getline(risk, line) && !line.empty()) {
+      std::ofstream(local / "gv_scale_cap.txt", std::ios::app) << line << "\n";
+      XELOGI("Game Vault: the last game was closed at the memory limit, it draws one size lower from now on");
+    }
+    risk.close();
+    std::error_code ec;
+    std::filesystem::remove(local / "gv_scale_risk.txt", ec);
+  }
   int& base_x = gv_base_scale_x;
   int& base_y = gv_base_scale_y;
   if (base_x < 0) {
@@ -3185,6 +3201,13 @@ void GameVaultXeniaApp::EmulatorThread() {
   // Spartan trackers (PSYCHOsmurf / Spartan Test): start line, crash handler, memory and audio watch
   spartan::StartTrackers(emulator_.get());
   app_context().CallInUIThread([]() { spartan::WatchAppLeaving(); });
+  if (gv_started_lower) {
+    gv_started_lower = false;
+    app_context().CallInUIThread([this]() {
+      new ui::HostNotificationWindow(imgui_drawer_.get(), "Picture Size Lowered",
+                                     fmt::format("This game ran out of memory, so it now runs at {}x", gv_drawing_scale), 0);
+    });
+  }
 
   // A relaunch makes a new graphics system: its frames go to the window again.
   // Edge binds controllers to the game's player slots only when a driver

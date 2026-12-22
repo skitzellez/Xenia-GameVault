@@ -16,6 +16,7 @@
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.AccessCache.h>
 #include <winrt/Windows.Storage.Pickers.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.System.h>
@@ -35,6 +36,8 @@
 #include "protocol_activation.h"
 #include "uwp_file_redirect.h"
 #include "xenia/base/filesystem.h"
+#include "xenia/base/spartan_trace.h"
+#include <mutex>
 
 // Game Vault: the resolution scale the start link asked for (scale=1..3), 0 = Xenia's own setting (gv_main.cc)
 int gv_requested_scale = 0;
@@ -43,6 +46,7 @@ bool gv_requested_fsr = false;
 // Game Vault 0.16.1.740+: the FSR strength in percent (fsrs=10..100), 0 = Xenia's own sharpness
 int gv_requested_fsr_pct = 0;
 uint32_t gv_requested_title = 0;
+bool gv_started_lower = false;   // this start follows one that ran out of memory at a higher size
 // Game Vault: home= in the start link, its folder on the games drive (gv_main.cc keeps title updates and DLC there)
 std::string gv_requested_home;
 #include "xenia/base/logging.h"
@@ -120,9 +124,48 @@ UWP::AppLaunchState launch_state;
 constexpr std::wstring_view kStartAgain = L"gv-start-again ";
 std::wstring gv_start_link;   // (never written to a file: it can hold the sign-in of a shared folder)
 std::atomic<bool> gv_starting_again{false};
+bool gv_started_again = false;   // this start came from GvStartAgain
+constexpr wchar_t kStartSame = L'6';   // the game was to restart and did not stop
+constexpr wchar_t kStartLower = L'5';   // in place of the try: out of memory, one size lower
+
+// Files Game Vault shared with this start. Its tokens work once, so for another start they go through this app's own
+// list of files (FutureAccessList), and out of it again as soon as they are open.
+std::mutex gv_shared_files_mutex;
+std::vector<std::pair<std::wstring, StorageFile>> gv_shared_files;
+constexpr std::wstring_view kAgainToken = L"gv-start-again-";
+
+void KeepSharedFilesForNextStart() {
+  std::lock_guard<std::mutex> lock(gv_shared_files_mutex);
+  int n = 0;
+  for (const auto& f : gv_shared_files) {
+    try {
+      AccessCache::StorageApplicationPermissions::FutureAccessList().AddOrReplace(
+          std::wstring(kAgainToken) + std::to_wstring(n++), f.second, f.first);
+    } catch (const winrt::hresult_error& error) {
+      XELOGW("Game Vault: a game file could not be kept for the next start ({:08X})", uint32_t(error.code().value));
+    }
+  }
+}
+
+StorageFile KeptSharedFile(const std::wstring& path) {   // not on the window's thread
+  auto list = AccessCache::StorageApplicationPermissions::FutureAccessList();
+  for (const auto& entry : list.Entries()) {
+    if (std::wstring_view(entry.Token).starts_with(kAgainToken) && entry.Metadata == path) {
+      auto file = list.GetFileAsync(entry.Token).get();
+      list.Remove(entry.Token);
+      return file;
+    }
+  }
+  return nullptr;
+}
 
 winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   int32_t why = -1;
+  const bool lower = arguments[kStartAgain.size()] >= kStartLower;
+  const auto window = CoreWindow::GetForCurrentThread().Dispatcher();
+  co_await winrt::resume_background();
+  KeepSharedFilesForNextStart();
+  co_await winrt::resume_foreground(window);
   try {
     why = int32_t(co_await CoreApplication::RequestRestartAsync(arguments));
   } catch (const winrt::hresult_error& error) {
@@ -131,9 +174,22 @@ winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   // only here when it was refused
   if (why != int32_t(AppRestartFailureReason::RestartPending)) NetGame::ForgetSignIns(true);
   XELOGE("Game Vault: starting again was refused ({:08X})", uint32_t(why));
-  if (why != int32_t(AppRestartFailureReason::RestartPending)) {
+  if (lower) {
+    if (why != int32_t(AppRestartFailureReason::RestartPending)) xe::spartan::start_lower_refused = true;
+  } else if (why != int32_t(AppRestartFailureReason::RestartPending)) {
     xe::FatalError("Graphics device lost (probably due to an internal error)");
   }
+}
+
+// The crash handler (spartan_tracker.cc) wrote a lower size for this game after it ran out of memory: start it again.
+void GvStartLower(wchar_t how) {
+  if (gv_start_link.empty() || gv_starting_again.exchange(true)) {
+    xe::spartan::start_lower_refused = true;
+    return;
+  }
+  NetGame::KeepSignInsForNextStart();
+  xe::FlushLog();
+  GvStartAgain(std::wstring(kStartAgain) + how + L" " + gv_start_link);
 }
 
 bool GvLostAtStart() {
@@ -164,8 +220,17 @@ void ShareFromGameVault(const std::string& path, const winrt::hstring& token, bo
   std::thread([&] {
     winrt::init_apartment();
     try {
-      auto file = winrt::Windows::ApplicationModel::DataTransfer::SharedStorageAccessManager::
-          RedeemTokenForFileAsync(token).get();
+      const std::wstring wide(winrt::to_hstring(path));
+      StorageFile file{nullptr};
+      if (gv_started_again) file = KeptSharedFile(wide);
+      if (!file) {
+        file = winrt::Windows::ApplicationModel::DataTransfer::SharedStorageAccessManager::
+            RedeemTokenForFileAsync(token).get();
+      }
+      {
+        std::lock_guard<std::mutex> lock(gv_shared_files_mutex);
+        gv_shared_files.emplace_back(wide, file);
+      }
       GvStorageItemHandleAccess* access = nullptr;
       if (SUCCEEDED(static_cast<::IUnknown*>(winrt::get_abi(file))
                         ->QueryInterface(__uuidof(GvStorageItemHandleAccess), (void**)&access))) {
@@ -355,17 +420,20 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
              static_cast<uint32_t>(error.code().value));
     }
 
-    bool signed_ins_forgotten = false;
+    bool start_lower_seen = false;
     while (!UWP::HasQuit()) {
+      if (!start_lower_seen && (xe::spartan::start_lower.load() || xe::spartan::start_again.load())) {
+        start_lower_seen = true;
+        GvStartLower(xe::spartan::start_lower.load() ? kStartLower : kStartSame);
+      }
       CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(
           CoreProcessEventsOption::ProcessAllIfPresent);
 
-      UWP::ExecutePendingFunctionsFromUIThread();
-
-      if (!signed_ins_forgotten && xe::logging::GetFrameNumber() > 0) {
-        signed_ins_forgotten = true;   // the game shows pictures: no second try any more
-        NetGame::ForgetSignIns();
+      if (start_lower_seen && !xe::spartan::start_lower_refused.load()) {   // nothing of the old game is asked any more
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
       }
+      UWP::ExecutePendingFunctionsFromUIThread();
 
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -406,13 +474,16 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     if (args.Kind() == ActivationKind::Protocol) {
       link = args.as<winrt::Windows::ApplicationModel::Activation::ProtocolActivatedEventArgs>().Uri();
       xe::ui::d3d12::gv_start_try = 0;
+      gv_started_again = false;
     } else if (args.Kind() == ActivationKind::Launch) {
       const std::wstring text{
           args.as<winrt::Windows::ApplicationModel::Activation::LaunchActivatedEventArgs>().Arguments()};
       if (text.starts_with(kStartAgain) && text.size() > kStartAgain.size() + 2) {
         try {
           link = winrt::Windows::Foundation::Uri(text.substr(kStartAgain.size() + 2));
-          xe::ui::d3d12::gv_start_try = text[kStartAgain.size()] - L'0';
+          gv_started_again = true;
+          gv_started_lower = text[kStartAgain.size()] == kStartLower;
+          xe::ui::d3d12::gv_start_try = text[kStartAgain.size()] >= kStartLower ? 0 : text[kStartAgain.size()] - L'0';
         } catch (const winrt::hresult_error&) {
         }
       }
@@ -420,6 +491,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     if (link) {
       gv_start_link = link.RawUri();
       xe::ui::gv_lost_at_start_hook = &GvLostAtStart;
+      xe::spartan::can_start_lower = true;
       auto query = link.QueryParsed();
       std::vector<std::pair<std::string, std::string>> arguments;
       arguments.reserve(query.Size());

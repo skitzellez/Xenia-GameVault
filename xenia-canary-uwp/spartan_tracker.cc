@@ -58,6 +58,8 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
 
+DEFINE_int32(gv_test_memory_crash, 0, "Game Vault test: above 1x, crash as if out of memory after this many pictures.", "Display");
+
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 DECLARE_bool(log_safepoint_pc);
@@ -72,6 +74,8 @@ namespace {
 // The crash path runs on a thread that has just faulted, maybe inside the heap or a lock: it formats into stack
 // buffers, writes LocalState\spartan_crash.txt with plain file calls first, and only then tries Xenia's log.
 wchar_t g_crash_path[1024] = {};
+wchar_t g_scale_risk_path[1024] = {};  // LocalState\gv_scale_risk.txt: at the memory limit now; gone after a normal leave
+std::atomic<bool> g_crashed{false};
 wchar_t g_scale_cap_path[1024] = {};  // LocalState\gv_scale_cap.txt (spartan_trace.h, gpu_memory_short)
 
 // Declared here: the app SDK's headers leave the top-level filter type out with the call.
@@ -131,25 +135,48 @@ void Report(const char* text, size_t length) {
 
 // After a crash that followed running out of GPU memory above 1x: one step lower for this game from its next start.
 // Lines of "<title hex> <highest scale>", read by GvApplyGameScale (gv_main.cc). Plain calls only: in the crash filter.
-void CapScaleAfterCrash(char* text, size_t size, size_t& used) {
-  const uint32_t title = xe::spartan::scale_title.load();
-  const int now = xe::spartan::scale_now.load();
-  if (!xe::spartan::gpu_memory_short.load() || !title || now <= 1 || !g_scale_cap_path[0]) return;
+bool AppMemoryFull() {
+  if (xe::gv_perf::app_memory_percent.load() >= 95) return true;
+  try {
+    const uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+    return limit && winrt::Windows::System::MemoryManager::AppMemoryUsage() * 100 / limit >= 95;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool WriteScale(const wchar_t* path, DWORD how, uint32_t title, int scale) {
   char line[32];
-  const int n = snprintf(line, sizeof(line), "%08X %d\r\n", title, now - 1);
-  HANDLE file = CreateFileFromAppW(g_scale_cap_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE || n <= 0) return;
+  const int n = snprintf(line, sizeof(line), "%08X %d\r\n", title, scale);
+  HANDLE file = CreateFileFromAppW(path, how == OPEN_ALWAYS ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                   how, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE || n <= 0) return false;
   DWORD written = 0;
   WriteFile(file, line, DWORD(n), &written, nullptr);
   FlushFileBuffers(file);
   CloseHandle(file);
+  return true;
+}
+
+bool CapScaleAfterCrash(char* text, size_t size, size_t& used) {
+  const uint32_t title = xe::spartan::scale_title.load();
+  const int now = xe::spartan::scale_now.load();
+  if (!title || now <= 1 || !g_scale_cap_path[0]) return false;
+  if (!xe::spartan::gpu_memory_short.load() && !AppMemoryFull()) return false;
+  if (!WriteScale(g_scale_cap_path, OPEN_ALWAYS, title, now - 1)) return false;
   used = Append(text, size, used, "; the GPU ran out of memory at {}x, this game starts at {}x from now on", now,
                 now - 1);
+  return true;
 }
+
+std::atomic<DWORD> g_window_thread{0};
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
   static std::atomic<bool> once{false};
+  g_crashed = true;
+  if (info && info->ExceptionRecord && once.load() && xe::spartan::start_lower.load()) {
+    Sleep(12000);   // another thread that ran out too: the game is being started again
+  }
   if (info && info->ExceptionRecord && !once.exchange(true)) {
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     char text[768];
@@ -162,8 +189,11 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
     }
     used = Append(text, sizeof(text), used, "; host thread {}; ", GetCurrentThreadId());
     used = GuestThreadText(text, sizeof(text), used);
-    CapScaleAfterCrash(text, sizeof(text), used);
+    const bool lower = CapScaleAfterCrash(text, sizeof(text), used);
+    const bool wait = lower && xe::spartan::can_start_lower.load() && GetCurrentThreadId() != g_window_thread.load();
+    if (wait) xe::spartan::start_lower = true;
     Report(text, used);
+    for (int i = 0; wait && i < 100 && !xe::spartan::start_lower_refused.load(); ++i) Sleep(100);
   }
   return g_previous_filter ? g_previous_filter(info) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -191,6 +221,8 @@ void InstallCrashHandlers() {
     if (path.size() < std::size(g_crash_path)) wcscpy_s(g_crash_path, path.c_str());
     const std::wstring cap = xe::to_path(local).wstring() + L"\\gv_scale_cap.txt";
     if (cap.size() < std::size(g_scale_cap_path)) wcscpy_s(g_scale_cap_path, cap.c_str());
+    const std::wstring risk = xe::to_path(local).wstring() + L"\\gv_scale_risk.txt";
+    if (risk.size() < std::size(g_scale_risk_path)) wcscpy_s(g_scale_risk_path, risk.c_str());
   }
   // The app SDK leaves SetUnhandledExceptionFilter out (as it does the vectored handler calls Xenia binds from
   // ntdll); kernelbase exports it.
@@ -483,6 +515,11 @@ void Watch(xe::Emulator* emulator) {
       }
     }
 
+    if (cvars::gv_test_memory_crash && xe::spartan::scale_now.load() > 1 &&
+        int64_t(xe::logging::GetFrameNumber()) > int64_t(cvars::gv_test_memory_crash)) {
+      xe::spartan::gpu_memory_short = true;
+      *reinterpret_cast<volatile int*>(uintptr_t(0)) = 1;
+    }
     // Memory: the app against its limit, the Xbox GPU memory against its budget.
     uint64_t app = 0, limit = 0;
     try {
@@ -514,6 +551,10 @@ void Watch(xe::Emulator* emulator) {
                "limit)",
                level, app >> 20, limit >> 20);
         if (level >= 95) xe::FlushLog();
+        // The Xbox may close the app here without a crash: noted, and taken back when the player leaves normally.
+        if (level >= 95 && xe::spartan::scale_now.load() > 1 && xe::spartan::scale_title.load() && g_scale_risk_path[0]) {
+          WriteScale(g_scale_risk_path, CREATE_ALWAYS, xe::spartan::scale_title.load(), xe::spartan::scale_now.load() - 1);
+        }
       });
     }
     if (budget) {
@@ -542,6 +583,7 @@ void Watch(xe::Emulator* emulator) {
 void LeaveReport(const char* when) {
   const uint64_t now = xe::spartan::NowUs();
   const uint64_t last = g_leave_report_us.load();
+  if (!g_crashed && g_scale_risk_path[0]) DeleteFileFromAppW(g_scale_risk_path);
   if (last && now - last < 30'000'000) {
     return;
   }
@@ -611,6 +653,7 @@ void WatchAppLeaving() {
   }
   using winrt::Windows::ApplicationModel::Core::CoreApplication;
   try {
+    g_window_thread = GetCurrentThreadId();
     CoreApplication::EnteredBackground([](auto&&, auto&&) { LeaveReport("the app went to the background"); });
     CoreApplication::Suspending([](auto&&, auto&&) { LeaveReport("the app is being suspended"); });
   } catch (const winrt::hresult_error& error) {

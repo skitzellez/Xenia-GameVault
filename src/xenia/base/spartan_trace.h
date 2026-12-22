@@ -137,6 +137,11 @@ inline std::atomic<bool> flush_log_requested{false};
 inline std::atomic<bool> gpu_memory_short{false};
 inline std::atomic<uint32_t> scale_title{0};
 inline std::atomic<int> scale_now{1};
+// The same when the app itself was at its memory limit (the Xbox counts both together). The crash handler then asks the
+// window's thread to start the game again one size lower, and waits for it (App.cpp GvStartLower).
+// start_again: a game that restarts did not stop in time (Emulator::RelaunchTitle), the app starts it again instead.
+inline std::atomic<bool> start_again{false};
+inline std::atomic<bool> can_start_lower{false}, start_lower{false}, start_lower_refused{false};
 
 // Sound output (XAudio2 driver), taken every 10 s by the audio line: frames handed to XAudio2, of those how many found
 // its queue empty (the sound had already run dry: an audible gap) or down to one frame, and the fewest frames queued.
