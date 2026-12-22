@@ -59,7 +59,11 @@ bool UserTracker::AddUser(uint64_t xuid) {
     AddDefaultContexts(xuid);
   }
 
-  if (kernel_state()->emulator()->is_title_open()) {
+  // Game Vault (12-21): not while XamState is still being made. Starting another game in place (RelaunchTitle) signs
+  // the profile in again from XamState's constructor, with the old title still "open" and kernel_state()->xam_state()
+  // not set yet: StartPeriodicMaintenance read through it and crashed (C0000005 reading 680, Caio, 3 times). The
+  // title's launch starts it for every signed-in user (Emulator::LaunchTitle, XamState::StartPeriodicMaintenance).
+  if (kernel_state()->emulator()->is_title_open() && kernel_state()->xam_state()) {
     StartPeriodicMaintenance(xuid);
   }
 
@@ -1877,6 +1881,9 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
 }
 
 void UserTracker::StartPeriodicMaintenance(uint64_t xuid) const {
+  if (!kernel_state()->xam_state()) {   // Game Vault: being made (see AddUser)
+    return;
+  }
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
   if (!user) {
     return;
