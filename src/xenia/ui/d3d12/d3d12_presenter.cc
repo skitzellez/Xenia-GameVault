@@ -1288,6 +1288,9 @@ Presenter::PaintResult D3D12Presenter::GvPaintAndPresentOnce(
   paint_context_.present_completion_timeline->SignalAndAdvance(direct_queue);
   if (present_result == DXGI_ERROR_DEVICE_REMOVED ||
       present_result == DXGI_ERROR_DEVICE_RESET) {
+    static bool gv_said_lost = false;
+    if (gv_said_lost) return PaintResult::kGpuLostResponsible;
+    gv_said_lost = true;
     // Game Vault: the reason and what DRED recorded (d3d12_dred)
     XELOGE("Game Vault: graphics device lost on present, reason {:08X}, present said {:08X}, {} pictures shown before, "
            "{} ms after the start, {}x{}, {} buffers",

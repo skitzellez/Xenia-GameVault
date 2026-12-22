@@ -14,6 +14,8 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <wincrypt.h>
+#include <dpapi.h>
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -128,6 +130,29 @@ void Wipe(std::string& s) {
 }
 
 // the sign-in for server\share from Game Vault's file; the file is gone from the disk at once (written over, deleted)
+// sign-in files read by this start, encrypted (see KeepSignInsForNextStart)
+constexpr char kSealed[] = "GVSEALED1";
+struct SealedFile {
+  std::wstring file;
+  std::string sealed;
+};
+std::vector<SealedFile> sealed_files;
+std::mutex sealed_mutex;
+
+std::string Seal(const std::string& text, bool open) {
+  DATA_BLOB in = {DWORD(text.size()), reinterpret_cast<BYTE*>(const_cast<char*>(text.data()))}, got = {};
+  const BOOL ok = open ? CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &got)
+                       : CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &got);
+  if (!ok) {
+    XELOGW("network: the sign-in could not be {} ({})", open ? "opened again" : "sealed", GetLastError());
+    return "";
+  }
+  std::string result(reinterpret_cast<char*>(got.pbData), got.cbData);
+  SecureZeroMemory(got.pbData, got.cbData);
+  LocalFree(got.pbData);
+  return result;
+}
+
 Cred ReadCred(const std::string& file, const std::string& server, const std::string& share) {
   Cred found{server, share, "Guest", ""};
   std::wstring wfile = Wide(file);
@@ -146,6 +171,16 @@ Cred ReadCred(const std::string& file, const std::string& server, const std::str
     out << std::string(text.size(), ' ');
   }
   DeleteFileW(wfile.c_str());
+  if (text.rfind(kSealed, 0) == 0) {
+    text = Seal(text.substr(sizeof(kSealed) - 1), true);
+  }
+  if (!text.empty()) {
+    std::string sealed = Seal(text, false);
+    if (!sealed.empty()) {
+      std::lock_guard<std::mutex> lock(sealed_mutex);
+      sealed_files.push_back({wfile, std::move(sealed)});
+    }
+  }
   std::istringstream lines(text);
   std::string line;
   while (std::getline(lines, line)) {
@@ -755,6 +790,27 @@ std::string PlainName(std::string name) {
 }
 
 }  // namespace
+
+bool KeepSignInsForNextStart() {
+  std::lock_guard<std::mutex> lock(sealed_mutex);
+  bool ok = true;
+  for (const SealedFile& f : sealed_files) {
+    std::ofstream out(std::filesystem::path(f.file), std::ios::binary | std::ios::trunc);
+    out << kSealed << f.sealed;
+    out.close();
+    ok &= !out.fail();
+  }
+  return ok;
+}
+
+void ForgetSignIns(bool delete_kept) {
+  std::lock_guard<std::mutex> lock(sealed_mutex);
+  for (SealedFile& f : sealed_files) {
+    Wipe(f.sealed);
+    if (delete_kept) DeleteFileW(f.file.c_str());
+  }
+  sealed_files.clear();
+}
 
 std::string Open(const std::string& url, const std::string& cred_file) {
   // "smb://server/share/a/b.iso" -> server, share, "a\b.iso" (libsmb2 sends the path as it is: Windows separators)

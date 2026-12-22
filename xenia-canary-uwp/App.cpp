@@ -129,6 +129,7 @@ winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
     why = error.code().value;
   }
   // only here when it was refused
+  if (why != int32_t(AppRestartFailureReason::RestartPending)) NetGame::ForgetSignIns(true);
   XELOGE("Game Vault: starting again was refused ({:08X})", uint32_t(why));
   if (why != int32_t(AppRestartFailureReason::RestartPending)) {
     xe::FatalError("Graphics device lost (probably due to an internal error)");
@@ -141,6 +142,7 @@ bool GvLostAtStart() {
   if (xe::logging::GetFrameNumber() > 0 || gv_start_link.empty() || next > 3) return false;
   if (gv_starting_again.exchange(true)) return true;
   XELOGW("Game Vault: the graphics device was lost before the game began, starting again (try {} of 3)", next);
+  if (!NetGame::KeepSignInsForNextStart()) XELOGW("Game Vault: the network sign-in could not be kept");
   xe::FlushLog();
   std::wstring arguments = std::wstring(kStartAgain) + std::to_wstring(next) + L" " + gv_start_link;
   auto run = [arguments]() { GvStartAgain(arguments); };
@@ -353,11 +355,17 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
              static_cast<uint32_t>(error.code().value));
     }
 
+    bool signed_ins_forgotten = false;
     while (!UWP::HasQuit()) {
       CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(
           CoreProcessEventsOption::ProcessAllIfPresent);
 
       UWP::ExecutePendingFunctionsFromUIThread();
+
+      if (!signed_ins_forgotten && xe::logging::GetFrameNumber() > 0) {
+        signed_ins_forgotten = true;   // the game shows pictures: no second try any more
+        NetGame::ForgetSignIns();
+      }
 
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

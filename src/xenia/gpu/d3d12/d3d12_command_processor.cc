@@ -49,6 +49,8 @@
 #include "xenia/ui/d3d12/d3d12_presenter.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
 
+DEFINE_bool(gv_vertex_read_range, true,
+            "Game Vault: a draw asks only for the vertex data it can read, not for the whole buffer.", "GPU");
 DEFINE_bool(d3d12_bindless, true,
             "Use bindless resources where available - may improve performance, "
             "but may make debugging more complicated.",
@@ -4076,14 +4078,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                 vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
             return false;
         }
-        vfetch_addresses[vfetch_current_queued] =
-            vfetch_constant.address & 0x07FFFFFF;
+        // Mask to physical like the shader - the guest may use a mirror window.
+        uint32_t vfetch_start = (vfetch_constant.address & 0x07FFFFFF) << 2;
         // Game Vault: Disney Infinity 3.0 gives the largest size there is (64 MB) to buffers near the end of
         // memory. The GPU reads only what the draw uses, so the part past the end doesn't stop the draw.
-        vfetch_sizes[vfetch_current_queued] =
-            std::min(uint32_t(vfetch_constant.size),
-                     (SharedMemory::kBufferSize >> 2) - vfetch_addresses[vfetch_current_queued]);
-        ++vfetch_current_queued;
+        uint32_t vfetch_length =
+            std::min(uint32_t(vfetch_constant.size), (SharedMemory::kBufferSize - vfetch_start) >> 2) << 2;
+        if (cvars::gv_vertex_read_range) {
+          draw_util::GetVertexFetchReadRange(
+              regs, *vertex_shader,
+              primitive_processing_result.host_vertex_shader_type, vfetch_index,
+              vfetch_start, vfetch_length);
+          if (!vfetch_length) continue;
+        }
+        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
+        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
       }
     }
 

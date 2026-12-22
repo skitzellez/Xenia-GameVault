@@ -12,4 +12,10 @@ namespace NetGame {
 // and registered with xe::filesystem under the stand-in path returned here; "" when it cannot be opened.
 std::string Open(const std::string& url, const std::string& cred_file);
 
+// Xenia starts itself again when the console takes the graphics device away before the first picture (App.cpp). The
+// sign-in is kept for that, encrypted for this app (DPAPI), until ForgetSignIns. KeepSignInsForNextStart puts it,
+// still encrypted, where the next start reads it once and deletes it; false: it could not.
+bool KeepSignInsForNextStart();
+void ForgetSignIns(bool delete_kept = false);
+
 }  // namespace NetGame
