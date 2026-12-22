@@ -314,6 +314,9 @@ class CommandProcessor {
 
   // Game Vault: the game is about to see a "the GPU got here" mark.
   virtual void GvBeforeGuestFence() {}
+  // Game Vault: before anything is written that may tell the game how far the
+  // GPU is.
+  virtual void GvBeforeGuestWrite() {}
 
   virtual void OnPrimaryBufferEnd() {}
 

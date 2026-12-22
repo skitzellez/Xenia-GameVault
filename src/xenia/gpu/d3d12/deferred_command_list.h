@@ -10,6 +10,8 @@
 #ifndef XENIA_GPU_D3D12_DEFERRED_COMMAND_LIST_H_
 #define XENIA_GPU_D3D12_DEFERRED_COMMAND_LIST_H_
 
+#include <atomic>
+#include <thread>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -22,6 +24,7 @@
 #include "xenia/ui/d3d12/d3d12_api.h"
 namespace xe {
 namespace gpu {
+class SharedMemory;
 namespace d3d12 {
 
 using namespace xe::literals;
@@ -57,10 +60,55 @@ class DeferredCommandList {
   DeferredCommandList(const D3D12CommandProcessor& command_processor,
                       size_t initial_size_bytes = MAX_SIZEOF_COMMANDLIST);
 
+  ~DeferredCommandList();
+
   void Reset();
   void Execute(ID3D12GraphicsCommandList* command_list,
                ID3D12GraphicsCommandList1* command_list_1,
                ID3D12GraphicsCommandList2* command_list_2);
+
+  // Game Vault (gv_replay_thread): a second thread replays the commands into
+  // the real command list while the GPU thread still adds more. Everything
+  // added before a GvReplayPublish must be complete (no arguments filled in
+  // later) and ready to be used by the driver.
+  bool GvReplayActive() const { return gv_replay_active_; }
+  void GvReplayBegin(ID3D12GraphicsCommandList* command_list,
+                     ID3D12GraphicsCommandList1* command_list_1,
+                     ID3D12GraphicsCommandList2* command_list_2);
+  void GvReplayPublish() {
+    // In pieces, not to pass the memory between the CPU cores all the time.
+    // Copies of the game's memory at once, as fences wait for them.
+    if (gv_uploads_unpublished_ ||
+        command_stream_.size() - gv_replay_published_size_ >= 16384) {
+      GvReplayPublishAll();
+    }
+  }
+  // Returns when everything has been replayed.
+  void GvReplayFinish();
+
+  // Game Vault (gv_upload_thread): the replay thread turns on the watch for
+  // writes to the range and copies it, so the GPU thread doesn't have to. Only
+  // while GvReplayActive. Before the game may learn that the GPU got this far
+  // (fences and the like), GvUploadsFinish has to be called: from then on the
+  // game may write new data there.
+  void GvUploadMemory(SharedMemory* shared_memory, uint32_t guest_start,
+                      uint32_t length, void* destination, const void* source) {
+    auto& args = *reinterpret_cast<GvUploadMemoryArguments*>(WriteCommand(
+        Command::kGvUploadMemory, sizeof(GvUploadMemoryArguments)));
+    args.shared_memory = shared_memory;
+    args.destination = destination;
+    args.source = source;
+    args.guest_start = guest_start;
+    args.length = length;
+    ++gv_uploads_added_;
+    gv_uploads_unpublished_ = true;
+  }
+  void GvUploadsFinish() {
+    if (gv_uploads_added_ !=
+        gv_uploads_done_.load(std::memory_order_acquire)) {
+      GvUploadsFinishNow();
+    }
+  }
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(
       D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
@@ -548,6 +596,7 @@ class DeferredCommandList {
     kD3DClearRenderTargetView,
     kD3DClearUnorderedAccessViewUint,
     kD3DCopyBufferRegion,
+    kGvUploadMemory,
     kD3DCopyResource,
     kCopyTexture,
     kD3DCopyTextureRegion,
@@ -623,6 +672,14 @@ class DeferredCommandList {
     ID3D12Resource* src_buffer;
     UINT64 src_offset;
     UINT64 num_bytes;
+  };
+
+  struct GvUploadMemoryArguments {
+    SharedMemory* shared_memory;
+    void* destination;
+    const void* source;
+    uint32_t guest_start;
+    uint32_t length;
   };
 
   struct D3DCopyResourceArguments {
@@ -730,7 +787,32 @@ class DeferredCommandList {
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);
 
-  const D3D12CommandProcessor& command_processor_;
+  void ExecuteRange(const uintmax_t* stream, size_t stream_remaining,
+                    ID3D12PipelineState*& current_pipeline_state,
+                    ID3D12GraphicsCommandList* command_list,
+                    ID3D12GraphicsCommandList1* command_list_1,
+                    ID3D12GraphicsCommandList2* command_list_2);
+  void GvReplayPublishAll();
+  void GvUploadsFinishNow();
+  void GvReplayThread();
+
+  // The GPU thread's.
+  bool gv_replay_active_ = false;
+  bool gv_uploads_unpublished_ = false;
+  uint64_t gv_uploads_added_ = 0;
+  size_t gv_replay_published_size_ = 0;
+  std::thread gv_replay_thread_;
+  // Given to the replay thread with the first publication.
+  ID3D12GraphicsCommandList* gv_replay_list_ = nullptr;
+  ID3D12GraphicsCommandList1* gv_replay_list_1_ = nullptr;
+  ID3D12GraphicsCommandList2* gv_replay_list_2_ = nullptr;
+  uint64_t gv_replay_base_ = 0;
+  // Bytes since the start, UINT64_MAX to end the thread.
+  alignas(64) std::atomic<uint64_t> gv_replay_published_{0};
+  alignas(64) std::atomic<uint64_t> gv_replay_done_{0};
+  alignas(64) std::atomic<uint64_t> gv_uploads_done_{0};
+
+  alignas(64) const D3D12CommandProcessor& command_processor_;
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
   // std::vector<uintmax_t> command_stream_;

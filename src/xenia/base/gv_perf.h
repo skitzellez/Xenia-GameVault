@@ -18,6 +18,7 @@ struct Timed {
   std::atomic<uint64_t> count{0}, us{0}, max_us{0};
 };
 inline Timed net_read, texture_load, memory_upload, pipeline_now;
+inline Timed upload_wait;
 // Game Vault 1.1.8.480: disc image reads from a drive on the console (USB, internal), not the network
 inline Timed drive_read;
 // 1.1.8.517: start-up black screen: game code translated on demand, and every NtReadFile (any drive) with its bytes
@@ -43,7 +44,7 @@ inline std::atomic<uint64_t> upload_bytes{0}, draws{0}, draws_skipped{0}, pipeli
 // Texture cache: made and destroyed since the last look, how many it holds and their host memory (MB) now.
 // Shared memory: writes by the game caught on watched pages, and requests that had to take the lock.
 inline std::atomic<uint64_t> mem_faults{0}, mem_slow_requests{0};
-inline std::atomic<uint64_t> tex_created{0}, tex_destroyed{0}, tex_count{0}, tex_mb{0};
+inline std::atomic<uint64_t> tex_created{0}, tex_destroyed{0}, tex_reused{0}, tex_count{0}, tex_mb{0};
 // Render targets held now and their GPU memory (MB), those let go to make room, and how full the app's memory is (%,
 // from the trackers' thread; 0 = not known).
 inline std::atomic<uint64_t> rt_count{0}, rt_mb{0}, rt_trimmed{0};
@@ -51,9 +52,17 @@ inline std::atomic<uint32_t> app_memory_percent{0};
 
 // Time in each stage of a draw on the GPU thread, in processor clock ticks.
 inline std::atomic<uint64_t> draw_stage[8];
+// One draw in 16 is timed, as timing each takes a few percent itself.
+inline uint32_t draw_stage_draw = 0;
+inline uint64_t DrawStart() {
+  return (++draw_stage_draw & 15) ? 0 : __rdtsc();
+}
 inline void DrawStage(int stage, uint64_t& last) {
+  if (draw_stage_draw & 15) {
+    return;
+  }
   const uint64_t now = __rdtsc();
-  draw_stage[stage].fetch_add(now - last, std::memory_order_relaxed);
+  draw_stage[stage].fetch_add((now - last) * 16, std::memory_order_relaxed);
   last = now;
 }
 

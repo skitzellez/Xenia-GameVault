@@ -172,6 +172,11 @@ DEFINE_bool(gv_fixed16_dual_source_alpha, true,
 extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
 #endif
 
+DEFINE_bool(gv_replay_thread, true,
+            "Game Vault: a second thread gives the recorded commands to Direct3D while the GPU thread still records "
+            "the frame.",
+            "D3D12");
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -2569,6 +2574,29 @@ XE_FORCEINLINE
 void D3D12CommandProcessor::WriteFetchFromMem(uint32_t start_index,
                                               uint32_t* base,
                                               uint32_t num_registers) {
+  // Game Vault: many writes don't change anything.
+  uint32_t gv_values[XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 + 1 -
+                     XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0];
+  if (num_registers <= xe::countof(gv_values)) {
+    copy_and_swap_32_unaligned(gv_values, base, num_registers);
+    const uint32_t first = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    uint32_t* const registers = &register_file_->values[start_index];
+    for (uint32_t i = 0; i < num_registers;) {
+      const uint32_t fetch = (first + i) / 6;
+      const uint32_t end = std::min(num_registers, (fetch + 1) * 6 - first);
+      uint32_t different = 0;
+      for (uint32_t j = i; j < end; ++j) {
+        different |= registers[j] ^ gv_values[j];
+        registers[j] = gv_values[j];
+      }
+      if (different) {
+        cbuffer_binding_fetch_.up_to_date = false;
+        texture_cache_->TextureFetchConstantWritten(fetch);
+      }
+      i = end;
+    }
+    return;
+  }
   cbuffer_binding_fetch_.up_to_date = false;
 
   uint32_t first_fetch =
@@ -3074,6 +3102,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 }
 
 void D3D12CommandProcessor::GvBeforeGuestFence() {
+  GvBeforeGuestWrite();
   if (cvars::gv_readback_resolve_at_fence && !gv_readback_pending_.empty()) {
     const uint64_t last = gv_readback_pending_.back().submission;
     if (last < GetCurrentSubmission()) {
@@ -3239,6 +3268,16 @@ static void GvApplyTextureSetup(const D3D12Shader* pixel_shader, TextureCache& t
   if (!pixel_shader || !cvars::gv_static_texture_setup || pixel_shader->texture_bindings().empty()) {
     return;
   }
+  // The same shader and nothing it reads has changed: the same setup.
+  static const D3D12Shader* gv_last_shader = nullptr;
+  static uint32_t gv_last_mask = 0, gv_last_slot = 0;
+  static uint64_t gv_last_hash = 0;
+  uint32_t& gv_changed = texture_cache.gv_fetch_changed_[TextureCache::kGvSetup];
+  if (!guessed && pixel_shader == gv_last_shader && pixel_shader->ucode_data_hash() == gv_last_hash &&
+      !(gv_changed & gv_last_mask)) {
+    modification.pixel.gv_texture_setup = gv_last_slot;
+    return;
+  }
   DxbcShaderTranslator::GvTextureSetup gv_setup;
   for (const Shader::TextureBinding& binding : pixel_shader->texture_bindings()) {
     uint32_t index = binding.fetch_constant;
@@ -3266,6 +3305,11 @@ static void GvApplyTextureSetup(const D3D12Shader* pixel_shader, TextureCache& t
     last.slot = DxbcShaderTranslator::GvTextureSetupSlot(pixel_shader->ucode_data_hash(), gv_setup);
   }
   modification.pixel.gv_texture_setup = last.slot;
+  gv_last_shader = pixel_shader;
+  gv_last_hash = pixel_shader->ucode_data_hash();
+  gv_last_mask = gv_setup.mask;
+  gv_last_slot = last.slot;
+  gv_changed = 0;
 }
 
 bool D3D12CommandProcessor::GvDryDraw(xenos::PrimitiveType primitive_type, uint32_t index_count) {
@@ -3444,7 +3488,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   if (gv_dry_) {
     return GvDryDraw(primitive_type, index_count);
   }
-  uint64_t gv_t = __rdtsc();
+  uint64_t gv_t = xe::gv_perf::DrawStart();
+  if (cvars::gv_replay_thread && cvars::async_shader_compilation &&
+      submission_open_) {
+    // Everything recorded so far is complete.
+    if (deferred_command_list_.GvReplayActive()) {
+      deferred_command_list_.GvReplayPublish();
+    } else if (command_allocator_writable_first_) {
+      ID3D12CommandAllocator* gv_allocator =
+          command_allocator_writable_first_->command_allocator;
+      gv_allocator->Reset();
+      command_list_->Reset(gv_allocator, nullptr);
+      deferred_command_list_.GvReplayBegin(command_list_, command_list_1_,
+                                           command_list_2_);
+    }
+  }
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -5424,10 +5482,14 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     ID3D12CommandAllocator* command_allocator =
         command_allocator_writable_first_->command_allocator;
     const uint64_t gv_t0 = GvNowNs();
-    command_allocator->Reset();
-    command_list_->Reset(command_allocator, nullptr);
-    deferred_command_list_.Execute(command_list_, command_list_1_,
-                                   command_list_2_);
+    if (deferred_command_list_.GvReplayActive()) {
+      deferred_command_list_.GvReplayFinish();
+    } else {
+      command_allocator->Reset();
+      command_list_->Reset(command_allocator, nullptr);
+      deferred_command_list_.Execute(command_list_, command_list_1_,
+                                     command_list_2_);
+    }
     const uint64_t gv_t1 = GvNowNs();
     command_list_->Close();
     const uint64_t gv_t2 = GvNowNs();
@@ -6640,14 +6702,22 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   size_t texture_count_vertex = textures_vertex.size();
   size_t sampler_count_vertex = samplers_vertex.size();
   if (sampler_count_vertex) {
+    uint32_t& gv_changed = texture_cache_->gv_fetch_changed_[TextureCache::kGvSamplersVertex];
+    uint32_t gv_used = 0;
+    for (size_t i = 0; i < sampler_count_vertex; ++i) {
+      gv_used |= UINT32_C(1) << samplers_vertex[i].fetch_constant;
+    }
+    const bool gv_same = current_sampler_layout_uid_vertex_ == sampler_layout_uid_vertex && !(gv_changed & gv_used);
+    gv_changed &= ~gv_used;
     if (current_sampler_layout_uid_vertex_ != sampler_layout_uid_vertex) {
+      gv_changed = 0;
       current_sampler_layout_uid_vertex_ = sampler_layout_uid_vertex;
       cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
       bindful_samplers_written_vertex_ = false;
     }
     current_samplers_vertex_.resize(
         std::max(current_samplers_vertex_.size(), sampler_count_vertex));
-    for (size_t i = 0; i < sampler_count_vertex; ++i) {
+    for (size_t i = gv_same ? sampler_count_vertex : 0; i < sampler_count_vertex; ++i) {
       if (i + 2 < sampler_count_vertex) {
         texture_cache_->PrefetchSamplerParameters(samplers_vertex[i + 2]);
       }
@@ -6675,7 +6745,15 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     samplers_pixel = &pixel_shader->GetSamplerBindingsAfterTranslation();
     sampler_count_pixel = samplers_pixel->size();
     if (sampler_count_pixel) {
+      uint32_t& gv_changed = texture_cache_->gv_fetch_changed_[TextureCache::kGvSamplersPixel];
+      uint32_t gv_used = 0;
+      for (const D3D12Shader::SamplerBinding& sampler : *samplers_pixel) {
+        gv_used |= UINT32_C(1) << sampler.fetch_constant;
+      }
+      const bool gv_same = current_sampler_layout_uid_pixel_ == sampler_layout_uid_pixel && !(gv_changed & gv_used);
+      gv_changed &= ~gv_used;
       if (current_sampler_layout_uid_pixel_ != sampler_layout_uid_pixel) {
+        gv_changed = 0;
         current_sampler_layout_uid_pixel_ = sampler_layout_uid_pixel;
         cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;
         bindful_samplers_written_pixel_ = false;
@@ -6684,7 +6762,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                               size_t(sampler_count_pixel)));
       const auto samplers_pixel_derefed = samplers_pixel->data();
 
-      for (uint32_t i = 0; i < sampler_count_pixel; ++i) {
+      for (uint32_t i = gv_same ? uint32_t(sampler_count_pixel) : 0; i < sampler_count_pixel; ++i) {
         if (i + 2 < sampler_count_pixel) {
           texture_cache_->PrefetchSamplerParameters(
               samplers_pixel_derefed[i + 2]);

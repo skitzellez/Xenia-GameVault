@@ -1084,6 +1084,8 @@ class Shader {
 
   // Modification bits -> translation.
   std::unordered_map<uint64_t, Translation*> translations_;
+  uint64_t gv_last_modification_ = 0;
+  Translation* gv_last_translation_ = nullptr;
 
   std::atomic<uint32_t> ucode_storage_index_{UINT32_MAX};
 

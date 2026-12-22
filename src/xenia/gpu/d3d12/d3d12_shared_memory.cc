@@ -27,6 +27,10 @@ DEFINE_bool(d3d12_enable_tiled_shared_memory, !XE_PLATFORM_WINRT,
             "Use D3D12 reserved resources for shared memory emulation.",
             "D3D12");
 
+DEFINE_bool(gv_upload_thread, true,
+            "Game Vault: with gv_replay_thread, that thread also copies the game's changed memory for the GPU.",
+            "D3D12");
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -374,10 +378,17 @@ bool D3D12SharedMemory::UploadRanges(
         XELOGE("Shared memory: Failed to get an upload buffer");
         return false;
       }
+      const bool gv_deferred =
+          cvars::gv_upload_thread && command_list.GvReplayActive();
       MakeRangeValid(upload_range_start << page_size_log2(),
-                     uint32_t(upload_buffer_size), false);
+                     uint32_t(upload_buffer_size), false, !gv_deferred);
 
-      if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
+      if (gv_deferred) {
+        command_list.GvUploadMemory(
+            this, upload_range_start << page_size_log2(),
+            uint32_t(upload_buffer_size), upload_buffer_mapping,
+            memory().TranslatePhysical(upload_range_start << page_size_log2()));
+      } else if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
         memory::vastcpy(
             upload_buffer_mapping,
             memory().TranslatePhysical(upload_range_start << page_size_log2()),

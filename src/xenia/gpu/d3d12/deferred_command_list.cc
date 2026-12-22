@@ -18,6 +18,10 @@
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
 
+#include "xenia/base/gv_perf.h"
+#include "xenia/base/memory.h"
+#include "xenia/gpu/shared_memory.h"
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -51,7 +55,109 @@ DeferredCommandList::DeferredCommandList(
   command_stream_.reserve(initial_size / sizeof(uintmax_t));
 }
 
-void DeferredCommandList::Reset() { command_stream_.clear(); }
+DeferredCommandList::~DeferredCommandList() {
+  GvReplayFinish();
+  if (gv_replay_thread_.joinable()) {
+    gv_replay_published_.store(UINT64_MAX, std::memory_order_release);
+    gv_replay_published_.notify_one();
+    gv_replay_thread_.join();
+  }
+}
+
+void DeferredCommandList::Reset() {
+  GvReplayFinish();
+  command_stream_.clear();
+}
+
+void DeferredCommandList::GvReplayBegin(
+    ID3D12GraphicsCommandList* command_list,
+    ID3D12GraphicsCommandList1* command_list_1,
+    ID3D12GraphicsCommandList2* command_list_2) {
+  assert_false(gv_replay_active_);
+  gv_replay_list_ = command_list;
+  gv_replay_list_1_ = command_list_1;
+  gv_replay_list_2_ = command_list_2;
+  gv_replay_base_ = gv_replay_published_.load(std::memory_order_relaxed);
+  gv_replay_published_size_ = 0;
+  gv_replay_active_ = true;
+  if (!gv_replay_thread_.joinable()) {
+    gv_replay_thread_ = std::thread([this] { GvReplayThread(); });
+  }
+}
+
+// The other thread is usually nearly there: look for a few microseconds before
+// sleeping, which takes longer to wake up from.
+static uint64_t GvAwaitChange(const std::atomic<uint64_t>& value,
+                              uint64_t old) {
+  uint64_t now;
+  for (uint32_t i = 0; i < 1000; ++i) {
+    if ((now = value.load(std::memory_order_acquire)) != old) {
+      return now;
+    }
+    _mm_pause();
+  }
+  value.wait(old, std::memory_order_acquire);
+  return value.load(std::memory_order_acquire);
+}
+
+void DeferredCommandList::GvReplayPublishAll() {
+  gv_uploads_unpublished_ = false;
+  gv_replay_published_size_ = command_stream_.size();
+  gv_replay_published_.store(gv_replay_base_ + gv_replay_published_size_,
+                             std::memory_order_release);
+  gv_replay_published_.notify_one();
+}
+
+void DeferredCommandList::GvReplayFinish() {
+  if (!gv_replay_active_) {
+    return;
+  }
+  GvReplayPublishAll();
+  const uint64_t end = gv_replay_published_.load(std::memory_order_relaxed);
+  uint64_t done = gv_replay_done_.load(std::memory_order_acquire);
+  while (done != end) {
+    done = GvAwaitChange(gv_replay_done_, done);
+  }
+  gv_replay_active_ = false;
+}
+
+void DeferredCommandList::GvUploadsFinishNow() {
+  xe::gv_perf::Scope scope(xe::gv_perf::upload_wait);
+  if (gv_uploads_unpublished_) {
+    GvReplayPublishAll();
+  }
+  uint64_t done = gv_uploads_done_.load(std::memory_order_acquire);
+  while (done != gv_uploads_added_) {
+    done = GvAwaitChange(gv_uploads_done_, done);
+  }
+}
+
+void DeferredCommandList::GvReplayThread() {
+  SetThreadDescription(GetCurrentThread(), L"GV D3D12 Replay");
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  uint64_t done = 0;
+  ID3D12PipelineState* pipeline = nullptr;
+  for (;;) {
+    const uint64_t published = GvAwaitChange(gv_replay_published_, done);
+    if (published == UINT64_MAX) {
+      return;
+    }
+    if (published == done) {
+      continue;
+    }
+    if (done == gv_replay_base_) {
+      // A new command list.
+      pipeline = nullptr;
+    }
+    ExecuteRange(reinterpret_cast<const uintmax_t*>(command_stream_.data() +
+                                                    (done - gv_replay_base_)),
+                 size_t(published - done) / sizeof(uintmax_t), pipeline,
+                 gv_replay_list_, gv_replay_list_1_, gv_replay_list_2_);
+    done = published;
+    gv_replay_done_.store(done, std::memory_order_release);
+    gv_replay_done_.notify_one();
+  }
+}
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
                                   ID3D12GraphicsCommandList1* command_list_1,
@@ -59,9 +165,19 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-  const uintmax_t* stream = (const uintmax_t*)command_stream_.data();
-  size_t stream_remaining = command_stream_.size() / sizeof(uintmax_t);
   ID3D12PipelineState* current_pipeline_state = nullptr;
+  ExecuteRange((const uintmax_t*)command_stream_.data(),
+               command_stream_.size() / sizeof(uintmax_t),
+               current_pipeline_state, command_list, command_list_1,
+               command_list_2);
+}
+
+void DeferredCommandList::ExecuteRange(
+    const uintmax_t* stream, size_t stream_remaining,
+    ID3D12PipelineState*& current_pipeline_state,
+    ID3D12GraphicsCommandList* command_list,
+    ID3D12GraphicsCommandList1* command_list_1,
+    ID3D12GraphicsCommandList2* command_list_2) {
   while (stream_remaining != 0) {
     const CommandHeader& header =
         *reinterpret_cast<const CommandHeader*>(stream);
@@ -100,6 +216,22 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
         command_list->CopyBufferRegion(args.dst_buffer, args.dst_offset,
                                        args.src_buffer, args.src_offset,
                                        args.num_bytes);
+      } break;
+      case Command::kGvUploadMemory: {
+        auto& args = *reinterpret_cast<const GvUploadMemoryArguments*>(stream);
+        // The watch first: a write during the copy is then noticed.
+        args.shared_memory->GvWatchRange(args.guest_start, args.length);
+        if (args.length > 8192) {
+          memory::vastcpy(
+              reinterpret_cast<uint8_t*>(args.destination),
+              reinterpret_cast<uint8_t*>(const_cast<void*>(args.source)),
+              args.length);
+          swcache::WriteFence();
+        } else {
+          std::memcpy(args.destination, args.source, args.length);
+        }
+        gv_uploads_done_.fetch_add(1, std::memory_order_release);
+        gv_uploads_done_.notify_one();
       } break;
       case Command::kD3DCopyResource: {
         auto& args = *reinterpret_cast<const D3DCopyResourceArguments*>(stream);

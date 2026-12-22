@@ -98,11 +98,20 @@ Shader::Translation::Dump(const std::filesystem::path& base_path,
 
 Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification,
                                                     bool* is_new) {
+  // Game Vault: the one asked for last, mostly.
+  if (gv_last_translation_ && gv_last_modification_ == modification) {
+    if (is_new) {
+      *is_new = false;
+    }
+    return gv_last_translation_;
+  }
   auto it = translations_.find(modification);
   if (it != translations_.end()) {
     if (is_new) {
       *is_new = false;
     }
+    gv_last_modification_ = modification;
+    gv_last_translation_ = it->second;
     return it->second;
   }
   Translation* translation = CreateTranslationInstance(modification);
@@ -114,6 +123,7 @@ Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification,
 }
 
 void Shader::DestroyTranslation(uint64_t modification) {
+  gv_last_translation_ = nullptr;
   auto it = translations_.find(modification);
   if (it == translations_.end()) {
     return;

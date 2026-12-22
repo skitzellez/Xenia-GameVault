@@ -10,6 +10,13 @@
 #ifndef XENIA_GPU_D3D12_D3D12_TEXTURE_CACHE_H_
 #define XENIA_GPU_D3D12_D3D12_TEXTURE_CACHE_H_
 
+#include <bitset>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 #include <array>
 #include <functional>
 #include <memory>
@@ -606,7 +613,7 @@ class D3D12TextureCache final : public TextureCache {
     explicit D3D12Texture(D3D12TextureCache& texture_cache,
                           const TextureKey& key, ID3D12Resource* resource,
                           D3D12_RESOURCE_STATES resource_state,
-                          bool track_usage = true);
+                          bool track_usage = true, uint64_t gv_bytes = 0);
     ~D3D12Texture();
 
     ID3D12Resource* resource() const { return resource_.Get(); }
@@ -618,8 +625,17 @@ class D3D12TextureCache final : public TextureCache {
     }
 
     uint32_t GetSRVDescriptorIndex(SRVDescriptorKey descriptor_key) const {
+      if (gv_last_srv_ != UINT32_MAX &&
+          gv_last_srv_key_.key == descriptor_key.key) {
+        return gv_last_srv_;
+      }
       auto it = srv_descriptors_.find(descriptor_key);
-      return it != srv_descriptors_.cend() ? it->second : UINT32_MAX;
+      if (it == srv_descriptors_.cend()) {
+        return UINT32_MAX;
+      }
+      gv_last_srv_key_ = descriptor_key;
+      gv_last_srv_ = it->second;
+      return it->second;
     }
 
     void AddSRVDescriptorIndex(SRVDescriptorKey descriptor_key,
@@ -628,12 +644,16 @@ class D3D12TextureCache final : public TextureCache {
     }
 
     // Game Vault: made by CreateTexture, so its resource goes back to the pool (GvPoolTake / GvPoolGive).
-    void GvSetPoolKey(uint64_t pool_key) { gv_pool_key_ = pool_key; }
+    void GvSetPoolKey(uint64_t pool_key, uint32_t place = 0) {
+      gv_pool_key_ = pool_key;
+      gv_place_ = place;
+    }
 
    private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
     uint64_t gv_pool_key_ = 0;
+    uint32_t gv_place_ = 0;
 
     // Cached 2D view of the first slice, managed as a standalone texture
     // object.
@@ -645,6 +665,9 @@ class D3D12TextureCache final : public TextureCache {
     // For bindless - indices in the global shader-visible descriptor heap.
     std::unordered_map<SRVDescriptorKey, uint32_t, SRVDescriptorKey::Hasher>
         srv_descriptors_;
+    // Game Vault: the view asked for last.
+    mutable SRVDescriptorKey gv_last_srv_key_ = {};
+    mutable uint32_t gv_last_srv_ = UINT32_MAX;
   };
 
   static constexpr uint32_t kSRVDescriptorCachePageSize = 65536;
@@ -865,12 +888,48 @@ class D3D12TextureCache final : public TextureCache {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_STATES state;
     uint64_t bytes;
+    uint32_t place = 0;
   };
+  // Game Vault (gv_texture_blocks): textures are placed in blocks of memory
+  // taken once, as taking new memory from the system for each is slow. A place
+  // is ((block index + 1) << 16) | first unit, 0 = memory of its own.
+  struct GvBlock {
+    static constexpr uint32_t kUnitLog2 = 16;
+    static constexpr uint32_t kUnits = 512;
+    Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+    uint32_t used = 0;
+    uint32_t largest_free = kUnits;  // at most
+    std::bitset<kUnits> taken;
+  };
+  std::vector<GvBlock> gv_blocks_;
+  // Returns the place, 0 if none.
+  uint32_t GvPlaceTake(uint64_t bytes);
+  void GvPlaceGive(uint32_t place, uint64_t bytes);
   std::unordered_map<uint64_t, std::vector<GvPooledResource>> gv_pool_;
   uint64_t gv_pool_bytes_ = 0;
   static uint64_t GvPoolKey(const D3D12_RESOURCE_DESC& desc);
   bool GvPoolTake(uint64_t pool_key, GvPooledResource& out);
   void GvPoolGive(uint64_t pool_key, GvPooledResource&& resource);
+  // Game Vault (gv_texture_helper): a thread that frees the textures the pool
+  // has no room for and makes the next one of a kind that was just needed.
+  struct GvHelperJob {
+    Microsoft::WRL::ComPtr<ID3D12Resource> free;
+    uint64_t pool_key;
+    D3D12_RESOURCE_DESC desc;
+  };
+  void GvHelperAdd(GvHelperJob&& job);
+  void GvHelperStop();
+  void GvHelperThread();
+  std::thread gv_helper_;
+  std::mutex gv_helper_mutex_;
+  std::condition_variable gv_helper_wake_;
+  std::deque<GvHelperJob> gv_helper_jobs_;
+  std::vector<std::pair<uint64_t, GvPooledResource>> gv_helper_made_;
+  std::atomic<uint32_t> gv_helper_made_count_{0};
+  bool gv_helper_stop_ = false;
+  // The kinds being made, and the host memory of one of a kind.
+  std::unordered_set<uint64_t> gv_helper_making_;
+  std::unordered_map<uint64_t, uint64_t> gv_kind_bytes_;
 
   enum class NullSRVDescriptorIndex {
     k2DArray,

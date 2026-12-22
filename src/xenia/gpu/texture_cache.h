@@ -123,7 +123,14 @@ class TextureCache {
   void TextureFetchConstantWritten(uint32_t index) {
     texture_bindings_in_sync_ &= ~(UINT32_C(1) << index);
     gv_fetch_info_valid_ &= ~(UINT32_C(1) << index);
+    for (uint32_t& changed : gv_fetch_changed_) {
+      changed |= UINT32_C(1) << index;
+    }
   }
+  // Game Vault: fetch constants written since each user of this last looked
+  // (it clears what it has seen).
+  enum GvFetchUser { kGvSetup, kGvSamplersVertex, kGvSamplersPixel, kGvUsers };
+  uint32_t gv_fetch_changed_[kGvUsers] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
   void TextureFetchConstantsWritten(uint32_t first_index, uint32_t last_index) {
     // generate a mask of all bits from before the first index, and xor it with
     // all bits before the last index this produces a mask covering only the
@@ -134,6 +141,9 @@ class TextureCache {
 
     texture_bindings_in_sync_ &= ~res;
     gv_fetch_info_valid_ &= ~res;
+    for (uint32_t& changed : gv_fetch_changed_) {
+      changed |= res;
+    }
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
@@ -736,6 +746,8 @@ class TextureCache {
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount>
       texture_bindings_;
+  std::array<std::array<uint32_t, 6>, xenos::kTextureFetchConstantCount>
+      gv_binding_fetch_ = {};
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;

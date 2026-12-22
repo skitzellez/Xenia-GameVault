@@ -335,7 +335,19 @@ class CpuSampler {
                                        sizeof(info))) {
       exe_base_ = uint64_t(info.lpBaseOfDll);
       exe_size_ = info.SizeOfImage;
+    } else {
+      // The top layer isn't in the system's list of modules.
+      const auto* base = reinterpret_cast<const uint8_t*>(&__ImageBase);
+      const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+      exe_base_ = uint64_t(base);
+      exe_size_ = 64 << 20;
+      if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+        exe_size_ = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+                        base + dos->e_lfanew)->OptionalHeader.SizeOfImage;
+      }
     }
+    XELOGI("Game Vault profile: own code {:X}, {:X} bytes", exe_base_,
+           exe_size_);
   }
   void Run(int interval_ms) {
     XELOGI("Game Vault profile: on, every {} ms", interval_ms);
@@ -405,6 +417,13 @@ class CpuSampler {
       jit_base_ = cache->execute_base_address();
       jit_size_ = cache->total_size();
     }
+    auto* gv_presenter = emulator_->graphics_system()
+                             ? emulator_->graphics_system()->presenter()
+                             : nullptr;
+    Moment moment = {
+        xe::Clock::QueryHostTickCount(),
+        gv_presenter ? gv_presenter->guest_output_refresh_count() : 0,
+        {}};
     for (int i = 0; i < kThreads; ++i) {
       xe::threading::Thread* thread = nullptr;
       if (i < kernel::GuestScheduler::cpu_count()) {
@@ -423,8 +442,12 @@ class CpuSampler {
       const bool got = GetThreadContext(handle, &context) != 0;
       if (got) spot = Walk(context);
       ResumeThread(handle);
-      if (got) samples_[i].push_back(spot);
+      if (got) {
+        samples_[i].push_back(spot);
+        moment.sample[i] = uint32_t(samples_[i].size());
+      }
     }
+    moments_[moment_next_++ % kMoments] = moment;
   }
   // The exported function at or before pc in its module (e.g. ntdll's), with
   // the distance: names the system code the game's code ends up in.
@@ -466,11 +489,64 @@ class CpuSampler {
     // 16-byte steps: the line in Xenia's code, looked up in the .pdb on the PC
     return fmt::format("xenia +{:08X}", (pc - exe_base_) & ~uint64_t(15));
   }
+  // The last moments side by side: a frame's work and waits of each thread.
+  // '.' in the system (waiting, mostly), '#' busy, '@' in the game function the
+  // CPUs were in most, '|' a new frame.
+  void ReportMoments(cpu::backend::CodeCache* code_cache) {
+    if (moment_next_ < kMoments) return;
+    std::map<uint32_t, uint32_t> functions;
+    auto function_of = [&](const Spot& spot) -> uint32_t {
+      if (!InJit(spot.pc) || !code_cache) return 0;
+      auto* function = code_cache->LookupFunction(spot.pc);
+      return function ? function->address() : 0;
+    };
+    for (int i = 0; i < kThreads - 1; ++i) {
+      for (const Spot& spot : samples_[i]) {
+        if (uint32_t address = function_of(spot)) ++functions[address];
+      }
+    }
+    uint32_t most = 0, most_count = 0;
+    for (auto& [address, n] : functions) {
+      if (n > most_count) most = address, most_count = n;
+    }
+    GV_LIVE("Game Vault profile time: @ = game function {:08X}", most);
+    const Moment* last = nullptr;
+    std::string line;
+    for (size_t n = 0; n < kMoments; ++n) {
+      const Moment& moment = moments_[(moment_next_ + n) % kMoments];
+      if (last) {
+        line += fmt::format(
+            " {}{:.1f}:", moment.frame != last->frame ? "|" : "",
+            double(moment.ticks - last->ticks) * 1000.0 /
+                xe::Clock::QueryHostTickFrequency());
+      } else {
+        line += " 0:";
+      }
+      for (int i = 0; i < kThreads; ++i) {
+        if (!moment.sample[i] || moment.sample[i] > samples_[i].size()) {
+          line += '?';
+          continue;
+        }
+        const Spot& spot = samples_[i][moment.sample[i] - 1];
+        line += InJit(spot.pc) ? (function_of(spot) == most ? '@' : '#')
+                : InExe(spot.pc) ? '#'
+                                 : '.';
+      }
+      last = &moment;
+      if (line.size() > 800) {
+        GV_LIVE("Game Vault profile time:{}", line);
+        line.clear();
+      }
+    }
+    GV_LIVE("Game Vault profile time:{}", line);
+    moment_next_ = 0;
+  }
   void Report() {
     auto* backend = emulator_->processor()
                         ? emulator_->processor()->backend()
                         : nullptr;
     auto* code_cache = backend ? backend->code_cache() : nullptr;
+    ReportMoments(code_cache);
     for (int i = 0; i < kThreads; ++i) {
       auto& samples = samples_[i];
       if (samples.empty()) continue;
@@ -521,9 +597,32 @@ class CpuSampler {
       const std::string who =
           i < kernel::GuestScheduler::cpu_count() ? fmt::format("CPU {}", i)
                                                   : std::string("GPU thread");
-      for (size_t j = 0; j < top.size() && j < 12; ++j) {
-        GV_LIVE("Game Vault profile: {} {:5.1f}% {}", who,
+      for (size_t j = 0;
+           j < top.size() &&
+           j < 12;
+           ++j) {
+        GV_LIVE("Game Vault profile: {} {:5.2f}% {}", who,
                100.0 * top[j].first / samples.size(), top[j].second);
+      }
+      if (i == kernel::GuestScheduler::cpu_count()) {
+        // All of the GPU thread's samples: <offset>[s for in the system,
+        // called from there]:<count>
+        std::map<std::pair<uint64_t, bool>, uint32_t> all;
+        for (const Spot& spot : samples) {
+          const bool own = InExe(spot.pc);
+          const uint64_t pc = own ? spot.pc : spot.caller;
+          ++all[{pc > exe_base_ ? (pc - exe_base_) & ~uint64_t(15) : 0, !own}];
+        }
+        std::string line;
+        for (const auto& [where, n] : all) {
+          line += fmt::format(" {:X}{}:{}", where.first,
+                              where.second ? "s" : "", n);
+          if (line.size() > 800) {
+            GV_LIVE("Game Vault profile all:{}", line);
+            line.clear();
+          }
+        }
+        GV_LIVE("Game Vault profile all:{} end", line);
       }
       samples.clear();
     }
@@ -546,6 +645,14 @@ class CpuSampler {
   std::map<uint32_t, uint32_t> hot_;
   std::set<uint32_t> dumped_;
   std::vector<Spot> samples_[kThreads];
+  struct Moment {
+    uint64_t ticks;
+    uint64_t frame;
+    uint32_t sample[kThreads];  // number in samples_, from 1
+  };
+  static constexpr size_t kMoments = 400;
+  Moment moments_[kMoments] = {};
+  size_t moment_next_ = 0;
   uint64_t exe_base_ = 0, exe_size_ = 0, jit_base_ = 0, jit_size_ = 0;
 };
 
@@ -3253,11 +3360,11 @@ void GameVaultXeniaApp::EmulatorThread() {
           "{} {:5}s fps {:4.1f} frame longest {:3.0f} ms, over 25 ms {}, over 50 ms {} | cpu {:3.0f}% gpu-thread {:3.0f}% | disc {} reads {:.0f} ms, longest {:.0f} | drive {} reads {:.0f} ms, longest {:.0f} | textures {} "
           "{:.0f} ms, longest {:.0f} | uploads {:.1f} MB {:.1f} ms | draws {} skipped {} generic {} | new pipelines {} built now {} {:.0f} ms, not waited for {}, built in background {}, left {} | cpus {} | "
           "draw ms: setup {:.0f} prim {:.0f} rt {:.0f} pipe {:.0f} tex {:.0f} state {:.0f} bind+vfetch {:.0f} memexport+rest {:.0f} | "
-          "texcache {} held {} MB, made {} destroyed {} | memory: faults {} locked requests {} uploads {} | "
+          "texcache {} held {} MB, made {} (reused {}) destroyed {}, waits for the upload thread {} {:.0f} ms | memory: faults {} locked requests {} uploads {} | "
           "network pieces: on demand {} ahead {} used {} waited {} | code translated {} {:.0f} ms\n",
           what, second, r.fps, r.frame_max, r.frames25, r.frames50, r.cpu, r.gpu, r.net, r.net_ms, r.net_max, r.drive, r.drive_ms, r.drive_max, r.tex, r.tex_ms, r.tex_max, r.up_mb, r.up_ms,
           r.draws, r.skipped, gp::draws_generic.exchange(0), r.queued, r.now_count, r.now_ms, gp::pipelines_not_waited.exchange(0), gp::pipelines_built.exchange(0), gp::pipelines_left.load(), cpus, r.stage[0], r.stage[1], r.stage[2], r.stage[3], r.stage[4], r.stage[5],
-          r.stage[6], r.stage[7], gp::tex_count.load(), gp::tex_mb.load(), r.tex_made, r.tex_gone, gp::mem_faults.exchange(0), gp::mem_slow_requests.exchange(0), r.up_count,
+          r.stage[6], r.stage[7], gp::tex_count.load(), gp::tex_mb.load(), r.tex_made, gp::tex_reused.exchange(0), r.tex_gone, gp::upload_wait.count.exchange(0), gp::upload_wait.us.exchange(0) / 1000.0, gp::mem_faults.exchange(0), gp::mem_slow_requests.exchange(0), r.up_count,
           gp::net_demand.exchange(0), gp::net_ahead.exchange(0), gp::net_ahead_used.exchange(0), gp::net_ahead_waits.exchange(0), r.jit, r.jit_ms);
     };
     for (;;) {

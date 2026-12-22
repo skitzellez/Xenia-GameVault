@@ -311,6 +311,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
                  uint32_t frontbuffer_height) override;
 
   void GvBeforeGuestFence() override;
+  void GvBeforeGuestWrite() override {
+    deferred_command_list_.GvUploadsFinish();
+  }
 
   void OnPrimaryBufferEnd() override;
 

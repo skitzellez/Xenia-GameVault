@@ -211,6 +211,10 @@ DEFINE_bool(
     "between different render targets in separate EDRAM locations.",
     "GPU.Debug");
 
+DEFINE_bool(gv_same_render_targets, true,
+            "Game Vault: a draw to the same render targets as the last one skips working them out again.",
+            "GPU");
+
 namespace xe {
 namespace gpu {
 
@@ -533,6 +537,7 @@ void RenderTargetCache::InitializeCommon() {
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
   ownership_ranges_.clear();
+  gv_last_targets_height_ = 0;
   if (!shutting_down) {
     ownership_ranges_.emplace(
         std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -831,6 +836,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   }
 
   if (!depth_and_color_rts_used_bits) {
+    gv_last_targets_height_ = 0;
     // Nothing to bind, don't waste time on things like memexport-only draws -
     // just check if old bindings can still be used.
     std::memset(last_update_used_render_targets_, 0,
@@ -867,6 +873,28 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
               ? cvars::execute_unclipped_draw_vs_on_cpu_for_psi_render_backend
               : true,
           vertex_shader));
+
+  // Game Vault: the same render targets as in the last update, using no more of
+  // them, and nothing else has touched the EDRAM since: all of the below would
+  // change nothing.
+  GvSameTargets gv_targets = {};
+  gv_targets.bits = depth_and_color_rts_used_bits;
+  gv_targets.pitch = pitch_tiles_at_32bpp;
+  gv_targets.msaa = uint32_t(msaa_samples);
+  gv_targets.scale_native = scale_native;
+  gv_targets.rts_are_64bpp = rts_are_64bpp;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (depth_and_color_rts_used_bits & (uint32_t(1) << i)) {
+      gv_targets.bases[i] = edram_bases[i];
+      gv_targets.formats[i] = resource_formats[i];
+    }
+  }
+  if (gv_last_targets_height_ && height_used <= gv_last_targets_height_ &&
+      are_accumulated_render_targets_valid_ && !interlock_barrier_only &&
+      !std::memcmp(&gv_targets, &gv_last_targets_, sizeof(gv_targets))) {
+    return true;
+  }
+  gv_last_targets_height_ = 0;
 
   // Sorted by EDRAM base and then by index in the pipeline - for simplicity,
   // treat render targets placed closer to the end of the EDRAM as truncating
@@ -1086,6 +1114,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     are_accumulated_render_targets_valid_ = true;
   }
 
+  gv_last_targets_ = gv_targets;
+  gv_last_targets_height_ = cvars::gv_same_render_targets ? height_used : 0;
   return true;
 }
 
@@ -1702,6 +1732,7 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
   ownership_ranges_.clear();
+  gv_last_targets_height_ = 0;
   ownership_ranges_.emplace(
       std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
       std::forward_as_tuple(xenos::kEdramTileCount, render_target_key,
@@ -1726,6 +1757,7 @@ void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {
     return;
   }
   ownership_ranges_.clear();
+  gv_last_targets_height_ = 0;
   ownership_ranges_.emplace(0, empty_range);
 }
 
@@ -1843,6 +1875,7 @@ void RenderTargetCache::ChangeOwnership(
     RenderTargetKey dest, uint32_t start_tiles_base_relative,
     uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
     const Transfer::Rectangle* resolve_clear_cutout) {
+  gv_last_targets_height_ = 0;
   // xenos::kEdramTileCount with length 0 is fine if both the start and the end
   // are clamped to xenos::kEdramTileCount.
   assert_true(start_tiles_base_relative <=

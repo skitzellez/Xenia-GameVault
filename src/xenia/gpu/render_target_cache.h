@@ -795,6 +795,15 @@ class RenderTargetCache {
   // last_update_accumulated_render_targets_ - it's not beneficial or even
   // incorrect to keep the previously bound render targets.
   bool are_accumulated_render_targets_valid_ = false;
+
+  struct GvSameTargets {
+    uint32_t bits, pitch, msaa, scale_native, rts_are_64bpp;
+    uint32_t bases[1 + xenos::kMaxColorRenderTargets];
+    uint32_t formats[1 + xenos::kMaxColorRenderTargets];
+  };
+  GvSameTargets gv_last_targets_ = {};
+  // 0 when something else has changed the ownership since.
+  uint32_t gv_last_targets_height_ = 0;
   // Game Vault look-ahead copy of the accumulated bindings (keys only).
   uint32_t gv_dry_acc_keys_[1 + xenos::kMaxColorRenderTargets] = {};
   uint32_t gv_dry_acc_bits_ = 0;

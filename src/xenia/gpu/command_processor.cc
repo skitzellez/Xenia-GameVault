@@ -596,6 +596,7 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
       // Enabled - write to address.
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
+      GvBeforeGuestWrite();
       xe::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
     }
   } else {
@@ -1435,6 +1436,7 @@ void CommandProcessor::WriteZPDReport(uint32_t begin_record,
                                       uint32_t end_record, uint32_t begin_value,
                                       uint32_t delta_value,
                                       bool write_begin_record) {
+  GvBeforeGuestWrite();
   xenos::xe_gpu_depth_sample_counts* begin =
       begin_record
           ? memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(

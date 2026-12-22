@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_SHARED_MEMORY_H_
 #define XENIA_GPU_SHARED_MEMORY_H_
 
+#include <vector>
 #include "xenia/memory.h"
 
 namespace xe {
@@ -122,6 +123,12 @@ class SharedMemory {
 
   Memory& memory() const { return memory_; }
 
+ public:
+  // Game Vault: MakeRangeValid's watch, from the replay thread.
+  void GvWatchRange(uint32_t start, uint32_t length);
+
+ protected:
+
   uint32_t page_size_log2() const { return page_size_log2_; }
 
   uint32_t host_gpu_memory_sparse_granularity_log2() const {
@@ -137,7 +144,8 @@ class SharedMemory {
                                                 uint32_t length_allocations);
 
   // Mark the memory range as updated and protect it.
-  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu);
+  void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu,
+                      bool gv_watch = true);
 
   // Uploads a range of host pages - only called if host GPU sparse memory
   // allocation succeeded if needed. While uploading, MakeRangeValid must be

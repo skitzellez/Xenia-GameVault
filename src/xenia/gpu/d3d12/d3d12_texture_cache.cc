@@ -37,10 +37,19 @@ DEFINE_bool(
     "UpdateTileMappings.",
     "D3D12");
 
-DEFINE_int32(gv_texture_pool_mb, 0,
+DEFINE_int32(gv_texture_reuse_mb, 128,
              "Game Vault: megabytes of host textures of destroyed game textures kept for reuse by new textures of the "
-             "same size and format (games that stream textures make and drop them all the time). 0 = off (the default: no gain measured yet).",
+             "same size and format (games that stream textures make and drop them all the time). 0 = off.",
              "D3D12");
+
+DEFINE_bool(gv_texture_blocks, true,
+            "Game Vault: textures share big blocks of memory instead of asking the system for memory one by one.",
+            "D3D12");
+
+DEFINE_bool(gv_texture_helper, true,
+            "Game Vault: a second thread frees textures and keeps one ready of the kinds a game keeps making (needs "
+            "gv_texture_reuse_mb).",
+            "D3D12");
 
 DEFINE_bool(gv_decompress_cubes, false,
             "Game Vault: compressed cube maps are unpacked when they are loaded. On the Xbox Series X a small mip of one "
@@ -377,6 +386,7 @@ D3D12TextureCache::~D3D12TextureCache() {
   // While the texture descriptor cache still exists (referenced by
   // ~D3D12Texture), destroy all textures.
   DestroyAllTextures(true);
+  GvHelperStop();
 
   // The command processor has awaited the GPU before destroying the caches.
   scaled_resolve_current_segment_ = nullptr;
@@ -722,6 +732,12 @@ bool D3D12TextureCache::Initialize() {
 
 void D3D12TextureCache::ClearCache() {
   TextureCache::ClearCache();
+  for (auto& kind : gv_pool_) {
+    for (GvPooledResource& pooled : kind.second) {
+      pooled.resource.Reset();
+      GvPlaceGive(pooled.place, pooled.bytes);
+    }
+  }
   gv_pool_.clear();
   gv_pool_bytes_ = 0;
 
@@ -1592,10 +1608,14 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(
 D3D12TextureCache::D3D12Texture::D3D12Texture(
     D3D12TextureCache& texture_cache, const TextureKey& key,
     ID3D12Resource* resource, D3D12_RESOURCE_STATES resource_state,
-    bool track_usage)
+    bool track_usage, uint64_t gv_bytes)
     : Texture(texture_cache, key, track_usage),
       resource_(resource),
       resource_state_(resource_state) {
+  if (gv_bytes) {
+    SetHostMemoryUsage(gv_bytes);
+    return;
+  }
   ID3D12Device* device =
       texture_cache.command_processor_.GetD3D12Provider().GetDevice();
   D3D12_RESOURCE_DESC resource_desc = resource_->GetDesc();
@@ -1609,7 +1629,7 @@ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
   }
   if (gv_pool_key_ && resource_) {
-    d3d12_texture_cache.GvPoolGive(gv_pool_key_, {std::move(resource_), resource_state_, GetHostMemoryUsage()});
+    d3d12_texture_cache.GvPoolGive(gv_pool_key_, {std::move(resource_), resource_state_, GetHostMemoryUsage(), gv_place_});
   }
 }
 
@@ -1621,6 +1641,21 @@ uint64_t D3D12TextureCache::GvPoolKey(const D3D12_RESOURCE_DESC& desc) {
 }
 
 bool D3D12TextureCache::GvPoolTake(uint64_t pool_key, GvPooledResource& out) {
+  if (gv_helper_made_count_.load(std::memory_order_acquire)) {
+    std::vector<std::pair<uint64_t, GvPooledResource>> made;
+    {
+      std::lock_guard<std::mutex> lock(gv_helper_mutex_);
+      made.swap(gv_helper_made_);
+      gv_helper_made_count_.store(0, std::memory_order_relaxed);
+    }
+    for (auto& one : made) {
+      gv_helper_making_.erase(one.first);
+      if (one.second.resource) {
+        gv_pool_bytes_ += one.second.bytes;
+        gv_pool_[one.first].push_back(std::move(one.second));
+      }
+    }
+  }
   auto it = gv_pool_.find(pool_key);
   if (it == gv_pool_.end() || it->second.empty()) {
     return false;
@@ -1632,12 +1667,165 @@ bool D3D12TextureCache::GvPoolTake(uint64_t pool_key, GvPooledResource& out) {
 }
 
 void D3D12TextureCache::GvPoolGive(uint64_t pool_key, GvPooledResource&& resource) {
-  if (cvars::gv_texture_pool_mb <= 0 ||
-      gv_pool_bytes_ + resource.bytes > (uint64_t(cvars::gv_texture_pool_mb) << 20)) {
-    return;  // dropped here: the driver frees it, as before
+  if (cvars::gv_texture_reuse_mb <= 0 ||
+      gv_pool_bytes_ + resource.bytes > (uint64_t(cvars::gv_texture_reuse_mb) << 20)) {
+    if (resource.place) {
+      resource.resource.Reset();
+      GvPlaceGive(resource.place, resource.bytes);
+      return;
+    }
+    // Dropped: the driver frees it, which takes a while.
+    if (cvars::gv_texture_reuse_mb > 0 && cvars::gv_texture_helper) {
+      GvHelperAdd({std::move(resource.resource), 0, {}});
+    }
+    return;
   }
   gv_pool_bytes_ += resource.bytes;
   gv_pool_[pool_key].push_back(std::move(resource));
+}
+
+uint32_t D3D12TextureCache::GvPlaceTake(uint64_t bytes) {
+  const uint32_t units =
+      uint32_t((bytes + (UINT64_C(1) << GvBlock::kUnitLog2) - 1) >>
+               GvBlock::kUnitLog2);
+  if (!units || units > GvBlock::kUnits / 4) {
+    return 0;
+  }
+  size_t unused_block = SIZE_MAX;
+  for (size_t i = 0; i < gv_blocks_.size(); ++i) {
+    GvBlock& block = gv_blocks_[i];
+    if (!block.heap) {
+      unused_block = i;
+      continue;
+    }
+    if (block.largest_free < units) {
+      continue;
+    }
+    uint32_t run = 0, largest = 0;
+    for (uint32_t unit = 0; unit < GvBlock::kUnits; ++unit) {
+      run = block.taken[unit] ? 0 : run + 1;
+      largest = std::max(largest, run);
+      if (run == units) {
+        const uint32_t first = unit + 1 - units;
+        for (uint32_t j = first; j <= unit; ++j) {
+          block.taken.set(j);
+        }
+        block.used += units;
+        return (uint32_t(i + 1) << 16) | first;
+      }
+    }
+    block.largest_free = largest;
+  }
+  const ui::d3d12::D3D12Provider& provider =
+      command_processor_.GetD3D12Provider();
+  D3D12_HEAP_DESC desc = {};
+  desc.SizeInBytes = UINT64_C(1) << (GvBlock::kUnitLog2 + 9);
+  static_assert(GvBlock::kUnits == 1 << 9);
+  desc.Properties = ui::d3d12::util::kHeapPropertiesDefault;
+  desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES |
+               provider.GetHeapFlagCreateNotZeroed();
+  GvBlock block;
+  if (FAILED(provider.GetDevice()->CreateHeap(&desc,
+                                              IID_PPV_ARGS(&block.heap)))) {
+    return 0;
+  }
+  for (uint32_t j = 0; j < units; ++j) {
+    block.taken.set(j);
+  }
+  block.used = units;
+  if (unused_block == SIZE_MAX) {
+    unused_block = gv_blocks_.size();
+    gv_blocks_.emplace_back();
+  }
+  gv_blocks_[unused_block] = std::move(block);
+  return uint32_t(unused_block + 1) << 16;
+}
+
+void D3D12TextureCache::GvPlaceGive(uint32_t place, uint64_t bytes) {
+  if (!place) {
+    return;
+  }
+  GvBlock& block = gv_blocks_[(place >> 16) - 1];
+  const uint32_t units =
+      uint32_t((bytes + (UINT64_C(1) << GvBlock::kUnitLog2) - 1) >>
+               GvBlock::kUnitLog2);
+  const uint32_t first = place & 0xFFFF;
+  for (uint32_t j = first; j < first + units; ++j) {
+    block.taken.reset(j);
+  }
+  block.used -= units;
+  block.largest_free = GvBlock::kUnits;
+  if (block.used) {
+    return;
+  }
+  // Keep one empty block for what comes next.
+  for (GvBlock& other : gv_blocks_) {
+    if (&other != &block && other.heap && !other.used) {
+      block.heap.Reset();
+      return;
+    }
+  }
+}
+
+void D3D12TextureCache::GvHelperAdd(GvHelperJob&& job) {
+  {
+    std::lock_guard<std::mutex> lock(gv_helper_mutex_);
+    if (gv_helper_stop_) {
+      return;
+    }
+    gv_helper_jobs_.push_back(std::move(job));
+    if (!gv_helper_.joinable()) {
+      gv_helper_ = std::thread([this] { GvHelperThread(); });
+    }
+  }
+  gv_helper_wake_.notify_one();
+}
+
+void D3D12TextureCache::GvHelperStop() {
+  {
+    std::lock_guard<std::mutex> lock(gv_helper_mutex_);
+    gv_helper_stop_ = true;
+  }
+  gv_helper_wake_.notify_one();
+  if (gv_helper_.joinable()) {
+    gv_helper_.join();
+  }
+  gv_helper_jobs_.clear();
+  gv_helper_made_.clear();
+}
+
+void D3D12TextureCache::GvHelperThread() {
+  SetThreadDescription(GetCurrentThread(), L"GV Texture Helper");
+  const ui::d3d12::D3D12Provider& provider =
+      command_processor_.GetD3D12Provider();
+  ID3D12Device* device = provider.GetDevice();
+  std::unique_lock<std::mutex> lock(gv_helper_mutex_);
+  for (;;) {
+    gv_helper_wake_.wait(
+        lock, [this] { return gv_helper_stop_ || !gv_helper_jobs_.empty(); });
+    if (gv_helper_stop_) {
+      return;
+    }
+    GvHelperJob job = std::move(gv_helper_jobs_.front());
+    gv_helper_jobs_.pop_front();
+    lock.unlock();
+    if (job.free) {
+      job.free.Reset();
+      lock.lock();
+      continue;
+    }
+    GvPooledResource made = {nullptr, D3D12_RESOURCE_STATE_COPY_DEST, 0};
+    if (SUCCEEDED(device->CreateCommittedResource(
+            &ui::d3d12::util::kHeapPropertiesDefault,
+            provider.GetHeapFlagCreateNotZeroed(), &job.desc, made.state,
+            nullptr, IID_PPV_ARGS(&made.resource)))) {
+      made.bytes =
+          device->GetResourceAllocationInfo(0, 1, &job.desc).SizeInBytes;
+    }
+    lock.lock();
+    gv_helper_made_.emplace_back(job.pool_key, std::move(made));
+    gv_helper_made_count_.fetch_add(1, std::memory_order_release);
+  }
 }
 
 bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format,
@@ -1772,10 +1960,36 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(
   // or it would not have been destroyed). It comes in the state it was left in; loading moves it on from there.
   const uint64_t gv_pool_key = GvPoolKey(desc);
   GvPooledResource gv_pooled;
-  if (cvars::gv_texture_pool_mb > 0 && GvPoolTake(gv_pool_key, gv_pooled)) {
-    auto* gv_texture = new D3D12Texture(*this, key, gv_pooled.resource.Get(), gv_pooled.state);
-    gv_texture->GvSetPoolKey(gv_pool_key);
+  if (cvars::gv_texture_reuse_mb > 0 && GvPoolTake(gv_pool_key, gv_pooled)) {
+    xe::gv_perf::tex_reused.fetch_add(1, std::memory_order_relaxed);
+    auto* gv_texture = new D3D12Texture(*this, key, gv_pooled.resource.Get(), gv_pooled.state, true, gv_pooled.bytes);
+    gv_texture->GvSetPoolKey(gv_pool_key, gv_pooled.place);
     return std::unique_ptr<Texture>(gv_texture);
+  }
+  uint64_t& gv_bytes = gv_kind_bytes_[gv_pool_key];
+  if (cvars::gv_texture_blocks) {
+    if (!gv_bytes) {
+      const D3D12_RESOURCE_ALLOCATION_INFO gv_info =
+          device->GetResourceAllocationInfo(0, 1, &desc);
+      if (gv_info.SizeInBytes != UINT64_MAX &&
+          gv_info.Alignment <= (UINT64_C(1) << GvBlock::kUnitLog2)) {
+        gv_bytes = gv_info.SizeInBytes;
+      }
+    }
+    if (const uint32_t place = GvPlaceTake(gv_bytes)) {
+      if (SUCCEEDED(device->CreatePlacedResource(
+              gv_blocks_[(place >> 16) - 1].heap.Get(),
+              uint64_t(place & 0xFFFF) << GvBlock::kUnitLog2, &desc,
+              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
+        // Another texture may have been there before.
+        command_processor_.PushAliasingBarrier(nullptr, resource.Get());
+        auto* gv_placed = new D3D12Texture(*this, key, resource.Get(),
+                                           resource_state, true, gv_bytes);
+        gv_placed->GvSetPoolKey(gv_pool_key, place);
+        return std::unique_ptr<Texture>(gv_placed);
+      }
+      GvPlaceGive(place, gv_bytes);
+    }
   }
   if (FAILED(device->CreateCommittedResource(
           &ui::d3d12::util::kHeapPropertiesDefault,
@@ -1783,7 +1997,14 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(
           IID_PPV_ARGS(&resource)))) {
     return nullptr;
   }
-  auto* gv_new_texture = new D3D12Texture(*this, key, resource.Get(), resource_state);
+  auto* gv_new_texture = new D3D12Texture(*this, key, resource.Get(), resource_state, true, gv_bytes);
+  if (gv_bytes && cvars::gv_texture_reuse_mb > 0 && cvars::gv_texture_helper && gv_bytes <= (8u << 20) &&
+      gv_pool_bytes_ + gv_bytes * (gv_helper_making_.size() + 1) <= (uint64_t(cvars::gv_texture_reuse_mb) << 20) &&
+      gv_helper_making_.insert(gv_pool_key).second) {
+    // Not the first of its kind: have the next one ready.
+    GvHelperAdd({nullptr, gv_pool_key, desc});
+  }
+  gv_bytes = gv_new_texture->GetHostMemoryUsage();
   gv_new_texture->GvSetPoolKey(gv_pool_key);
   return std::unique_ptr<Texture>(gv_new_texture);
 }

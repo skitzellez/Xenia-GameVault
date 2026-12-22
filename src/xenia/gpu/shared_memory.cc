@@ -326,8 +326,14 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(
   return false;
 }
 
+void SharedMemory::GvWatchRange(uint32_t start, uint32_t length) {
+  if (memory_invalidation_callback_handle_) {
+    memory().EnablePhysicalMemoryAccessCallbacks(start, length, true, false);
+  }
+}
+
 void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
-                                  bool written_by_gpu) {
+                                  bool written_by_gpu, bool gv_watch) {
   if (length == 0 || start >= kBufferSize) {
     return;
   }
@@ -359,7 +365,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     }
   }
 
-  if (memory_invalidation_callback_handle_) {
+  if (gv_watch && memory_invalidation_callback_handle_) {
     // A page that isn't writable here gets no watch. A later guest
     // protect-to-writable invalidates it so its writes are still caught.
     memory().EnablePhysicalMemoryAccessCallbacks(

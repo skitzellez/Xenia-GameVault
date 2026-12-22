@@ -371,7 +371,8 @@ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
 void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   const auto& regs = register_file();
 
-  if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
+  if (texture_became_outdated_.load(std::memory_order_relaxed) &&
+      texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
     // A texture has become outdated - make sure whether textures are outdated
     // is rechecked in this draw and in subsequent ones to reload the new data
     // if needed.
@@ -391,6 +392,16 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     textures_remaining = xe::clear_lowest_bit(textures_remaining);
     TextureBinding& binding = texture_bindings_[index];
     xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(index);
+    // Game Vault: games set the same texture again and again. Nothing below
+    // depends on anything but the fetch constant (outdated textures reset the
+    // binding).
+    std::array<uint32_t, 6>& gv_last = gv_binding_fetch_[index];
+    if (binding.key.is_valid &&
+        !std::memcmp(gv_last.data(), &fetch, sizeof(gv_last))) {
+      texture_bindings_in_sync_ |= index_bit;
+      continue;
+    }
+    std::memcpy(gv_last.data(), &fetch, sizeof(gv_last));
     TextureKey old_key = binding.key;
     uint32_t old_integer_scale_bits = binding.integer_scale_bits;
     uint8_t old_swizzled_signs = binding.swizzled_signs;

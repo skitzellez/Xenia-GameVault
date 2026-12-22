@@ -848,6 +848,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_REG_TO_MEM(
   auto endianness = static_cast<xenos::Endian>(mem_addr & 0x3);
   mem_addr &= ~0x3;
   reg_val = GpuSwap(reg_val, endianness);
+  COMMAND_PROCESSOR::GvBeforeGuestWrite();
   xe::store(memory_->TranslatePhysical(mem_addr), reg_val);
   trace_writer_.WriteMemoryWrite(CpuToGpu(mem_addr), 4);
 
@@ -856,6 +857,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_REG_TO_MEM(
 XE_NOINLINE
 bool COMMAND_PROCESSOR::ExecutePacketType3_MEM_WRITE(
     uint32_t packet, uint32_t count) XE_RESTRICT {
+  COMMAND_PROCESSOR::GvBeforeGuestWrite();
   uint32_t write_addr = reader_.ReadAndSwap<uint32_t>();
   for (uint32_t i = 0; i < count - 1; i++) {
     uint32_t write_data = reader_.ReadAndSwap<uint32_t>();
@@ -902,6 +904,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_COND_WRITE(
       auto endianness = static_cast<xenos::Endian>(write_reg_addr & 0x3);
       write_reg_addr &= ~0x3;
       write_data = GpuSwap(write_data, endianness);
+      COMMAND_PROCESSOR::GvBeforeGuestWrite();
       xe::store(memory_->TranslatePhysical(write_reg_addr), write_data);
       trace_writer_.WriteMemoryWrite(CpuToGpu(write_reg_addr), 4);
     } else {
@@ -996,6 +999,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_EXT(
   };
   assert_true(endianness == xenos::Endian::k8in16);
 
+  COMMAND_PROCESSOR::GvBeforeGuestWrite();
   uint16_t* destination = (uint16_t*)memory_->TranslatePhysical(address);
 
   for (unsigned i = 0; i < 6; ++i) {
@@ -1014,6 +1018,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_ZPD(
   // Writeback initiator.
   COMMAND_PROCESSOR::WriteEventInitiator(initiator & 0x3F);
 
+  COMMAND_PROCESSOR::GvBeforeGuestWrite();
   uint32_t report_address =
       register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
   uint32_t report_record_base = XenosZPDReport::GetRecordBase(report_address);

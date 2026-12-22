@@ -1376,9 +1376,11 @@ bool D3D12RenderTargetCache::Update(
                                    command_processor_.GetDeferredCommandList(),
                                    GvXferKey());
         }
-        PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                         depth_and_color_render_targets,
-                                         gv_transfers);
+        if (gv_moves) {
+          PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                           depth_and_color_render_targets,
+                                           gv_transfers);
+        }
         GvTimingEnd(command_processor_.GetDeferredCommandList(), gv_timed);
       }
       SetCommandListRenderTargets(depth_and_color_render_targets);
