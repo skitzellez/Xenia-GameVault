@@ -95,7 +95,12 @@ class XEnumerator : public XObject {
   size_t items_per_enumerate() const { return items_per_enumerate_; }
   size_t extra_size() const { return extra_size_; }
 
+  // Game Vault: how long the title waits for an answer (see XTitleServerCreateEnumerator).
+  uint32_t answer_after_ms() const { return answer_after_ms_; }
+  void set_answer_after_ms(uint32_t ms) { answer_after_ms_ = ms; }
+
  private:
+  uint32_t answer_after_ms_ = 0;
   size_t items_per_enumerate_;
   size_t item_size_;
   size_t extra_size_;

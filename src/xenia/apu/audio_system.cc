@@ -49,6 +49,8 @@ DEFINE_uint32(apu_max_queued_frames, 8,
               "APU");
 UPDATE_from_uint32(apu_max_queued_frames, 2024, 8, 31, 20, 64);
 
+DEFINE_bool(gv_sound_cpu4, true, "Game Vault: the sound worker runs on emulated CPU 4, as on the console.", "APU");
+
 namespace xe {
 namespace apu {
 
@@ -88,7 +90,8 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   // The console runs render driver callbacks on CPU 4.
   worker_thread_ =
       kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
-          kernel_state, 128 * 1024, kernel::xboxkrnl::AffinityCpu4,
+          kernel_state, 128 * 1024,
+          cvars::gv_sound_cpu4 ? uint32_t(kernel::xboxkrnl::AffinityCpu4) : 0,
           [this]() {
             WorkerThreadMain();
             return 0;

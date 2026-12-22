@@ -1654,6 +1654,15 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   while (cvars::gv_test_restart_hang) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   on_title_closing();
 
+  // Game Vault: the presence thread was only asked to stop, and freeing the kernel under a request it was still making
+  // closed the app (stack overflow in the exception handler). Online only, and only when the two met.
+  if (kernel_state_->xam_state()) kernel_state_->xam_state()->StopPeriodicMaintenance();
+  const auto gv_calls_from = std::chrono::steady_clock::now();
+  const bool gv_calls_done = xe::threading::WaitForBackgroundCalls(std::chrono::seconds(9));
+  XELOGI("RelaunchTitle: background requests {} after {} ms", gv_calls_done ? "done" : "STILL RUNNING",
+         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gv_calls_from).count());
+  gv_relaunch_thread_ = xe::threading::current_thread_system_id();
+
   // Stop the dispatch thread gracefully before force-terminating threads,
   // otherwise TerminateThread corrupts the CV it's blocked on.
   kernel_state_->ShutdownDispatchThread();
@@ -2063,6 +2072,17 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   if (relaunching_ && kernel::XThread::IsInThread()) {
     DivertToThunk(ex, &HaltDuringRelaunchThunk);
     return true;
+  }
+
+  // Game Vault: between two parts of a game there is no kernel or processor, and asking them below would fault again and
+  // again until the stack is full. A late host helper thread is parked for good; the relaunch's own faults still surface.
+  if (!kernel_state_ || !processor_ || !processor_->backend()) {
+    if (relaunching_ && gv_relaunch_thread_ && gv_relaunch_thread_ != xe::threading::current_thread_system_id()) {
+      XELOGE("RelaunchTitle: a helper thread was late and is parked (exception at {:X})", ex->pc());
+      DivertToThunk(ex, &HaltDuringRelaunchThunk);
+      return true;
+    }
+    return false;
   }
 
   // Check to see if the exception occurred in guest code.

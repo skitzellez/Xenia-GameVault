@@ -28,16 +28,22 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "xenia/base/byte_order.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/spartan_trace.h"
+#include "xenia/base/utf8.h"
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/kernel/kernel_state.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
@@ -45,6 +51,10 @@
 #if XE_PLATFORM_WIN32
 #include "xenia/base/platform_win.h"
 #endif
+
+DEFINE_bool(gv_test_stall_code, false, "Game Vault test: a hang report also shows the game code its main thread waits in.", "General");
+
+DEFINE_string(gv_test_stall_dump, "", "Game Vault test: guest memory a hang report shows: address:words, or @address:pointers:words, comma separated, hex.", "General");
 
 namespace xe {
 namespace kernel {
@@ -99,6 +109,22 @@ const char* ObjectKind(XObject* object) {
 }
 
 // One guest thread as seen at a sample, copied under the scheduler lock so nothing is dereferenced afterwards.
+// The guest functions a parked thread is inside of, from its stack: each frame starts with a pointer to the caller's
+// frame, and the 360 compiler keeps the return address 8 bytes below that. Reads only inside the thread's own stack.
+std::vector<uint32_t> GuestCallers(XThread* t, const cpu::ppc::PPCContext_s* context) {
+  std::vector<uint32_t> out;
+  const auto* pcr = t->memory()->TranslateVirtual<const X_KPCR*>(t->pcr_ptr());
+  const uint32_t top = pcr->stack_base_ptr, bottom = pcr->stack_end_ptr;
+  uint32_t sp = uint32_t(context->r[1]);
+  while (out.size() < 12 && sp >= bottom && sp + 16 <= top && !(sp & 3)) {
+    const uint32_t next = xe::load_and_swap<uint32_t>(t->memory()->TranslateVirtual(sp));
+    if (next <= sp || next < sp + 8 || next + 4 > top) break;
+    out.push_back(xe::load_and_swap<uint32_t>(t->memory()->TranslateVirtual(next - 8)));
+    sp = next;
+  }
+  return out;
+}
+
 struct Seen {
   uint32_t tid = 0;
   std::string name;
@@ -109,6 +135,7 @@ struct Seen {
   std::string wait;  // for w: "event", "any of 3", "sleep", "host call" ...
   uint32_t handle = 0;
   int64_t due_ms = -1;
+  std::vector<uint32_t> callers;  // main thread only: return addresses, innermost first
 };
 
 struct State {
@@ -349,6 +376,7 @@ void GuestScheduler::SpartanTick() {
           s.pc = context->last_safepoint_pc;
           s.lr = uint32_t(context->lr);
           s.ext = context->gv_extern_pc;
+          if (s.main && tag != 'R') s.callers = GuestCallers(t, context);
         }
       }
       if (tag == 'w') {
@@ -590,6 +618,46 @@ void GuestScheduler::SpartanTick() {
         XELOGW("Spartan stall     waits: {} tid {:08X} on {} handle {:08X} lr {:08X}{}{}", ThreadLabel(*t), t->tid,
                t->wait, t->handle, t->lr, t->ext ? fmt::format(" in import {:08X}", t->ext) : std::string(),
                t->due_ms >= 0 ? fmt::format(", times out in {} ms", t->due_ms) : std::string());
+        if (!t->callers.empty()) {
+          std::string chain;
+          for (uint32_t pc : t->callers) chain += fmt::format(" {:08X}", pc);
+          XELOGW("Spartan stall       called from:{}", chain);
+          if (cvars::gv_test_stall_code && st.reports == 1) {
+            // Only addresses of the running game's own image and heaps; a typing mistake in the setting must not crash.
+            const auto words = [this](uint32_t at, uint32_t count) {
+              std::string text;
+              for (uint32_t k = 0; k < count && k < 256; ++k) {
+                uint32_t protect = 0;
+                auto* heap = kernel_state_->memory()->LookupHeap(at + k * 4);
+                if (!heap || !heap->QueryProtect(at + k * 4, &protect) || !protect) break;
+                text += fmt::format(" {:08X}", xe::load_and_swap<uint32_t>(kernel_state_->memory()->TranslateVirtual(at + k * 4)));
+              }
+              return text;
+            };
+            for (const auto& part : xe::utf8::split(cvars::gv_test_stall_dump, ",")) {
+              uint32_t at = 0, pointers = 0, count = 0;
+              const std::string item(part);
+              if (std::sscanf(item.c_str(), "@%x:%x:%x", &at, &pointers, &count) == 3) {
+                for (uint32_t k = 0; k < pointers && k < 64; ++k) {
+                  const std::string pointer = words(at + k * 4, 1);
+                  const uint32_t to = pointer.empty() ? 0 : uint32_t(std::strtoul(pointer.c_str(), nullptr, 16));
+                  if (to) XELOGW("Spartan stall       memory [{:08X}] {:08X}:{}", at + k * 4, to, words(to, count));
+                }
+              } else if (std::sscanf(item.c_str(), "%x:%x", &at, &count) == 2) {
+                XELOGW("Spartan stall       memory {:08X}:{}", at, words(at, count));
+              }
+            }
+            for (size_t i = 0; i < t->callers.size() && i < 4; ++i) {
+              const uint32_t from = (t->callers[i] & ~3u) - 60 * 4;
+              if (from < 0x82000000 || from >= 0x90000000) continue;
+              std::string code;
+              for (uint32_t k = 0; k < 90; ++k) {
+                code += fmt::format(" {:08X}", xe::load_and_swap<uint32_t>(kernel_state_->memory()->TranslateVirtual(from + k * 4)));
+              }
+              XELOGW("Spartan stall       code {:08X}:{}", from, code);
+            }
+          }
+        }
       } else {
         XELOGW("Spartan stall     {}: {} tid {:08X} on CPU{} pc {:08X} lr {:08X}",
                t->tag == 'Q' ? "ready, CPU busy" : "suspended", ThreadLabel(*t), t->tid, t->cpu, t->pc, t->lr);

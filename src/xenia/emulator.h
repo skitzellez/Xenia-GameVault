@@ -632,6 +632,7 @@ class Emulator {
   bool paused_;
   bool restoring_;
   std::atomic<bool> relaunching_{false};
+  std::atomic<uint32_t> gv_relaunch_thread_{0};  // Game Vault: host thread that clears the old game away
   // Held across a launch and a whole relaunch so title teardown waits for a
   // launch to finish. Recursive, as a relaunch launches under it.
   std::recursive_mutex launch_mutex_;

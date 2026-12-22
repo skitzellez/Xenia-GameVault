@@ -564,9 +564,12 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
 
   // Create a thread to run in.
   // We start suspended so we can run the debugger prep.
+  // Game Vault: always on CPU 0, as on the console. Without a processor in the flags it took the next number of a
+  // running count, so any host thread made before it moved the game's main thread (and its children) elsewhere.
   auto thread = object_ref<XThread>(
       new XThread(kernel_state(), module->stack_size(), 0,
-                  module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));
+                  module->entry_point(), 0,
+                  X_CREATE_SUSPENDED | (1u << 24), true, true));
 
   // We know this is the 'main thread'.
   thread->set_name("Main XThread");
@@ -685,9 +688,19 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
             std::function<void()> fn;
             {
               std::unique_lock lock(dispatch_mutex_);
-              dispatch_cond_.wait(lock, [this]() {
-                return !dispatch_queue_.empty() || !dispatch_thread_running_;
-              });
+              while (dispatch_thread_running_) {
+                const auto now = std::chrono::steady_clock::now();
+                while (!dispatch_later_.empty() && dispatch_later_.begin()->first <= now) {
+                  dispatch_queue_.push_back(std::move(dispatch_later_.begin()->second));
+                  dispatch_later_.erase(dispatch_later_.begin());
+                }
+                if (!dispatch_queue_.empty()) break;
+                if (dispatch_later_.empty()) {
+                  dispatch_cond_.wait(lock);
+                } else {
+                  dispatch_cond_.wait_until(lock, std::chrono::steady_clock::time_point(dispatch_later_.begin()->first));
+                }
+              }
               if (!dispatch_thread_running_) {
                 break;
               }
@@ -1373,7 +1386,7 @@ void KernelState::CompleteOverlappedDeferred(
 void KernelState::CompleteOverlappedDeferredEx(
     std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
     uint32_t overlapped_ptr, std::function<void()> pre_callback,
-    std::function<void()> post_callback) {
+    std::function<void()> post_callback, std::chrono::milliseconds answer_after) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
 
   // Track the request before marking it pending so a stale completion cannot
@@ -1401,9 +1414,16 @@ void KernelState::CompleteOverlappedDeferredEx(
   }
   std::lock_guard lock(dispatch_mutex_);
   const auto queued_at = std::chrono::steady_clock::now();
-  dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
+  std::function<void()> run = [this, completion_callback, overlapped_ptr,
                              thread_handle, pre_callback, post_callback,
-                             queued_at]() {
+                             queued_at, answer_after, request_id]() {
+    {
+      // Cancelled (and told so) or replaced by a newer request on the same overlapped since it was queued.
+      auto request_lock = global_critical_region_.Acquire();
+      const auto it = deferred_overlapped_requests_.find(overlapped_ptr);
+      if (it == deferred_overlapped_requests_.end() || it->second.id != request_id) return;
+      it->second.running = true;
+    }
     if (pre_callback) {
       pre_callback();
     }
@@ -1418,7 +1438,7 @@ void KernelState::CompleteOverlappedDeferredEx(
       using ms = std::chrono::milliseconds;
       const auto now = std::chrono::steady_clock::now();
       const long long waited =
-          std::chrono::duration_cast<ms>(started - queued_at).count();
+          std::chrono::duration_cast<ms>(started - queued_at - answer_after).count();
       const long long ran = std::chrono::duration_cast<ms>(now - started).count();
       if (ran >= 100 || waited >= 250) {
         XELOGW("Game Vault: slow system call: ran {} ms after {} ms in the queue "
@@ -1426,12 +1446,31 @@ void KernelState::CompleteOverlappedDeferredEx(
                ran, waited, result);
       }
     }
-    CompleteOverlappedEx(overlapped_ptr, result, extended_error, length,
-                         thread_handle);
+    {
+      auto request_lock = global_critical_region_.Acquire();
+      const auto it = deferred_overlapped_requests_.find(overlapped_ptr);
+      // If not ours any more, a newer request owns the overlapped: its answer is still to come.
+      if (it != deferred_overlapped_requests_.end() && it->second.id == request_id) {
+        const bool cancelled = it->second.cancelled;
+        deferred_overlapped_requests_.erase(it);
+        if (cancelled) {
+          CompleteOverlappedEx(overlapped_ptr, X_ERROR_CANCELLED, X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED), 0,
+                               thread_handle);
+        } else {
+          CompleteOverlappedEx(overlapped_ptr, result, extended_error, length, thread_handle);
+        }
+      }
+    }
+    deferred_overlapped_cond_.notify_all();
     if (post_callback) {
       post_callback();
     }
-  });
+  };
+  if (answer_after.count() > 0) {
+    dispatch_later_.emplace(queued_at + answer_after, std::move(run));
+  } else {
+    dispatch_queue_.push_back(std::move(run));
+  }
   dispatch_cond_.notify_all();
 }
 
@@ -1467,7 +1506,8 @@ bool KernelState::CancelOverlapped(uint32_t overlapped_ptr, bool wait) {
   if (wait) {
     const uint64_t request_id = it->second.id;
 
-    deferred_overlapped_cond_.wait(global_lock, [&]() {
+    // Game Vault: 2 s at most. A request can be a dialog that waits for the player.
+    deferred_overlapped_cond_.wait_for(global_lock, std::chrono::seconds(2), [&]() {
       const auto current = deferred_overlapped_requests_.find(overlapped_ptr);
 
       return current == deferred_overlapped_requests_.end() ||

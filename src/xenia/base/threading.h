@@ -200,6 +200,25 @@ class HighResolutionTimer {
   std::weak_ptr<TimerQueueWaitItem> wait_item_;
 };
 
+// Game Vault: host helper threads nobody joins (presence, requests to the online server) while they are inside a call.
+// Stopping one only asks it to stop, so whoever frees what they use (RelaunchTitle) has to wait for the calls to end.
+inline std::atomic<int> background_calls{0};
+struct BackgroundCall {
+  BackgroundCall() { ++background_calls; }
+  ~BackgroundCall() { --background_calls; }
+  BackgroundCall(const BackgroundCall&) = delete;
+  BackgroundCall& operator=(const BackgroundCall&) = delete;
+};
+// False if calls are still running when the time is up.
+inline bool WaitForBackgroundCalls(std::chrono::milliseconds limit) {
+  const auto end = std::chrono::steady_clock::now() + limit;
+  while (background_calls.load() > 0) {
+    if (std::chrono::steady_clock::now() >= end) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
 class PeriodicCallback {
  public:
   PeriodicCallback(std::chrono::milliseconds interval,
@@ -211,7 +230,12 @@ class PeriodicCallback {
           xe::threading::set_name(thread_name);
 
           while (!stoken.stop_requested()) {
-            callback();
+            {
+              BackgroundCall call;
+              // Again, now that it is counted: a stop between the two checks would not be waited for.
+              if (stoken.stop_requested()) break;
+              callback();
+            }
             std::this_thread::sleep_for(interval);
           }
         });

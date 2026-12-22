@@ -93,7 +93,8 @@ dword_result_t XMsgCancelIORequest_entry(
   }
 
   X_HANDLE event_handle = XOverlappedGetEvent(overlapped_ptr);
-  if (event_handle && wait) {
+  // Game Vault: only if still pending; the event of a finished request may be used up already.
+  if (event_handle && wait && XOverlappedGetResult(overlapped_ptr) == X_ERROR_IO_PENDING) {
     auto ev =
         kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
     if (ev) {

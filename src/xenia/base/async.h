@@ -14,6 +14,7 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include "xenia/base/threading.h"
 #include <type_traits>
 #include <utility>
 
@@ -29,7 +30,9 @@ std::future<std::invoke_result_t<std::decay_t<F>>> RunDetachedAsync(F&& func) {
   auto promise = std::make_shared<std::promise<Result>>();
   auto future = promise->get_future();
 
-  std::thread([promise, func = std::forward<F>(func)]() mutable {
+  // Counted from here, not from the new thread's first line (see WaitForBackgroundCalls).
+  auto call = std::make_unique<threading::BackgroundCall>();
+  std::thread([promise, call = std::move(call), func = std::forward<F>(func)]() mutable {
     try {
       if constexpr (std::is_void_v<Result>) {
         func();

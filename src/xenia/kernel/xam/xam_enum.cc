@@ -56,7 +56,8 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, lpvoid_t buffer_ptr,
     return result;
   } else if (overlapped_ptr) {
     assert_true(!items_returned);
-    kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+    kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr, nullptr, nullptr,
+                                                 std::chrono::milliseconds(e->answer_after_ms()));
     return X_ERROR_IO_PENDING;
   } else {
     assert_always();
@@ -130,6 +131,15 @@ static uint32_t XTitleServerCreateEnumerator(
 
     *item = server;
   }
+
+  // Game Vault: the console needs seconds to learn that there are none. 415608CB asks again as soon as it is told, and
+  // hung for good when its other part was started just after such an answer: its shutdown can cancel a pending request
+  // and collect a good one, but never lets go of a failed one. The first ones are quick, for a game that counts them.
+  static std::atomic<uint32_t> empty_title{0}, empty_answers{0};
+  if (!servers.empty() || empty_title.exchange(kernel_state()->title_id()) != kernel_state()->title_id()) {
+    empty_answers = 0;
+  }
+  if (servers.empty() && ++empty_answers > 20) e->set_answer_after_ms(5000);
 
   XELOGI("{}: added {} items to enumerator", __func__, e->item_count());
 

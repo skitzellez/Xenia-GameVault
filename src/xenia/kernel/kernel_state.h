@@ -15,7 +15,9 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <chrono>
 #include <list>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -356,7 +358,8 @@ class KernelState {
   void CompleteOverlappedDeferredEx(
       std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
       uint32_t overlapped_ptr, std::function<void()> pre_callback = nullptr,
-      std::function<void()> post_callback = nullptr);
+      std::function<void()> post_callback = nullptr,
+      std::chrono::milliseconds answer_after = std::chrono::milliseconds(0));
 
   // Runs fn on the dispatch thread, which has a guest context.
   void Dispatch(std::function<void()> fn);
@@ -482,6 +485,8 @@ class KernelState {
   std::mutex dispatch_mutex_;
   std::condition_variable dispatch_cond_;
   std::list<std::function<void()>> dispatch_queue_;
+  // Game Vault: not before their time (CompleteOverlappedDeferredEx, answer_after)
+  std::multimap<std::chrono::steady_clock::time_point, std::function<void()>> dispatch_later_;
   // KDPCs queued on the dispatch thread that haven't started.
   std::vector<uint32_t> dispatch_dpcs_;
 
