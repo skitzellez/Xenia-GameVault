@@ -9,6 +9,7 @@
 
 #include "xenia/base/clock.h"
 
+#include <atomic>
 #include <mutex>
 
 #include "xenia/base/assert.h"
@@ -29,6 +30,10 @@ DEFINE_bool(clock_source_raw, false,
             "On x64, Use the RDTSC instruction as the time source. Requires "
             "invariant TSC. "
             "On a64, Use the CNTVCT_EL0 register as the time source",
+            "CPU");
+
+DEFINE_bool(gv_clock_without_lock, true,
+            "Game Vault: the emulated CPUs read the clock without waiting for each other.",
             "CPU");
 
 namespace xe {
@@ -63,6 +68,48 @@ using tick_mutex_type = std::mutex;
 // std::mutex tick_mutex_;
 static tick_mutex_type tick_mutex_;
 
+// Game Vault: the start point and the ratio the guest clock is worked out from. They only change when the time scale or
+// the clock is set, so readers need no lock: they take all four and look at the counter again (odd: being changed).
+static std::atomic<uint32_t> gv_clock_changes_{0};
+static std::atomic<uint64_t> gv_clock_host_{0}, gv_clock_guest_{0};
+static std::atomic<uint64_t> gv_clock_mul_{1}, gv_clock_div_{1};
+static std::atomic<bool> gv_clock_set_{false};
+
+static uint64_t GvGuestClock() {
+  uint64_t host, guest, mul, div;
+  for (;;) {
+    const uint32_t before = gv_clock_changes_.load(std::memory_order_acquire);
+    host = gv_clock_host_.load(std::memory_order_relaxed);
+    guest = gv_clock_guest_.load(std::memory_order_relaxed);
+    mul = gv_clock_mul_.load(std::memory_order_relaxed);
+    div = gv_clock_div_.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (!(before & 1) && gv_clock_changes_.load(std::memory_order_relaxed) == before) break;
+  }
+  const uint64_t now = Clock::QueryHostTickCount();
+  const uint64_t passed = now > host ? now - host : 0;
+  if (div == 1) return guest + passed * mul;
+  return guest + passed / div * mul + passed % div * mul / div;
+}
+
+// With tick_mutex_ held.
+static void GvSetClock(uint64_t host, uint64_t guest, std::pair<uint64_t, uint64_t> ratio) {
+  gv_clock_changes_.fetch_add(1, std::memory_order_acq_rel);
+  std::atomic_thread_fence(std::memory_order_release);
+  gv_clock_host_.store(host, std::memory_order_relaxed);
+  gv_clock_guest_.store(guest, std::memory_order_relaxed);
+  gv_clock_mul_.store(ratio.first, std::memory_order_relaxed);
+  gv_clock_div_.store(ratio.second, std::memory_order_relaxed);
+  gv_clock_changes_.fetch_add(1, std::memory_order_release);
+  gv_clock_set_.store(true, std::memory_order_release);
+}
+
+static std::atomic<bool> gv_clock_by_pointer_{false};
+void Clock::GvClockIsReadByPointer() { gv_clock_by_pointer_.store(true); }
+static bool GvClockWithoutLock() {
+  return cvars::gv_clock_without_lock && !gv_clock_by_pointer_.load(std::memory_order_relaxed) && gv_clock_set_.load(std::memory_order_acquire);
+}
+
 static void RecomputeGuestSystemTimeRatio() {
   std::pair<uint64_t, uint64_t> frac(uint64_t(10000000), guest_tick_frequency_);
   reduce_fraction(frac);
@@ -87,12 +134,19 @@ void RecomputeGuestTickScalar() {
   reduce_fraction(frac);
 
   std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  // The time so far stays as it is; only from here on it runs at the new speed.
+  const bool running = gv_clock_set_.load(std::memory_order_acquire);
+  const uint64_t host = running ? Clock::QueryHostTickCount() : last_host_tick_count_;
+  GvSetClock(host, running ? GvGuestClock() : last_guest_tick_count_, frac);
   guest_tick_ratio_ = frac;
 }
 
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
 uint64_t UpdateGuestClock() {
+  if (!cvars::clock_no_scaling && GvClockWithoutLock()) {
+    return GvGuestClock();
+  }
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (cvars::clock_no_scaling) {
@@ -180,6 +234,7 @@ void Clock::GvSetGuestTickCount(uint64_t ticks) {
   std::lock_guard<tick_mutex_type> lock(tick_mutex_);
   last_host_tick_count_ = Clock::QueryHostTickCount();
   last_guest_tick_count_ = ticks;
+  GvSetClock(last_host_tick_count_, ticks, guest_tick_ratio_);
 }
 uint64_t Clock::QueryGuestSystemTime() {
   if (cvars::clock_no_scaling) {

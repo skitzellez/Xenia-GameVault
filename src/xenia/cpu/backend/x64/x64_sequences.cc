@@ -641,6 +641,7 @@ EMITTER_OPCODE_TABLE(OPCODE_LOAD_FP_EXCEPTIONS, LOAD_FP_EXCEPTIONS);
 struct LOAD_CLOCK : Sequence<LOAD_CLOCK, I<OPCODE_LOAD_CLOCK, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     if (cvars::inline_loadclock) {
+      Clock::GvClockIsReadByPointer();
       e.mov(e.rcx,
             e.GetBackendCtxPtr(offsetof(X64BackendContext, guest_tick_count)));
       e.mov(i.dest, e.qword[e.rcx]);

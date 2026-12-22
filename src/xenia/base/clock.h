@@ -75,6 +75,8 @@ class Clock {
   static uint64_t* GetGuestTickCountPointer();
   // Game Vault save states: the guest tick count goes on from |ticks|.
   static void GvSetGuestTickCount(uint64_t ticks);
+  // inline_loadclock: generated code reads the last tick count itself, so it must be kept up to date.
+  static void GvClockIsReadByPointer();
   // Queries the guest time, in FILETIME format, accounting for scaling.
   static uint64_t QueryGuestSystemTime();
   // Queries the milliseconds since the guest began, accounting for scaling.

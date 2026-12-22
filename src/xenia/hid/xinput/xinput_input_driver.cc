@@ -16,6 +16,8 @@
 
 #include <xinput.h>  // NOLINT(build/include_order)
 
+#include <chrono>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/hid/hid_flags.h"
@@ -23,6 +25,10 @@
 #if XE_PLATFORM_WINRT
 #include "xenia-canary-uwp/window_uwp.h"
 #endif
+
+DEFINE_bool(gv_rumble_thread, true,
+            "Game Vault: rumble and the check for new controllers run on a thread of their own, not on the game's.",
+            "HID");
 
 namespace xe {
 namespace hid {
@@ -40,6 +46,14 @@ XInputInputDriver::XInputInputDriver(xe::ui::Window* window,
       XInputEnable_(nullptr) {}
 
 XInputInputDriver::~XInputInputDriver() {
+  if (gv_helper_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(gv_helper_lock_);
+      gv_helper_stop_ = true;
+    }
+    gv_helper_wake_.notify_all();
+    gv_helper_.join();
+  }
   if (module_) {
     FreeLibrary((HMODULE)module_);
     module_ = nullptr;
@@ -91,6 +105,9 @@ X_STATUS XInputInputDriver::Setup() {
   XInputGetKeystroke_ = xigk;
   XInputSetState_ = xiss;
   XInputEnable_ = xie;
+  if (cvars::gv_rumble_thread) {
+    GvStartHelper();
+  }
 
 #if XE_PLATFORM_WINRT
   if (window()) {
@@ -121,9 +138,86 @@ static void set_skip(uint32_t user_index) {
   last_invalid_time[user_index] = xe::Clock::QueryHostUptimeMillis();
 }
 
+void XInputInputDriver::GvStartHelper() {
+  gv_helper_ = std::thread([this] { GvHelper(); });
+}
+
+void XInputInputDriver::GvWake() {
+  {
+    std::lock_guard<std::mutex> lock(gv_helper_lock_);
+    gv_helper_due_ = true;
+  }
+  gv_helper_wake_.notify_one();
+}
+
+void XInputInputDriver::GvNote(uint32_t user_index, uint32_t result) {
+  GvSlot& slot = gv_slots_[user_index];
+  if (result == ERROR_DEVICE_NOT_CONNECTED) {
+    slot.look_at.store(xe::Clock::QueryHostUptimeMillis() + SKIP_INVALID_CONTROLLER_TIME, std::memory_order_relaxed);
+    slot.sent.store(0, std::memory_order_relaxed);
+    slot.connected.store(false, std::memory_order_release);
+    slot.known.store(true, std::memory_order_release);
+  } else if (!result) {
+    slot.connected.store(true, std::memory_order_release);
+    slot.known.store(true, std::memory_order_release);
+  }
+}
+
+bool XInputInputDriver::GvEmptySlot(uint32_t user_index) {
+  GvSlot& slot = gv_slots_[user_index];
+  if (!slot.known.load(std::memory_order_acquire) || slot.connected.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (xe::Clock::QueryHostUptimeMillis() >= slot.look_at.load(std::memory_order_relaxed) &&
+      !slot.look.exchange(true, std::memory_order_acq_rel)) {
+    GvWake();
+  }
+  return true;
+}
+
+void XInputInputDriver::GvHelper() {
+  auto xiss = (decltype(&XInputSetState))XInputSetState_;
+  auto xigs = (decltype(&XInputGetState))XInputGetState_;
+  uint64_t sent_at[4] = {};
+  std::unique_lock<std::mutex> lock(gv_helper_lock_);
+  while (!gv_helper_stop_) {
+    gv_helper_wake_.wait_for(lock, std::chrono::milliseconds(1000), [this] { return gv_helper_stop_ || gv_helper_due_; });
+    if (gv_helper_stop_) break;
+    gv_helper_due_ = false;
+    lock.unlock();
+    for (uint32_t i = 0; i < 4; ++i) {
+      GvSlot& slot = gv_slots_[i];
+      if (slot.look.load(std::memory_order_acquire)) {
+        XINPUT_STATE state = {};
+        GvNote(i, xigs(i, &state));
+        slot.look.store(false, std::memory_order_release);
+      }
+      if (!slot.connected.load(std::memory_order_acquire)) continue;
+      const uint32_t wanted = slot.wanted.load(std::memory_order_acquire);
+      const uint64_t now = xe::Clock::QueryHostUptimeMillis();
+      // Rumble that stays on is sent again each second, in case the system switched it off meanwhile.
+      if (wanted == slot.sent.load(std::memory_order_relaxed) && !(wanted && now - sent_at[i] >= 1000)) continue;
+      XINPUT_VIBRATION vibration;
+      vibration.wLeftMotorSpeed = WORD(wanted >> 16);
+      vibration.wRightMotorSpeed = WORD(wanted & 0xFFFF);
+      const DWORD result = xiss(i, &vibration);
+      sent_at[i] = now;
+      if (result == ERROR_DEVICE_NOT_CONNECTED) {
+        GvNote(i, result);
+      } else {
+        slot.sent.store(wanted, std::memory_order_release);
+      }
+    }
+    lock.lock();
+  }
+}
+
 X_RESULT XInputInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
                                             X_INPUT_CAPABILITIES* out_caps) {
-  DWORD skipper = should_skip(user_index);
+  if (gv_helper_.joinable() && GvEmptySlot(user_index)) {
+    return ERROR_DEVICE_NOT_CONNECTED;
+  }
+  DWORD skipper = gv_helper_.joinable() ? 0 : should_skip(user_index);
   if (skipper) {
     return skipper;
   }
@@ -135,6 +229,7 @@ X_RESULT XInputInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   if (result) {
     if (result == ERROR_DEVICE_NOT_CONNECTED) {
       set_skip(user_index);
+      GvNote(user_index, result);
     }
     return result;
   }
@@ -158,7 +253,10 @@ X_RESULT XInputInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
 
 X_RESULT XInputInputDriver::GetState(uint32_t user_index,
                                      X_INPUT_STATE* out_state) {
-  DWORD skipper = should_skip(user_index);
+  if (gv_helper_.joinable() && GvEmptySlot(user_index)) {
+    return ERROR_DEVICE_NOT_CONNECTED;
+  }
+  DWORD skipper = gv_helper_.joinable() ? 0 : should_skip(user_index);
   if (skipper) {
     return skipper;
   }
@@ -178,9 +276,12 @@ X_RESULT XInputInputDriver::GetState(uint32_t user_index,
   if (result) {
     if (result == ERROR_DEVICE_NOT_CONNECTED) {
       set_skip(user_index);
+      GvNote(user_index, result);
     }
     return result;
   }
+
+  GvNote(user_index, result);
 
   out_state->packet_number = native_state.state.dwPacketNumber;
   out_state->gamepad.buttons = native_state.state.Gamepad.wButtons;
@@ -196,9 +297,20 @@ X_RESULT XInputInputDriver::GetState(uint32_t user_index,
 
 X_RESULT XInputInputDriver::SetState(uint32_t user_index,
                                      X_INPUT_VIBRATION* vibration) {
-  DWORD skipper = should_skip(user_index);
+  if (gv_helper_.joinable() && GvEmptySlot(user_index)) {
+    return ERROR_DEVICE_NOT_CONNECTED;
+  }
+  DWORD skipper = gv_helper_.joinable() ? 0 : should_skip(user_index);
   if (skipper) {
     return skipper;
+  }
+  if (gv_helper_.joinable() && gv_slots_[user_index].known.load(std::memory_order_acquire)) {
+    GvSlot& slot = gv_slots_[user_index];
+    const uint32_t wanted = uint32_t(uint16_t(vibration->left_motor_speed)) << 16 | uint16_t(vibration->right_motor_speed);
+    if (slot.wanted.exchange(wanted, std::memory_order_acq_rel) != wanted) {
+      GvWake();
+    }
+    return ERROR_SUCCESS;
   }
   XINPUT_VIBRATION native_vibration;
   native_vibration.wLeftMotorSpeed = vibration->left_motor_speed;
@@ -208,6 +320,7 @@ X_RESULT XInputInputDriver::SetState(uint32_t user_index,
   if (result == ERROR_DEVICE_NOT_CONNECTED) {
     set_skip(user_index);
   }
+  GvNote(user_index, result);
   return result;
 }
 
@@ -225,7 +338,12 @@ X_RESULT XInputInputDriver::GetKeystroke(uint32_t user_index, uint32_t flags,
   // we are not passing back an uninitialized X_INPUT_KEYSTROKE structure.
   // If any user (0xFF) is polled this bug does not occur but GetCapabilities
   // would fail so we need to skip it.
-  if (user_index != XUserIndexAny) {
+  const bool gv_slot = gv_helper_.joinable() && user_index < 4;
+  if (gv_slot && GvEmptySlot(user_index)) {
+    return ERROR_DEVICE_NOT_CONNECTED;
+  }
+  const bool gv_connected = gv_slot && gv_slots_[user_index].connected.load(std::memory_order_acquire);
+  if (user_index != XUserIndexAny && !gv_connected) {
     XINPUT_CAPABILITIES caps;
     auto xigc = (decltype(&XInputGetCapabilities))XInputGetCapabilities_;
     result = xigc(user_index, 0, &caps);
@@ -234,11 +352,15 @@ X_RESULT XInputInputDriver::GetKeystroke(uint32_t user_index, uint32_t flags,
     }
   }
 
-  XINPUT_KEYSTROKE native_keystroke;
+  XINPUT_KEYSTROKE native_keystroke = {};
   auto xigk = (decltype(&XInputGetKeystroke))XInputGetKeystroke_;
   result = xigk(user_index, 0, &native_keystroke);
   if (result) {
     return result;
+  }
+
+  if (gv_connected && !native_keystroke.VirtualKey) {
+    return ERROR_EMPTY;  // unplugged a moment ago (see above)
   }
 
   out_keystroke->virtual_key = native_keystroke.VirtualKey;
