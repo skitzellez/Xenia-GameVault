@@ -393,7 +393,8 @@ void Harvest(uint64_t completed_submission) {
 }  // namespace gpu
 namespace ui {
 namespace d3d12 {
-extern std::atomic<uint64_t> gv_present_count, gv_present_ns;
+extern std::atomic<uint64_t> gv_present_count, gv_present_ns, gv_ready_count, gv_ready_us;
+std::string gv_smooth_status(double seconds);
 }  // namespace d3d12
 }  // namespace ui
 namespace gpu {
@@ -464,11 +465,13 @@ void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
   {
     const uint64_t presents = ui::d3d12::gv_present_count.exchange(0);
     const uint64_t present_ns = ui::d3d12::gv_present_ns.exchange(0);
+    const uint64_t ready = ui::d3d12::gv_ready_count.exchange(0), ready_us = ui::d3d12::gv_ready_us.exchange(0);
     if (presents) {
       lines->push_back(fmt::format(
-          "Game Vault: screen presents {:.0f}/s, {:.2f} ms each on the CPU",
-          presents / secs, present_ns / 1e6 / presents));
+          "Game Vault: screen presents {:.0f}/s, {:.2f} ms each on the CPU, a finished picture waits {:.2f} ms for it",
+          presents / secs, present_ns / 1e6 / presents, ready_us / 1e3 / double(std::max<uint64_t>(ready, 1))));
     }
+    if (std::string smooth = ui::d3d12::gv_smooth_status(secs); !smooth.empty()) lines->push_back(smooth);
   }
   std::lock_guard<std::mutex> lock(gv_timing::mutex);
   const auto pct = [secs](uint64_t ns) {

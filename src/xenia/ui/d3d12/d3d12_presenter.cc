@@ -41,6 +41,15 @@ DEFINE_bool(
     "cases.",
     "D3D12");
 
+DEFINE_bool(gv_smooth_motion, false,
+            "Smooth motion: games that run at 30 fps are shown at 60 (60 at 120 on a 120 Hz TV) with a made picture "
+            "between each two of the game's. Buttons react about one TV refresh later.",
+            "Display");
+DEFINE_bool(gv_present_never_waits, true,
+            "Game Vault: showing a picture never holds up the thread that made it.", "Display");
+DEFINE_bool(gv_smooth_motion_only_made, false,
+            "Game Vault testing: show only the made pictures of smooth motion.", "Display");
+
 namespace xe {
 namespace ui {
 namespace d3d12 {
@@ -48,6 +57,10 @@ namespace d3d12 {
 // Generated with `xb buildshaders`.
 // Game Vault testing: host presents and the CPU time they took (logged every 30 s with the GPU lines).
 std::atomic<uint64_t> gv_present_count{0}, gv_present_ns{0};
+// how long finished game pictures waited before they were painted
+std::atomic<uint64_t> gv_ready_count{0}, gv_ready_us{0};
+uint64_t gv_smooth_made_total() { return GvSmoothMotion::made_total(); }
+std::string gv_smooth_status(double seconds) { return GvSmoothMotion::TakeStatus(seconds); }
 
 namespace shaders {
 #include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_bilinear_dither_ps.h"
@@ -320,9 +333,12 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         SUCCEEDED(paint_context_.swap_chain->ResizeBuffers(
             0, UINT(new_swap_chain_width), UINT(new_swap_chain_height),
             DXGI_FORMAT_UNKNOWN,
-            paint_context_.swap_chain_allows_tearing
-                ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                : 0));
+            (paint_context_.swap_chain_allows_tearing
+                 ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                 : 0) |
+                (gv_present_waitable_
+                     ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                     : 0)));
     if (swap_chain_resized) {
       for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
         if (FAILED(paint_context_.swap_chain->GetBuffer(
@@ -372,6 +388,11 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     swap_chain_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     swap_chain_desc.Flags = 0;
+    // Game Vault: with this flag Present never holds up the thread that calls it (smooth motion queues two pictures).
+    gv_present_waitable_ = cvars::gv_present_never_waits;
+    if (gv_present_waitable_) {
+      swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
     if (cvars::d3d12_allow_variable_refresh_rate_and_tearing &&
         dxgi_supports_tearing_) {
       // Allow tearing in borderless fullscreen to support variable refresh
@@ -427,6 +448,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
           "D3D12Presenter: Failed to get version 3 of the swap chain "
           "interface");
       return SurfacePaintConnectResult::kFailure;
+    }
+    if (gv_present_waitable_) {
+      paint_context_.swap_chain->SetMaximumFrameLatency(PaintContext::kSwapChainBufferCount);
     }
     // From now on, in case of any failure, DestroySwapChain must be called
     // before returning.
@@ -552,6 +576,46 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
 
 Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
     bool execute_ui_drawers) {
+  // With a counter or menu showing this also runs between two of the game's pictures.
+  const uint64_t refresh = guest_output_refresh_count();
+  const bool fresh = refresh != gv_smooth_refresh_;
+  gv_smooth_refresh_ = refresh;
+  if (fresh) {
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch() -
+                           std::chrono::steady_clock::duration(gv_picture_ready_ticks()))
+                           .count();
+    if (us >= 0 && us < 1000000) gv_ready_us += uint64_t(us), ++gv_ready_count;
+  }
+  if (!cvars::gv_smooth_motion || !fresh) {
+    if (cvars::gv_smooth_motion) GvSmoothMotion::NoteOther();
+    return GvPaintAndPresentOnce(execute_ui_drawers);
+  }
+  Microsoft::WRL::ComPtr<ID3D12Resource> picture;
+  {
+    uint32_t index;
+    std::unique_lock<std::mutex> lock(ConsumeGuestOutput(index, nullptr, nullptr));
+    if (index != UINT32_MAX) picture = guest_output_resources_[index].second;
+  }
+  if (!gv_smooth_motion_) gv_smooth_motion_ = std::make_unique<GvSmoothMotion>();
+  UINT interval = 1;
+  if (!picture || !gv_smooth_motion_->OnPicture(provider_, picture.Get(), kGuestOutputInternalState, interval)) {
+    return GvPaintAndPresentOnce(execute_ui_drawers);
+  }
+  // The made picture now (it takes the place of anything still waiting), the game's own one `interval` refreshes later:
+  // the display queue does the waiting, no thread sleeps for it.
+  gv_paint_instead_ = gv_smooth_motion_->made();
+  GvPaintAndPresentOnce(execute_ui_drawers);
+  if (!cvars::gv_smooth_motion_only_made) gv_paint_instead_ = nullptr;
+  gv_sync_interval_ = interval;
+  const PaintResult result = GvPaintAndPresentOnce(execute_ui_drawers);
+  gv_sync_interval_ = 0;
+  gv_paint_instead_ = nullptr;
+  return result;
+}
+
+Presenter::PaintResult D3D12Presenter::GvPaintAndPresentOnce(
+    bool execute_ui_drawers) {
   // Begin the command list with the command allocator not currently potentially
   // used on the GPU.
   const uint64_t current_paint_submission =
@@ -605,6 +669,8 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
     // using the new reference or is exclusively owned by main target painting
     // (and multiple threads can't paint the main target at the same time).
   }
+
+  if (guest_output_resource && gv_paint_instead_) guest_output_resource = gv_paint_instead_;
 
   if (guest_output_resource) {
     GuestOutputPaintFlow guest_output_flow = GetGuestOutputPaintFlow(
@@ -1175,13 +1241,20 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
   // presentation model used in Direct3D 12).
   const auto gv_present_start = std::chrono::steady_clock::now();
   HRESULT present_result = paint_context_.swap_chain->Present(
-      0, DXGI_PRESENT_RESTART | (paint_context_.swap_chain_allows_tearing
-                                     ? DXGI_PRESENT_ALLOW_TEARING
-                                     : 0));
+      gv_sync_interval_,
+      gv_sync_interval_ || gv_paint_instead_
+          ? 0
+          : DXGI_PRESENT_RESTART | (paint_context_.swap_chain_allows_tearing
+                                        ? DXGI_PRESENT_ALLOW_TEARING
+                                        : 0));
   gv_present_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - gv_present_start)
                                 .count());
   ++gv_present_count;
+  if (gv_smooth_motion_) {
+    DXGI_FRAME_STATISTICS gv_stats = {};
+    if (SUCCEEDED(paint_context_.swap_chain->GetFrameStatistics(&gv_stats))) gv_smooth_motion_->OnStatistics(gv_stats);
+  }
   if (cvars::gv_vblank_display_lock) {
     DXGI_FRAME_STATISTICS gv_stats = {};
     if (SUCCEEDED(paint_context_.swap_chain->GetFrameStatistics(&gv_stats))) {

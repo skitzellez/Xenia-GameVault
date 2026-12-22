@@ -332,6 +332,8 @@ class Presenter {
       const GuestOutputPaintConfig& new_config);
 
   // Guest frames sent to the screen so far (Game Vault's frame rate counter).
+  // Game Vault: when the newest game picture was ready (steady clock ticks), for the delay up to the screen in the log.
+  int64_t gv_picture_ready_ticks() const { return gv_picture_ready_ticks_.load(std::memory_order_relaxed); }
   uint64_t guest_output_refresh_count() const {
     return guest_output_refresh_count_.load(std::memory_order_relaxed);
   }
@@ -983,6 +985,7 @@ class Presenter {
   // presentation, so the UI thread can tell whether the guest output is driving
   // the paint cadence.
   std::atomic<uint64_t> guest_output_refresh_count_{0};
+  std::atomic<int64_t> gv_picture_ready_ticks_{0};
   // steady_clock ticks of the last refresh, written by the guest output thread.
   std::atomic<std::chrono::steady_clock::rep> guest_output_last_refresh_ticks_{
       0};

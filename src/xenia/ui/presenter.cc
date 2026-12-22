@@ -9,8 +9,13 @@
 
 #include "xenia/ui/presenter.h"
 
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/gv_perf.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -69,8 +74,46 @@ DEFINE_int32(
     "maintain aspect ratio without letterboxing or stretching.",
     "Display");
 
+DEFINE_int32(gv_record_frames, 0,
+             "Game Vault testing: this many game pictures in a row are saved (gv_frames.raw in LocalState) when a file "
+             "named gv_record.txt appears there. 0: off.",
+             "Display");
+
 namespace xe {
 namespace ui {
+
+// Game Vault testing: see gv_record_frames. Called for each new game picture, on the thread that made it.
+static void GvRecordFrame(Presenter& presenter) {
+  static std::vector<RawImage> frames;
+  static bool recording = false;
+  static uint32_t tick = 0;
+  const auto folder = xe::filesystem::GetUserFolder();
+  if (!recording) {
+    if (++tick % 30) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(folder / "gv_record.txt", ec)) return;
+    std::filesystem::remove(folder / "gv_record.txt", ec);
+    frames.clear();
+    frames.reserve(size_t(cvars::gv_record_frames));
+    recording = true;
+  }
+  RawImage image;
+  if (presenter.CaptureGuestOutput(image)) frames.push_back(std::move(image));
+  if (frames.size() < size_t(cvars::gv_record_frames)) return;
+  recording = false;
+  std::ofstream out(folder / "gv_frames.raw", std::ios::binary | std::ios::trunc);
+  const uint32_t head[3] = {uint32_t(frames.size()), uint32_t(frames[0].width), uint32_t(frames[0].height)};
+  out.write(reinterpret_cast<const char*>(head), sizeof(head));
+  for (const RawImage& f : frames) {
+    if (f.width == frames[0].width && f.height == frames[0].height) {
+      out.write(reinterpret_cast<const char*>(f.data.data()), std::streamsize(f.data.size()));
+    }
+  }
+  out.close();
+  frames.clear();
+  frames.shrink_to_fit();
+  std::ofstream(folder / "gv_frames.ok") << head[0];
+}
 
 void Presenter::FatalErrorHostGpuLossCallback(
     [[maybe_unused]] bool is_responsible,
@@ -435,6 +478,7 @@ bool Presenter::RefreshGuestOutput(
   {
     // Game Vault 1.1.8.482: frame times for gv_dips.log (a 60 fps second can still hold one long frame = a hitch)
     const int64_t now_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    gv_picture_ready_ticks_.store(now_ticks, std::memory_order_relaxed);
     const int64_t prev_ticks = guest_output_last_refresh_ticks_.exchange(now_ticks, std::memory_order_relaxed);
     if (prev_ticks) {
       const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -448,6 +492,8 @@ bool Presenter::RefreshGuestOutput(
       if (us > 50000) xe::gv_perf::frames_over_50.fetch_add(1, std::memory_order_relaxed);
     }
   }
+
+  if (cvars::gv_record_frames > 0 && is_active) GvRecordFrame(*this);
 
   // Trigger the presentation on the host.
   PaintResult paint_result = PaintResult::kNotPresented;

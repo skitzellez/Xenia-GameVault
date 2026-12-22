@@ -108,6 +108,24 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
     }
   }
   dialogs_.push_back(dialog);
+  GvUpdateQuiet();
+}
+
+void ImGuiDrawer::GvUpdateQuiet() {
+  if (!presenter_ || IsDrawingDialogs() || (dialogs_.empty() && notifications_.empty())) {
+    gv_quiet_ = false;
+    return;
+  }
+  bool quiet = notifications_.empty();
+  for (ImGuiDialog* dialog : dialogs_) quiet = quiet && !dialog->IsClosing() && dialog->GvQuiet();
+  if (quiet == gv_quiet_) return;
+  gv_quiet_ = quiet;
+  if (quiet) {
+    presenter_->RemoveUIDrawerFromUIThread(this);
+  } else {
+    ResetFrameTimeIfIdle();
+    presenter_->AddUIDrawerFromUIThread(this, z_order_);
+  }
 }
 
 void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
@@ -141,6 +159,7 @@ void ImGuiDrawer::AddNotification(ImGuiNotification* dialog) {
     }
   }
   notifications_.push_back(dialog);
+  GvUpdateQuiet();
   // Request a paint to start the draw cycle for the new notification
   if (presenter_) {
     presenter_->RequestUIPaintFromUIThread();
@@ -548,6 +567,7 @@ void ImGuiDrawer::SetPresenter(Presenter* new_presenter) {
     ImGuiIO& io = GetIO();
   }
   presenter_ = new_presenter;
+  gv_quiet_ = false;
   if (presenter_) {
     if (!dialogs_.empty()) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);

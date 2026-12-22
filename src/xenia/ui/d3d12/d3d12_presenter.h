@@ -19,6 +19,7 @@
 #include "xenia/base/math.h"
 #include "xenia/ui/d3d12/d3d12_gpu_completion_timeline.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
+#include "xenia/ui/d3d12/gv_smooth_motion.h"
 #include "xenia/ui/presenter.h"
 #include "xenia/ui/surface.h"
 
@@ -122,6 +123,8 @@ class D3D12Presenter final : public Presenter {
       bool& is_8bpc_out) override;
 
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
+  // Game Vault: one picture (what PaintAndPresentImpl did before smooth motion; it may now call this twice)
+  PaintResult GvPaintAndPresentOnce(bool execute_ui_drawers);
 
  private:
   struct GuestOutputPaintRectangleConstants {
@@ -352,6 +355,12 @@ class D3D12Presenter final : public Presenter {
   // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
+  // Game Vault smooth motion (gv_smooth_motion.h): only touched while painting
+  std::unique_ptr<GvSmoothMotion> gv_smooth_motion_;
+  ID3D12Resource* gv_paint_instead_ = nullptr;
+  UINT gv_sync_interval_ = 0;
+  uint64_t gv_smooth_refresh_ = 0;
+  bool gv_present_waitable_ = false;
 };
 
 }  // namespace d3d12

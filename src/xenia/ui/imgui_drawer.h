@@ -56,6 +56,8 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   ImGuiIO& GetIO();
 
+  // Game Vault, UI thread: takes this drawer out of the presenter while everything in it is quiet, and back in after.
+  void GvUpdateQuiet();
   void AddDialog(ImGuiDialog* dialog);
   void RemoveDialog(ImGuiDialog* dialog);
 
@@ -172,6 +174,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   size_t dialog_loop_next_index_ = SIZE_MAX;
 
   Presenter* presenter_ = nullptr;
+  bool gv_quiet_ = false;
 
   ImmediateDrawer* immediate_drawer_ = nullptr;
   // Resources specific to an immediate drawer - must be destroyed before

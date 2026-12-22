@@ -38,6 +38,10 @@ class ImGuiDialog {
 
   bool IsClosing() const { return has_close_pending_; }
 
+  // Game Vault: true while this has nothing to draw and wants no drawing. When all are quiet the drawer leaves the
+  // presenter, and the game's pictures go to the screen straight from the thread that makes them (see GvUpdateQuiet).
+  virtual bool GvQuiet() { return false; }
+
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);
 

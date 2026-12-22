@@ -119,6 +119,13 @@ DEFINE_bool(gv_save_states_beta, true,
             "Game Vault TEST BUILD: 'Save state (beta)' and 'Load state (beta)' in the in-game menu (View + Menu).",
             "General");
 
+DECLARE_bool(gv_smooth_motion);
+namespace xe::ui::d3d12 {
+uint64_t gv_smooth_made_total();
+}
+DEFINE_bool(gv_direct_pictures, true,
+            "Game Vault: the game's pictures go straight to the screen while no menu or counter is showing.",
+            "Display");
 DEFINE_path(storage_root, "",
             "Root path for persistent internal data storage (config, etc.), or "
             "empty for the app's LocalState folder.",
@@ -669,6 +676,7 @@ class FpsOverlay final : public ui::ImGuiDialog {
         presenter_(std::move(presenter)),
         load_(emulator) {}
   void set_shown(bool shown) { shown_ = shown; }
+  bool GvQuiet() override { return !shown_; }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -678,8 +686,9 @@ class FpsOverlay final : public ui::ImGuiDialog {
     }
     const auto now = std::chrono::steady_clock::now();
     const uint64_t frames = presenter->guest_output_refresh_count();
+    const uint64_t made = ui::d3d12::gv_smooth_made_total();   // smooth motion's own pictures
     if (start_ == std::chrono::steady_clock::time_point()) {
-      start_ = now, frames_ = frames;
+      start_ = now, frames_ = frames, made_ = made;
       double cpu, gpu, memory_mb;
       load_.Sample(&cpu, &gpu, &memory_mb);
     } else if (now - start_ >= std::chrono::milliseconds(500)) {
@@ -687,9 +696,13 @@ class FpsOverlay final : public ui::ImGuiDialog {
           std::chrono::duration<double>(now - start_).count();
       double cpu, gpu, memory_mb;
       load_.Sample(&cpu, &gpu, &memory_mb);
-      snprintf(text_, sizeof(text_), "%.0f FPS  CPU %.0f%%  GPU %.0f%%",
-               double(frames - frames_) / seconds, cpu, gpu);
-      start_ = now, frames_ = frames;
+      const double game = double(frames - frames_) / seconds, shown = double(made - made_) / seconds;
+      if (shown >= 1.0) {
+        snprintf(text_, sizeof(text_), "%.0f FPS  (%s %.0f)  CPU %.0f%%  GPU %.0f%%", game + shown, GvT("Game"), game, cpu, gpu);
+      } else {
+        snprintf(text_, sizeof(text_), "%.0f FPS  CPU %.0f%%  GPU %.0f%%", game, cpu, gpu);
+      }
+      start_ = now, frames_ = frames, made_ = made;
     }
     if (!text_[0]) {
       return;
@@ -710,9 +723,9 @@ class FpsOverlay final : public ui::ImGuiDialog {
   std::function<ui::Presenter*()> presenter_;
   bool shown_ = false;
   std::chrono::steady_clock::time_point start_;
-  uint64_t frames_ = 0;
+  uint64_t frames_ = 0, made_ = 0;
   LoadMeter load_;
-  char text_[48] = {};
+  char text_[96] = {};
 };
 
 // Game Vault 1.1.8.488: "Getting Graphics Ready  412 / 1,295" at the top right after a game starts. The Xbox driver
@@ -724,6 +737,7 @@ class GraphicsReadyOverlay final : public ui::ImGuiDialog {
  public:
   explicit GraphicsReadyOverlay(ui::ImGuiDrawer* drawer) : ui::ImGuiDialog(drawer) {}
   void Restart() { done_ = {}, gone_ = false, started_ = std::chrono::steady_clock::now(); }
+  bool GvQuiet() override { return gone_ || !gv_perf::hot_total.load(std::memory_order_relaxed); }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -824,6 +838,7 @@ static std::string gv_addons_title;   // a line of its own instead of "Installin
 class AddOnProgress final : public ui::ImGuiDialog {
  public:
   explicit AddOnProgress(ui::ImGuiDrawer* drawer) : ui::ImGuiDialog(drawer) {}
+  bool GvQuiet() override { return gv_addons_busy && gv_addons_total <= 0; }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -1592,6 +1607,10 @@ static void GvStateNote(const std::string& text, int seconds = 4) {
 class StateNote final : public ui::ImGuiDialog {
  public:
   explicit StateNote(ui::ImGuiDrawer* drawer) : ui::ImGuiDialog(drawer) {}
+  bool GvQuiet() override {
+    std::lock_guard<std::mutex> lock(gv_state_note_lock);
+    return gv_state_note.empty() || std::chrono::steady_clock::now() >= gv_state_note_until;
+  }
 
  protected:
   void OnDraw(ImGuiIO& io) override {
@@ -1749,6 +1768,7 @@ static const std::vector<GvInfinityEntry>& GvInfinityList() {
 
 struct GameMenuActions {
   std::function<void()> fps_changed;    // the counter was turned on or off
+  std::function<void(bool)> set_smooth;   // smooth motion, for every game
   std::function<void()> restart;        // the game starts again
   std::function<void()> leave;          // back to Game Vault
   std::function<void()> clear_shaders;  // stored shaders go, then restart
@@ -2100,6 +2120,10 @@ class GameMenu final : public ui::ImGuiDialog {
                       button_)) {
       UWP::SetShowFps(!fps);
       if (actions_.fps_changed) actions_.fps_changed();
+    }
+    const bool smooth = cvars::gv_smooth_motion;
+    if (ImGui::Button(GvT(smooth ? "Smooth Motion (30 to 60 FPS): On" : "Smooth Motion (30 to 60 FPS): Off"), button_)) {
+      if (actions_.set_smooth) actions_.set_smooth(!smooth);
     }
     if (ImGui::Button(GvT("Clear shader cache"), button_)) {
       CloseThen(actions_.clear_shaders);
@@ -3258,6 +3282,14 @@ void GameVaultXeniaApp::EmulatorThread() {
         gpu::RequestShaderStorageClear(emulator_->game_config_title_id());
         RestartTitle("shader cache cleared");
       };
+      actions.set_smooth = [](bool on) {
+        if (!cvar::ConfigVars) return;
+        auto it = cvar::ConfigVars->find("gv_smooth_motion");
+        if (it == cvar::ConfigVars->end()) return;
+        if (auto* var = dynamic_cast<cvar::ConfigVar<bool>*>(it->second)) var->OverrideConfigValue(on);
+        config::SaveConfig();
+        XELOGI("Game Vault: in-game menu: smooth motion {}", on ? "on" : "off");
+      };
       actions.set_scale = [this](int scale, bool restart_now) {
         // Saved as Xenia's own setting: a plain assignment changed only the live value, and SaveConfig wrote the
         // old one back, so the choice was gone at Xenia's next start (krauser985 11-02: "it fails again").
@@ -3527,6 +3559,19 @@ void GameVaultXeniaApp::EmulatorThread() {
       }
     }
   }).detach();
+
+  // While the frame rate, graphics counter and notes above have nothing to show they stay out of the way of the game's
+  // pictures; a tenth of a second is soon enough to bring them back.
+  if (cvars::gv_direct_pictures) {
+    std::thread([this]() {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        app_context().CallInUIThread([this]() {
+          if (imgui_drawer_) imgui_drawer_->GvUpdateQuiet();
+        });
+      }
+    }).detach();
+  }
 
   // The game's frame rate, CPU and GPU load and memory in the log every 30 s
   // (test runs and player reports show the speed without a screenshot).
