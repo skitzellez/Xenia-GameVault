@@ -12,6 +12,7 @@
 
 #include <future>
 
+#include "xenia/kernel/xam/ui/create_profile_ui.h"
 #include "xenia/kernel/xam/xam_ui.h"
 
 namespace xe {
@@ -32,11 +33,13 @@ struct FriendsUIArgs {
 class FriendsUI : public XamDialog {
  public:
   FriendsUI(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile);
+  ~FriendsUI() override;
 
  private:
   void OnDraw(ImGuiIO& io) override;
 
   UserProfile* profile_;
+  ProfileTyping typing_;  // Game Vault: typed letters go to this box while it is up
   ui::FriendsUIArgs friends_ui_args_ = {};
 };
 

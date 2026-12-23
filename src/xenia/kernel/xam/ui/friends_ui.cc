@@ -8,6 +8,8 @@
  */
 
 #include "xenia/kernel/xam/ui/friends_ui.h"
+#include "xenia/emulator.h"
+#include "xenia/hid/input_system.h"
 #include "xenia/kernel/XLiveAPI.h"
 
 namespace xe {
@@ -24,6 +26,15 @@ FriendsUI::FriendsUI(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile)
   friends_ui_args_.immediate_gamerpics =
       kernel_state()->GetXboxLiveAPI()->GetFriendsGamerpicsAsync(
           profile->xuid(), imgui_drawer);
+
+  // Game Vault: the press that closes the box stays out of the game too (B also left Halo 3's lobby).
+  kernel_state()->emulator()->input_system()->AddUIInputBlocker();
+}
+
+FriendsUI::~FriendsUI() {
+  if (kernel_state() && kernel_state()->emulator()->input_system()) {
+    kernel_state()->emulator()->input_system()->RemoveUIInputBlocker();
+  }
 }
 
 void FriendsUI::OnDraw(ImGuiIO& io) {
@@ -35,6 +46,7 @@ void FriendsUI::OnDraw(ImGuiIO& io) {
       friends_ui_args_.content_args.filter_offline = true;
     }
 
+    typing_.Set(true);
     ImGui::OpenPopup("Friends");
   }
 

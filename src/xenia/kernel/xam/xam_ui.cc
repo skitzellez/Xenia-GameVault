@@ -1379,13 +1379,22 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
                                      ImGuiInputTextFlags_EnterReturnsTrue);
 
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip("Right click or press A to paste/clear");
+      ImGui::SetTooltip(XE_PLATFORM_WINRT ? "Press A to type" : "Right click or press A to paste/clear");
     }
 
+#if XE_PLATFORM_WINRT
+    // Game Vault: the Xbox keyboard, when the box opens and again with A (nothing to paste on a console).
+    if (ImGui::IsItemActivated() ||
+        (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceDown, false))) {
+      XELOGI("Game Vault: Add Friend box, Xbox keyboard asked for");
+      UWP::ShowKeyboard();
+    }
+#else
     if (ImGui::IsItemFocused() &&
         ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceDown, false)) {
       ImGui::OpenPopup("##AddFriendContexts");
     }
+#endif
 
     if (ImGui::BeginPopupContextItem("##AddFriendContexts")) {
       args.add_friend_context_open = true;
@@ -1505,13 +1514,19 @@ bool xeDrawFriendsContent(
     }
 
     if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("Right Click/Gamepad A");
+      ImGui::SetTooltip(XE_PLATFORM_WINRT ? "Press A to type" : "Right Click/Gamepad A");
     }
 
+#if XE_PLATFORM_WINRT
+    if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceDown, false)) {
+      UWP::ShowKeyboard();
+    }
+#else
     if (ImGui::IsItemFocused() &&
         ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceDown, false)) {
       ImGui::OpenPopup("##SearchFilter");
     }
+#endif
 
     if (ImGui::BeginPopupContextItem("##SearchFilter")) {
       args.add_friend_args.search_filter_context_open = true;
@@ -2534,6 +2549,9 @@ dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
 
+  // Game Vault: the game read every press made in this box too (Halo 3's menus moved behind it).
+  kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
+
   auto close = [](ui::FriendsUI* dialog) -> void {};
 
   return xeXamDispatchDialogAsync<ui::FriendsUI>(
@@ -2571,6 +2589,8 @@ dword_result_t XamShowCommunitySessionsUI_entry(dword_t user_index,
 
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
+
+  kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
 
   auto close = [](ui::ShowCommunitySessionsUI* dialog) -> void {};
 
