@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/util/friends_util.h"
+#include "xenia/config.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xnet.h"
 
@@ -127,7 +128,13 @@ void AddFriendToConfig(uint64_t xuid) {
   const std::string friends_list =
       BuildCSVFromVector(friend_xuids, X_ONLINE_MAX_FRIENDS);
 
-  OVERRIDE_string(friends_xuids, friends_list);
+  if (friends_list == cvars::friends_xuids) {
+    return;
+  }
+  // Game Vault: into the settings file at once (the list was gone the next time a game started; a console app is
+  // closed without a goodbye).
+  OVERRIDE_PERSIST_string(friends_xuids, friends_list);
+  config::SaveConfig();
 }
 
 void RemoveFriendFromConfig(uint64_t xuid) {
@@ -143,7 +150,13 @@ void RemoveFriendFromConfig(uint64_t xuid) {
   const std::string friends_list =
       BuildCSVFromVector(friend_xuids, X_ONLINE_MAX_FRIENDS);
 
-  OVERRIDE_string(friends_xuids, friends_list);
+  if (friends_list == cvars::friends_xuids) {
+    return;
+  }
+  // Game Vault: into the settings file at once (the list was gone the next time a game started; a console app is
+  // closed without a goodbye).
+  OVERRIDE_PERSIST_string(friends_xuids, friends_list);
+  config::SaveConfig();
 }
 
 }  // namespace kernel

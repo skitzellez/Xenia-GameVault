@@ -1378,9 +1378,11 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
                                      ImGuiInputTextFlags_CharsUppercase |
                                      ImGuiInputTextFlags_EnterReturnsTrue);
 
+#if !XE_PLATFORM_WINRT   // Game Vault: on a TV the tip covered the Add button
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip(XE_PLATFORM_WINRT ? "Press A to type" : "Right click or press A to paste/clear");
+      ImGui::SetTooltip("Right click or press A to paste/clear");
     }
+#endif
 
 #if XE_PLATFORM_WINRT
     // Game Vault: the Xbox keyboard, when the box opens and again with A (nothing to paste on a console).
@@ -1458,6 +1460,12 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
       if (args.added_friend) {
         memset(args.add_xuid_, 0, sizeof(args.add_xuid_));
         args.add_friend_first_draw = false;
+#if XE_PLATFORM_WINRT
+        // Game Vault: done, back to the list (the friend with Join Session) without the keyboard over it.
+        UWP::HideKeyboard();
+        args.add_friend_first_draw = true;
+        ImGui::CloseCurrentPopup();
+#endif
       }
     }
     ImGui::EndDisabled();
@@ -1513,9 +1521,11 @@ bool xeDrawFriendsContent(
       args.filter.Build();
     }
 
+#if !XE_PLATFORM_WINRT
     if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip(XE_PLATFORM_WINRT ? "Press A to type" : "Right Click/Gamepad A");
+      ImGui::SetTooltip("Right Click/Gamepad A");
     }
+#endif
 
 #if XE_PLATFORM_WINRT
     if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey::ImGuiKey_GamepadFaceDown, false)) {
