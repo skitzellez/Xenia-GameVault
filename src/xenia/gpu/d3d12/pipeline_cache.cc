@@ -105,7 +105,6 @@ DEFINE_bool(d3d12_tessellation_wireframe, false,
             "Display tessellated surfaces as wireframe for debugging.",
             "D3D12");
 
-DECLARE_int32(gv_test_texture);
 DECLARE_bool(gv_fixed16_dual_source_alpha);
 DECLARE_bool(snorm16_render_target_full_range);
 
@@ -3745,23 +3744,8 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
   }
   if (gv_dxil_state != 1) {
     gv_pso_start = xe::Clock::QueryHostTickCount();
-    static std::atomic<int> gv_trace_count{0};
-    int gv_trace = (cvars::gv_test_texture & 32) ? ++gv_trace_count : 0;
-    if (gv_trace) {
-      XELOGI("Spartan gvpso {} begin VS {:016X}/{:X} {} PS {:016X}/{:X} {} GS {} desc {:016X} rt {} {} dsv {} n {} removed {:08X}",
-             gv_trace, description.vertex_shader_hash, description.vertex_shader_modification,
-             state_desc.VS.BytecodeLength, description.pixel_shader_hash, description.pixel_shader_modification,
-             state_desc.PS.BytecodeLength, state_desc.GS.BytecodeLength,
-             XXH3_64bits(&description, sizeof(description)), state_desc.NumRenderTargets,
-             uint32_t(state_desc.RTVFormats[0]), uint32_t(state_desc.DSVFormat), state_desc.SampleDesc.Count,
-             uint32_t(device->GetDeviceRemovedReason()));
-    }
     create_result =
         device->CreateGraphicsPipelineState(&state_desc, IID_PPV_ARGS(&state));
-    if (gv_trace) {
-      XELOGI("Spartan gvpso {} end {:08X} removed {:08X}", gv_trace, uint32_t(create_result),
-             uint32_t(device->GetDeviceRemovedReason()));
-    }
   }
   if (!gv_pso_dir_.empty()) {
     const auto& bs = state_desc.BlendState;

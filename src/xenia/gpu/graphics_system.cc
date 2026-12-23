@@ -417,7 +417,14 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread(
     kernel_state()->GetXboxLiveAPI()->DeleteAllSessionsByMac();
     kernel_state()->xam_state()->StopPeriodicMaintenance();
   }
-  xe::FatalError("Graphics device lost (probably due to an internal error)");
+  // Game Vault: what to do about it, in plain words.
+  xe::FatalError(
+      xe::logging::GetFrameNumber() > 0
+          ? "The console's graphics stopped, so this game has to close.\n\n"
+            "Please start the game again. (Graphics device lost)"
+          : "The console did not give this game its graphics.\n\n"
+            "Close other games and apps, wait a minute, then start the game "
+            "again. (Graphics device lost)");
 }
 
 uint32_t GraphicsSystem::ReadRegisterThunk(void* ppc_context,

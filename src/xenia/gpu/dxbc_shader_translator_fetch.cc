@@ -19,8 +19,7 @@
 #include "xenia/gpu/render_target_cache.h"
 
 DEFINE_bool(gv_compact_vertex, true, "Game Vault: byte order and buffer end of vertices are worked out once per vertex stream without branches, and the zero rule of multiplications is only applied where needed - much shorter vertex shaders. Same picture.", "D3D12");
-DEFINE_int32(gv_compact_max_conditional, 0, "Game Vault: shaders with more texture fetches behind a condition than this are translated without gv_compact_textures (the Xbox driver fails on some of them and the graphics device is lost).", "GPU");
-DEFINE_int32(gv_test_texture, 0, "Game Vault test: 1 gradients worked out here, 2 bias through a register, 4 no inverse size, 8 no rare part, 16 no rounding.", "GPU");
+DEFINE_int32(gv_compact_max_conditional, 0, "Game Vault: shaders with more texture fetches behind a condition than this are translated without gv_compact_textures (the Xbox driver fails on some of them and the graphics device is lost).", "D3D12");
 DEFINE_bool(gv_compact_textures, true, "Game Vault: signs, scales, sizes and LOD biases of textures are worked out once on the CPU instead of in every texture read of every shader - much shorter shaders the Xbox builds and runs faster. Same picture.", "D3D12");
 
 namespace xe {
@@ -765,12 +764,10 @@ void DxbcShaderTranslator::GvFinishTexture(uint32_t tfetch_index,
     GvGammaToLinear(tfetch_index, used_components);
     a_.OpEndIf();
   }
-  if (!(cvars::gv_test_texture & 16)) {
   a_.OpMul(result_dest, result_src,
            GvTextureConstant(
                  tfetch_index, offsetof(SystemConstants::GvTexture, rounding), dxbc::Src::kXXXX));
   a_.OpRoundNE(result_dest, result_src);
-  }
   a_.OpMAd(result_dest, result_src,
            GvTextureConstant(
                  tfetch_index, offsetof(SystemConstants::GvTexture, scale), dxbc::Src::kXYZW),
@@ -823,21 +820,6 @@ void DxbcShaderTranslator::GvSampleTexture(
       lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
     }
   }
-  const bool use_gradients = use_bias && (cvars::gv_test_texture & 1);
-  uint32_t gradient_temps = 0;
-  if (use_bias && (cvars::gv_test_texture & 2)) {
-    a_.OpMov(lod_dest, lod_src);
-    lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
-  }
-  if (use_gradients) {
-    gradient_temps = PushSystemTemp(0, 2);
-    a_.OpExp(lod_dest, lod_src);
-    lod_src = dxbc::Src::R(temp, dxbc::Src::kXXXX);
-    a_.OpDerivRTXCoarse(dxbc::Dest::R(gradient_temps, 0b0111), dxbc::Src::R(coord_and_sampler_temp));
-    a_.OpDerivRTYCoarse(dxbc::Dest::R(gradient_temps + 1, 0b0111), dxbc::Src::R(coord_and_sampler_temp));
-    a_.OpMul(dxbc::Dest::R(gradient_temps, 0b0111), dxbc::Src::R(gradient_temps), lod_src);
-    a_.OpMul(dxbc::Dest::R(gradient_temps + 1, 0b0111), dxbc::Src::R(gradient_temps + 1), lod_src);
-  }
   if (cbuffer_index_descriptor_indices_ == kBindingIndexUnallocated) {
     cbuffer_index_descriptor_indices_ = cbuffer_count_++;
   }
@@ -875,12 +857,7 @@ void DxbcShaderTranslator::GvSampleTexture(
   dxbc::Src srv(dxbc::Src::T(srv_index, dxbc::Index(temp, 1)));
   auto sample = [&](uint32_t target_temp) {
     dxbc::Dest target(dxbc::Dest::R(target_temp, used_components));
-    if (use_gradients) {
-      a_.OpSampleD(target, dxbc::Src::R(coord_and_sampler_temp), 3, srv,
-                   sampler, dxbc::Src::R(gradient_temps),
-                   dxbc::Src::R(gradient_temps + 1),
-                   instr.dimension == xenos::FetchOpDimension::kCube ? 3 : 2);
-    } else if (use_bias) {
+    if (use_bias) {
       a_.OpSampleB(target, dxbc::Src::R(coord_and_sampler_temp), 3, srv,
                    sampler, lod_src);
     } else {
@@ -903,27 +880,9 @@ void DxbcShaderTranslator::GvSampleTexture(
              dxbc::Src::LU(used_components));
     a_.OpIEq(dxbc::Dest::R(temp, 0b1000), signed_src,
              dxbc::Src::LU(used_components));
-    if (cvars::gv_test_texture & 128) {
-      a_.OpIf(true, all_signed_src);
-      a_.OpMov(index_dest, index_signed);
-      a_.OpElse();
-      a_.OpMov(index_dest, index_unsigned);
-      a_.OpEndIf();
-    } else {
-      a_.OpMovC(index_dest, all_signed_src, index_signed, index_unsigned);
-    }
+    a_.OpMovC(index_dest, all_signed_src, index_signed, index_unsigned);
   }
-  if (cvars::gv_test_texture & 256) {
-    a_.OpMov(dxbc::Dest::R(system_temp_result_, used_components), dxbc::Src::LF(0.0f));
-    uint32_t jump_temp = PushSystemTemp();
-    a_.OpAnd(dxbc::Dest::R(jump_temp, 0b0001), flags, dxbc::Src::LU(UINT32_C(1) << 31));
-    a_.OpIf(false, dxbc::Src::R(jump_temp, dxbc::Src::kXXXX));
-    PopSystemTemp();
-    sample(system_temp_result_);
-    a_.OpEndIf();
-  } else {
-    sample(system_temp_result_);
-  }
+  sample(system_temp_result_);
   const bool multiple = (used_components & (used_components - 1)) != 0;
   auto merge_signed = [&]() {
     uint32_t signed_temp = PushSystemTemp();
@@ -942,7 +901,7 @@ void DxbcShaderTranslator::GvSampleTexture(
     if (known_signed && known_signed != used_components) {
       merge_signed();
     }
-  } else if (!(cvars::gv_test_texture & 8)) {
+  } else {
     // Rare: gamma, or signed and unsigned components in one texture.
     dxbc::Dest rare_dest(dxbc::Dest::R(temp, 0b1000));
     if (multiple) {
@@ -962,7 +921,6 @@ void DxbcShaderTranslator::GvSampleTexture(
     GvGammaToLinear(tfetch_index, used_components);
     a_.OpEndIf();
   }
-  if (use_gradients) PopSystemTemp(2);
   PopSystemTemp();
 }
 
@@ -1260,12 +1218,10 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     }
   }
   // Game Vault: 2D and cube textures with nothing unusual about the coordinates.
-  const bool gv_in_branch = cf_exec_bool_constant_ != kCfExecBoolConstantNone ||
-                            cf_exec_predicated_ || cf_instruction_predicate_if_open_;
   const bool gv_compact =
       cvars::gv_compact_textures && instr.opcode == FetchOpcode::kTextureFetch &&
-      !((cvars::gv_test_texture & 64) && gv_in_branch) &&
-      current_shader().gv_conditional_texture_fetches() <= uint32_t(cvars::gv_compact_max_conditional);
+      current_shader().gv_conditional_texture_fetches() <=
+          uint32_t(cvars::gv_compact_max_conditional);
   const bool gv_simple =
       gv_compact && bindless_resources_used_ &&
       coordinate_dimension == instr.dimension &&
@@ -1273,7 +1229,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
        instr.dimension == xenos::FetchOpDimension::kCube) &&
       !(use_computed_lod && instr.attributes.use_register_gradients);
   const bool gv_inverse_size =
-      !(cvars::gv_test_texture & 4) && gv_simple && !instr.attributes.unnormalized_coordinates &&
+      gv_simple && !instr.attributes.unnormalized_coordinates &&
       draw_resolution_scale_x_ <= 1 && draw_resolution_scale_y_ <= 1;
   if (gv_inverse_size) {
     size_needed_components = 0;

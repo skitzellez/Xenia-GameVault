@@ -177,7 +177,7 @@ winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   if (lower) {
     if (why != int32_t(AppRestartFailureReason::RestartPending)) xe::spartan::start_lower_refused = true;
   } else if (why != int32_t(AppRestartFailureReason::RestartPending)) {
-    xe::FatalError("Graphics device lost (probably due to an internal error)");
+    xe::FatalError("The console did not give this game its graphics.\n\nClose other games and apps, wait a minute, then start the game again. (Graphics device lost)");
   }
 }
 
