@@ -379,6 +379,11 @@ void Shader::GatherExecInformation(
       } else {
         GatherTextureFetchInformation(
             op.texture_fetch(), unique_texture_bindings, ucode_disasm_buffer);
+        if (op.opcode() == FetchOpcode::kTextureFetch &&
+            (instr.type != ParsedExecInstruction::Type::kUnconditional ||
+             op.texture_fetch().is_predicated())) {
+          ++gv_conditional_texture_fetches_;
+        }
       }
     } else {
       auto& op = *reinterpret_cast<const AluInstruction*>(op_ptr);

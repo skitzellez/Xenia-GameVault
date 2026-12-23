@@ -950,6 +950,12 @@ class Shader {
   // True if the current shader has any `kill` instructions.
   bool kills_pixels() const { return kills_pixels_; }
 
+  // Game Vault: texture fetches behind a condition (a conditional exec or a
+  // predicate).
+  uint32_t gv_conditional_texture_fetches() const {
+    return gv_conditional_texture_fetches_;
+  }
+
   // True if the shader has any texture-related instructions (any fetch
   // instructions other than vertex fetch) writing any non-constant components.
   bool uses_texture_fetch_instruction_results() const {
@@ -1080,6 +1086,7 @@ class Shader {
   uint32_t vfetch_full_exec_cf_index_ = 0;
   bool vfetch_full_exec_is_unconditional_ = false;
   bool kills_pixels_ = false;
+  uint32_t gv_conditional_texture_fetches_ = 0;
   bool uses_texture_fetch_instruction_results_ = false;
   bool writes_depth_ = false;
 
