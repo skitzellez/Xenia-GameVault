@@ -9,6 +9,7 @@
 
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 
+#include <cstring>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -2088,17 +2089,28 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
 }
 DECLARE_XBOXKRNL_EXPORT1(ExReleaseReadWriteLock, kThreading, kImplemented);
 
+// Game Vault: reads the whole list header once. With a plain copy the compiler
+// may read guest memory again for each field and for the value the
+// compare-exchange expects (the profile-guided 1.1.8.730 does), so a change by
+// another thread in between goes unnoticed and one entry is handed out twice.
+static X_SLIST_HEADER ReadSListHeaderOnce(const X_SLIST_HEADER* header) {
+  const uint64_t value = *reinterpret_cast<const volatile uint64_t*>(header);
+  X_SLIST_HEADER copy;
+  std::memcpy(&copy, &value, sizeof(copy));
+  return copy;
+}
+
 // NOTE: This function is very commonly inlined, and probably won't be called!
 pointer_result_t InterlockedPushEntrySList_entry(
     pointer_t<X_SLIST_HEADER> plist_ptr, pointer_t<X_SINGLE_LIST_ENTRY> entry) {
   assert_not_null(plist_ptr);
   assert_not_null(entry);
 
-  alignas(8) X_SLIST_HEADER old_hdr = *plist_ptr;
+  alignas(8) X_SLIST_HEADER old_hdr = ReadSListHeaderOnce(plist_ptr);
   alignas(8) X_SLIST_HEADER new_hdr = {{0}, 0, 0};
   uint32_t old_head = 0;
   do {
-    old_hdr = *plist_ptr;
+    old_hdr = ReadSListHeaderOnce(plist_ptr);
     new_hdr.depth = old_hdr.depth + 1;
     new_hdr.sequence = old_hdr.sequence + 1;
 
@@ -2122,7 +2134,7 @@ pointer_result_t InterlockedPopEntrySList_entry(
   alignas(8) X_SLIST_HEADER old_hdr = {{0}, 0, 0};
   alignas(8) X_SLIST_HEADER new_hdr = {{0}, 0, 0};
   do {
-    old_hdr = *plist_ptr;
+    old_hdr = ReadSListHeaderOnce(plist_ptr);
     auto next = kernel_memory()->TranslateVirtual<X_SINGLE_LIST_ENTRY*>(
         old_hdr.next.next);
     if (!old_hdr.next.next) {
@@ -2146,11 +2158,11 @@ pointer_result_t InterlockedFlushSList_entry(
     pointer_t<X_SLIST_HEADER> plist_ptr) {
   assert_not_null(plist_ptr);
 
-  alignas(8) X_SLIST_HEADER old_hdr = *plist_ptr;
+  alignas(8) X_SLIST_HEADER old_hdr = ReadSListHeaderOnce(plist_ptr);
   alignas(8) X_SLIST_HEADER new_hdr = {{0}, 0, 0};
   uint32_t first = 0;
   do {
-    old_hdr = *plist_ptr;
+    old_hdr = ReadSListHeaderOnce(plist_ptr);
     first = old_hdr.next.next;
     new_hdr.next.next = 0;
     new_hdr.depth = 0;

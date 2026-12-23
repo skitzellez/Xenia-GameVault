@@ -31,7 +31,7 @@ inline size_t BitMap::TryAcquireAt(size_t i) {
   int64_t acquired_idx = -1LL;
 
   do {
-    entry = data_[i];
+    entry = *const_cast<const volatile uint64_t*>(&data_[i]);
     uint8_t index = lzcnt(entry);
     if (index == kDataSizeBits) {
       // None free.
@@ -87,7 +87,7 @@ void BitMap::Release(size_t index) {
   uint64_t entry = 0;
   uint64_t new_entry = 0;
   do {
-    entry = data_[slot];
+    entry = *const_cast<const volatile uint64_t*>(&data_[slot]);
     assert_zero(entry & bit);
 
     new_entry = entry | bit;
