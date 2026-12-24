@@ -12,6 +12,8 @@
 #include <io.h>
 #include <shlobj.h>
 
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -572,6 +574,35 @@ bool TruncateStdioFile(FILE* file, uint64_t length) {
   return true;
 }
 
+// Game Vault: gives every page of a guest buffer its memory (first touch, see
+// GameVaultCommitOnTouch). False when some page has none: the game's buffer is
+// smaller than the length it asked for, which a real 360 allows as long as the
+// file ends before the buffer does.
+static bool GvTouchPages(volatile uint8_t* p, size_t length) {
+  __try {
+    for (size_t i = 0; i < length; i += 4096) {
+      (void)p[i];
+    }
+    (void)p[length - 1];
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
+static bool GvCopyToGuest(uint8_t* to, const uint8_t* from, size_t length) {
+  __try {
+    std::memcpy(to, from, length);
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
 class Win32FileHandle : public FileHandle {
  public:
   Win32FileHandle(const std::filesystem::path& path, HANDLE handle)
@@ -583,37 +614,36 @@ class Win32FileHandle : public FileHandle {
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
     *out_bytes_read = 0;
-    // Game Vault: a handle the console's broker made (a shared game file) can
-    // be asynchronous; such a read is waited for here, with an event of this
-    // thread's own, before the OVERLAPPED on the stack goes away
-    thread_local HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    OVERLAPPED overlapped = {};
-    overlapped.Pointer = (PVOID)file_offset;
-    overlapped.hEvent = read_event;
     DWORD bytes_read = 0;
-    BOOL read = ReadFile(handle_, buffer, (DWORD)buffer_length, &bytes_read,
-                         &overlapped);
-    if (!read && GetLastError() == ERROR_IO_PENDING) {
-      read = GetOverlappedResult(handle_, &overlapped, &bytes_read, TRUE);
-    }
+    BOOL read = ReadAt(file_offset, buffer, buffer_length, &bytes_read);
     if (!read && GetLastError() == ERROR_NOACCESS && buffer_length) {
       // Game Vault: guest memory that gets its memory at first touch
       // (physical memory, big allocations on a Series S) is refused by
-      // Windows here instead of faulting. Touch each page, then read again.
-      volatile uint8_t* p = static_cast<volatile uint8_t*>(buffer);
-      for (size_t i = 0; i < buffer_length; i += 4096) {
-        (void)p[i];
-      }
-      (void)p[buffer_length - 1];
-      ResetEvent(read_event);
-      overlapped = {};
-      overlapped.Pointer = (PVOID)file_offset;
-      overlapped.hEvent = read_event;
-      bytes_read = 0;
-      read = ReadFile(handle_, buffer, (DWORD)buffer_length, &bytes_read,
-                      &overlapped);
-      if (!read && GetLastError() == ERROR_IO_PENDING) {
-        read = GetOverlappedResult(handle_, &overlapped, &bytes_read, TRUE);
+      // Windows here instead of faulting. Windows also wants the whole buffer,
+      // the 360 only the part the file fills (Forza 4, unpacked, asks for more
+      // than its small files hold): never look past the end of the file.
+      LARGE_INTEGER size = {};
+      if (GetFileSizeEx(handle_, &size) &&
+          file_offset < uint64_t(size.QuadPart)) {
+        const size_t length = size_t(std::min<uint64_t>(
+            buffer_length, uint64_t(size.QuadPart) - file_offset));
+        bool touched =
+            GvTouchPages(static_cast<volatile uint8_t*>(buffer), length);
+        read = touched && ReadAt(file_offset, buffer, length, &bytes_read);
+        if (!read && (!touched || GetLastError() == ERROR_NOACCESS)) {
+          // Through memory of our own: a watched page faults (and is handled)
+          // in the copy, but not in ReadFile.
+          std::vector<uint8_t> own(length);
+          bytes_read = 0;
+          read = ReadAt(file_offset, own.data(), length, &bytes_read) &&
+                 GvCopyToGuest(static_cast<uint8_t*>(buffer), own.data(),
+                               bytes_read);
+          if (!read) {
+            SetLastError(ERROR_NOACCESS);
+          }
+        }
+      } else {
+        SetLastError(ERROR_HANDLE_EOF);
       }
     }
     if (read) {
@@ -659,6 +689,24 @@ class Win32FileHandle : public FileHandle {
   void Flush() override { FlushFileBuffers(handle_); }
 
  private:
+  BOOL ReadAt(size_t file_offset, void* buffer, size_t length,
+              DWORD* out_read) {
+    // Game Vault: a handle the console's broker made (a shared game file) can
+    // be asynchronous; such a read is waited for here, with an event of this
+    // thread's own, before the OVERLAPPED on the stack goes away
+    thread_local HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ResetEvent(read_event);
+    OVERLAPPED overlapped = {};
+    overlapped.Pointer = (PVOID)file_offset;
+    overlapped.hEvent = read_event;
+    *out_read = 0;
+    BOOL read = ReadFile(handle_, buffer, (DWORD)length, out_read, &overlapped);
+    if (!read && GetLastError() == ERROR_IO_PENDING) {
+      read = GetOverlappedResult(handle_, &overlapped, out_read, TRUE);
+    }
+    return read;
+  }
+
   HANDLE handle_ = nullptr;
 };
 

@@ -159,12 +159,20 @@ StorageFile KeptSharedFile(const std::wstring& path) {   // not on the window's 
   return nullptr;
 }
 
+constexpr char kNoGraphics[] =
+    "The console did not give this game its graphics.\n\nClose other games and apps, wait a minute, then start the game "
+    "again. (Graphics device lost)";
+
 winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   int32_t why = -1;
   const bool lower = arguments[kStartAgain.size()] >= kStartLower;
   const auto window = CoreWindow::GetForCurrentThread().Dispatcher();
   co_await winrt::resume_background();
   KeepSharedFilesForNextStart();
+  // the 2nd and 3rd try give the console more time: three tries within 10 s all failed on two consoles (12-23)
+  if (!lower && arguments[kStartAgain.size()] > L'1') {
+    co_await winrt::resume_after(std::chrono::milliseconds(3000 * (arguments[kStartAgain.size()] - L'1')));
+  }
   co_await winrt::resume_foreground(window);
   try {
     why = int32_t(co_await CoreApplication::RequestRestartAsync(arguments));
@@ -177,7 +185,7 @@ winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   if (lower) {
     if (why != int32_t(AppRestartFailureReason::RestartPending)) xe::spartan::start_lower_refused = true;
   } else if (why != int32_t(AppRestartFailureReason::RestartPending)) {
-    xe::FatalError("The console did not give this game its graphics.\n\nClose other games and apps, wait a minute, then start the game again. (Graphics device lost)");
+    xe::FatalError(kNoGraphics);
   }
 }
 
@@ -195,7 +203,12 @@ void GvStartLower(wchar_t how) {
 bool GvLostAtStart() {
   if (gv_starting_again) return true;
   const int next = xe::ui::d3d12::gv_start_try + 1;
-  if (xe::logging::GetFrameNumber() > 0 || gv_start_link.empty() || next > 3) return false;
+  if (xe::logging::GetFrameNumber() > 0 || gv_start_link.empty()) return false;
+  if (next > 3) {
+    XELOGE("Game Vault: the console did not give this game its graphics on 4 tries");
+    xe::FatalError(kNoGraphics);
+    return true;
+  }
   if (gv_starting_again.exchange(true)) return true;
   XELOGW("Game Vault: the graphics device was lost before the game began, starting again (try {} of 3)", next);
   if (!NetGame::KeepSignInsForNextStart()) XELOGW("Game Vault: the network sign-in could not be kept");

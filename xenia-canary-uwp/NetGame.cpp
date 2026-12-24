@@ -562,8 +562,14 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
     smb2_stat_64 st{};
     std::string path = Full(rel);
     if (!ctx_ || api_->stat(ctx_, path.c_str(), &st) < 0) {
-      // (a name that is not there fails too: once more on a fresh connection only when the connection is gone)
-      if (ctx_ || !ConnectLocked() || api_->stat(ctx_, path.c_str(), &st) < 0) {
+      // (a name that is not there fails too: once more on a fresh connection only when the connection is gone. A PC
+      // drops one that nobody used for some minutes, and the context stays: the game's own folder tells the two apart)
+      smb2_stat_64 root{};
+      const bool alive = ctx_ && path != base_ && api_->stat(ctx_, base_.c_str(), &root) >= 0;
+      if (!alive) {
+        XELOGW("network: the connection is gone (asked for {}), connecting again", path);
+      }
+      if (alive || !ConnectLocked() || api_->stat(ctx_, path.c_str(), &st) < 0) {
         if (stat_misses_++ < 50) {   // (a game looking for files that are not there: the first ones, for reports)
           XELOGI("network: {} is not in the game's folder ({})", path, ctx_ ? api_->get_error(ctx_) : "no connection");
         }

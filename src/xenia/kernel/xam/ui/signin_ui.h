@@ -38,6 +38,7 @@ class SigninUI final : public XamDialog {
   ProfileManager* profile_manager_ = nullptr;
 
   bool has_opened_ = false;
+  bool gv_was_focused_ = false;
   std::string title_;
   uint32_t users_needed_ = 1;
   uint32_t flags_ = 0;

@@ -2767,11 +2767,11 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
 
   kernel_state()->xam_state()->StartPeriodicMaintenance();
 
-  // Resume the main thread now.
-  // If the debugger has requested a suspend this will just decrement the
-  // suspend count without resuming it until the debugger wants.
-  main_thread_->Resume();
-
+  // Game Vault: the caller lets the main thread go, once and after its code is
+  // translated ahead. The Netplay merge had left a second Resume here: a small
+  // starter program that had already asked for the game's real part and parked
+  // itself was woken by it, and the switch hung for good (Batman: Arkham
+  // Origins, Assassin's Creed III and IV).
   return X_STATUS_SUCCESS;
 }
 

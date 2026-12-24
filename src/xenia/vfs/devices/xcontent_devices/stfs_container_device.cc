@@ -88,6 +88,15 @@ StfsContainerDevice::Result StfsContainerDevice::Read() {
         break;
       }
 
+      // Game Vault: a damaged package (an add-on copied badly) names a folder that is not in its own list. Read past
+      // the list's end, Xenia closed before the game started; now the package is refused and the game goes on.
+      if (dir_entry.directory_index != 0xFFFF &&
+          dir_entry.directory_index >= all_entries.size()) {
+        XELOGE("STFS package is damaged: an entry of folder {}, {} entries read",
+               uint32_t(dir_entry.directory_index), all_entries.size());
+        return Result::kReadError;
+      }
+
       StfsContainerEntry* parent_entry =
           dir_entry.directory_index == 0xFFFF
               ? root_entry

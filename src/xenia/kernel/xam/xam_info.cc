@@ -695,6 +695,12 @@ static void LaunchTitle(std::string path, std::string_view d_drive_path,
       // Stop running guest code; RelaunchTitle terminates us. Suspend can
       // return on POSIX, so park rather than fall through to spawn.
       current_thread->Suspend(nullptr);
+      // Game Vault: on a fiber, sleeping here would hold its emulated CPU and
+      // the relaunch would wait for it forever; parked again instead, it stops
+      // when the relaunch terminates it.
+      while (XThread::GetCurrentFiberThread()) {
+        current_thread->Suspend(nullptr);
+      }
       while (true) {
         xe::threading::NanoSleep(int64_t(1'000'000'000));
       }

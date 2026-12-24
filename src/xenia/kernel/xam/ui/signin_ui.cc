@@ -176,7 +176,11 @@ void SigninUI::OnDraw(ImGuiIO& io) {
     }
     ImGui::SameLine();
 
-    if (ImGui::Button("Cancel")) {
+    // Game Vault: B cancels too, as on the console, but not while it closes a list or the Create Profile box
+    const bool gv_back =
+        gv_was_focused_ && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+    gv_was_focused_ = ImGui::IsWindowFocused();
+    if (ImGui::Button("Cancel") || gv_back) {
       ImGui::CloseCurrentPopup();
       Close();
     }
