@@ -23,6 +23,7 @@
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "xenia/kernel/xam/user_data.h"
 #include "xenia/kernel/xam/user_property.h"
 #include "xenia/kernel/xam/user_settings.h"
@@ -1785,13 +1786,13 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
       if (!xbox_live_api->IsConnectedToServer() && !backend_avalability_) {
         if (xbox_live_api->SelectNetworkMode(cvars::network_mode)) {
           if (LoggedInToLive()) {
-            new xe::ui::HostNotificationWindow(
+            xe::kernel::xam::ui::ShowFriendNotification(
                 kernel_state()->emulator()->imgui_drawer(),
-                "Connected to Xbox Live", "Xbox Live", 0);
+                "Connected to Xbox Live", "Xbox Live");
           } else {
-            new xe::ui::HostNotificationWindow(
+            xe::kernel::xam::ui::ShowFriendNotification(
                 kernel_state()->emulator()->imgui_drawer(),
-                "Xbox Live is now available", "Xbox Live", 0);
+                "Xbox Live is now available", "Xbox Live");
           }
         }
 
@@ -1804,13 +1805,13 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
 
         if (xbox_live_api->SelectNetworkMode(NETWORK_MODE::LAN)) {
           if (current_mode == NETWORK_MODE::XBOXLIVE) {
-            new xe::ui::HostNotificationWindow(
+            xe::kernel::xam::ui::ShowFriendNotification(
                 kernel_state()->emulator()->imgui_drawer(),
-                "Disconnected from Xbox Live", "Xbox Live", 0);
+                "Disconnected from Xbox Live", "Xbox Live");
           } else {
-            new xe::ui::HostNotificationWindow(
+            xe::kernel::xam::ui::ShowFriendNotification(
                 kernel_state()->emulator()->imgui_drawer(),
-                "Xbox Live is unavailable", "Xbox Live", 0);
+                "Xbox Live is unavailable", "Xbox Live");
           }
 
           backend_avalability_ = false;

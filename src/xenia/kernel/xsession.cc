@@ -13,6 +13,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "xenia/kernel/xsession.h"
 #include "xenia/kernel/xam/xam_net_link.h"
 #include "xenia/kernel/xam/xam_system_link.h"
@@ -1520,9 +1521,9 @@ void XSession::NotifySessionCreationWarning(uint32_t user_index) const {
             profile->name());
       }
 
-      new xe::ui::HostNotificationWindow(
+      xe::kernel::xam::ui::ShowFriendNotification(
           kernel_state()->emulator()->imgui_drawer(),
-          "Session Creation Warning!", warning_msg, 0, 9);
+          "Session Creation Warning!", warning_msg);
     }
   }
 }

@@ -34,6 +34,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/util/net_utils.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "xenia/ui/imgui_host_notification.h"
 #include "xenia/net/packet_transport.h"
 #include "third_party/fmt/include/fmt/format.h"
@@ -355,9 +356,9 @@ class Relay {
       }
     }
     if (added) {
-      new xe::ui::HostNotificationWindow(
+      xe::kernel::xam::ui::ShowFriendNotification(
           xe::kernel::kernel_state()->emulator()->imgui_drawer(), "New Friend",
-          fmt::format("{} added you as a friend", gamertag), 0);
+          fmt::format("{} added you as a friend", gamertag));
     }
   }
 

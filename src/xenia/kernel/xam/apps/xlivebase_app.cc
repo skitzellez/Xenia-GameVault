@@ -15,6 +15,7 @@
 #include <regex>
 
 #include <xenia/kernel/util/xex2_info.h>
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
@@ -951,9 +952,9 @@ X_HRESULT XLiveBaseApp::XInviteSend(uint32_t buffer_ptr) {
     return deserialize_result;
   }
 
-  new xe::ui::HostNotificationWindow(
+  xe::kernel::xam::ui::ShowFriendNotification(
       kernel_state_->emulator()->imgui_drawer(), "Invites aren't supported!",
-      xe::to_utf8(unmarshaller.DisplayString()), 0);
+      xe::to_utf8(unmarshaller.DisplayString()));
 
   return X_E_SUCCESS;
 }
