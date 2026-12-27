@@ -2028,7 +2028,9 @@ class GameMenu final : public ui::ImGuiDialog {
   }
   void Hint(const char* text, float scale) {
     ImGui::SetWindowFontScale(0.95f * scale);
+    ImGui::PushTextWrapPos(0.0f);  // long lines (German, French) go on the next line
     ImGui::TextDisabled("%s", GvT(text));
+    ImGui::PopTextWrapPos();
   }
   // Closes the menu (the game goes on) and then runs |action|.
   void CloseThen(std::function<void()> action) {
@@ -2051,6 +2053,14 @@ class GameMenu final : public ui::ImGuiDialog {
       UWP::ShowKeyboard();
     } else {
       UWP::HideKeyboard();
+    }
+  }
+
+  // B on the Xbox keyboard closes it: this brings it back, with the cursor in the text again.
+  void KeyboardButton() {
+    if (ImGui::Button(GvT("Keyboard"), button_)) {
+      page_frame_ = frames_;  // the text gets the focus on the next picture
+      UWP::ShowKeyboard();
     }
   }
 
@@ -2092,6 +2102,7 @@ class GameMenu final : public ui::ImGuiDialog {
         }
       }
     }
+    KeyboardButton();
     if (ImGui::Button(GvT("Back"), button_)) {
       OpenTyping(false);
       Show(Page::kOnline);
@@ -2463,13 +2474,14 @@ class GameMenu final : public ui::ImGuiDialog {
         online_message_ = GvT("That code is not right. Check each letter");
       }
     }
+    KeyboardButton();
     if (ImGui::Button(GvT("Back"), button_)) {
       OpenTyping(false);
       online_message_.clear();
       Show(Page::kOnline);
     }
     OnlineMessage();
-    Hint("Your friend finds the code in this menu, under Friends & Online.", scale);
+    Hint("Your friend finds the code in this menu, under Friends & Online. You can leave out the dash.", scale);
   }
 
   void DrawMain(float scale) {

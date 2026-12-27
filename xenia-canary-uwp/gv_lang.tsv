@@ -88,7 +88,6 @@ Xenia opens with it.	O Xenia abre junto com ele.	Xenia se abre con él.	Xenia s'
 Hexagon	Hexágono	Hexágono	Hexagone	Sechseck	Esagono
 Player 1	Jogador 1	Jugador 1	Joueur 1	Spieler 1	Giocatore 1
 Player 2	Jogador 2	Jugador 2	Joueur 2	Spieler 2	Giocatore 2
-Achievements  ({} of {})###gv_achievements	Conquistas  ({} de {})###gv_achievements	Logros  ({} de {})###gv_achievements	Succès  ({} sur {})###gv_achievements	Erfolge  ({} von {})###gv_achievements	Obiettivi  ({} di {})###gv_achievements
 Achievements	Conquistas	Logros	Succès	Erfolge	Obiettivi
 {} of {} unlocked     {} of {} G	{} de {} desbloqueadas     {} de {} G	{} de {} desbloqueados     {} de {} G	{} sur {} débloqués     {} sur {} G	{} von {} freigeschaltet     {} von {} G	{} di {} sbloccati     {} di {} G
 Secret achievement	Conquista secreta	Logro secreto	Succès secret	Geheimer Erfolg	Obiettivo segreto
@@ -114,8 +113,6 @@ Turn Off Online	Desligar o Online	Desactivar En Línea	Désactiver En Ligne	Onli
 The online server did not answer.	O servidor online não respondeu.	El servidor en línea no respondió.	Le serveur en ligne n'a pas répondu.	Der Online-Server hat nicht geantwortet.	Il server online non ha risposto.
 Try Again	Tentar de Novo	Intentar de Nuevo	Réessayer	Erneut Versuchen	Riprova
 Your Friend Code	Seu Código de Amigo	Tu Código de Amigo	Votre Code Ami	Dein Freundescode	Il Tuo Codice Amico
-Friends  ({} online)###gv_friends	Amigos  ({} online)###gv_friends	Amigos  ({} en línea)###gv_friends	Amis  ({} en ligne)###gv_friends	Freunde  ({} online)###gv_friends	Amici  ({} online)###gv_friends
-Players in This Game  ({})###gv_here	Jogadores Neste Jogo  ({})###gv_here	Jugadores en Este Juego  ({})###gv_here	Joueurs Dans Ce Jeu  ({})###gv_here	Spieler in Diesem Spiel  ({})###gv_here	Giocatori in Questo Gioco  ({})###gv_here
 Players in This Game	Jogadores Neste Jogo	Jugadores en Este Juego	Joueurs Dans Ce Jeu	Spieler in Diesem Spiel	Giocatori in Questo Gioco
 Add a Friend	Adicionar um Amigo	Agregar un Amigo	Ajouter un Ami	Freund Hinzufügen	Aggiungi un Amico
 The game has to start again. Save your game first.	O jogo precisa reiniciar. Salve antes.	El juego debe reiniciarse. Guarda antes tu partida.	Le jeu doit redémarrer. Sauvegardez d'abord.	Das Spiel muss neu starten. Speichere vorher.	Il gioco deve riavviarsi. Salva prima la partita.
@@ -138,7 +135,7 @@ Your friend	Seu amigo	Tu amigo	Votre ami	Dein Freund	Tuo amico
 Add friend	Adicionar	Agregar	Ajouter	Hinzufügen	Aggiungi
 Add Friend	Adicionar Amigo	Agregar Amigo	Ajouter l'Ami	Freund Hinzufügen	Aggiungi Amico
 That code is not right. Check each letter	Esse código não está certo. Confira cada letra	Ese código no es correcto. Revisa cada letra	Ce code n'est pas bon. Vérifiez chaque lettre	Der Code stimmt nicht. Prüfe jeden Buchstaben	Il codice non è corretto. Controlla ogni lettera
-Your friend finds the code in this menu, under Friends & Online.	Seu amigo vê o código neste menu, em Amigos e Online.	Tu amigo ve el código en este menú, en Amigos y En Línea.	Votre ami trouve le code dans ce menu, sous Amis et En Ligne.	Dein Freund findet den Code in diesem Menü unter Freunde & Online.	Il tuo amico trova il codice in questo menu, in Amici e Online.
+Your friend finds the code in this menu, under Friends & Online. You can leave out the dash.	Seu amigo vê o código neste menu, em Amigos e Online. O traço não é necessário.	Tu amigo ve el código en este menú, en Amigos y En Línea. El guion no es necesario.	Votre ami trouve le code dans ce menu, sous Amis et En Ligne. Le tiret est facultatif.	Dein Freund findet den Code in diesem Menü unter Freunde & Online. Der Strich ist nicht nötig.	Il tuo amico trova il codice in questo menu, in Amici e Online. Il trattino non serve.
 Picture & Sound	Imagem e som	Imagen y sonido	Image et son	Bild & Ton	Immagine e audio
 Louder Voices: On	Vozes Mais Altas: Ligado	Voces Más Altas: Activado	Voix Plus Fortes : Activé	Lautere Stimmen: An	Voci Più Forti: Attivato
 Louder Voices: Off	Vozes Mais Altas: Desligado	Voces Más Altas: Desactivado	Voix Plus Fortes : Désactivé	Lautere Stimmen: Aus	Voci Più Forti: Disattivato
@@ -160,3 +157,8 @@ Xbox Live is now available	Xbox Live disponível agora	Xbox Live ya está dispon
 Xbox Live is unavailable	Xbox Live indisponível	Xbox Live no está disponible	Xbox Live est indisponible	Xbox Live ist nicht verfügbar	Xbox Live non è disponibile
 Hosting Online	Hospedar Online	Ser Anfitrión en Línea	Héberger en Ligne	Online Hosten	Ospitare Online
 Only player 1 can host an online game	Só o jogador 1 pode hospedar um jogo online	Solo el jugador 1 puede ser anfitrión en línea	Seul le joueur 1 peut héberger une partie en ligne	Nur Spieler 1 kann ein Online-Spiel hosten	Solo il giocatore 1 può ospitare una partita online
+Friends  ({} online)	Amigos  ({} online)	Amigos  ({} en línea)	Amis  ({} en ligne)	Freunde  ({} online)	Amici  ({} online)
+Players in This Game  ({})	Jogadores Neste Jogo  ({})	Jugadores en Este Juego  ({})	Joueurs dans Ce Jeu  ({})	Spieler in Diesem Spiel  ({})	Giocatori in Questo Gioco  ({})
+Achievements  ({} of {})	Conquistas  ({} de {})	Logros  ({} de {})	Succès  ({} sur {})	Erfolge  ({} von {})	Obiettivi  ({} di {})
+Keyboard	Teclado	Teclado	Clavier	Tastatur	Tastiera
+Cancel	Cancelar	Cancelar	Annuler	Abbrechen	Annulla

@@ -386,7 +386,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
         (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) /
             3.0f,
         0.0f);
-    if (ImGui::Button("OK", button)) {
+    if (ImGui::Button(ui::Translated("OK").c_str(), button)) {
       text_ = std::string(text_buffer_.data());
       cancelled_ = false;
       ImGui::CloseCurrentPopup();
@@ -397,7 +397,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
     ImGui::SameLine();
 
     // Cancel button
-    if (ImGui::Button("Cancel", button)) {
+    if (ImGui::Button(ui::Translated("Cancel").c_str(), button)) {
       text_ = "";
       cancelled_ = true;
       ImGui::CloseCurrentPopup();
@@ -406,7 +406,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
 #if XE_PLATFORM_WINRT
     // Game Vault: the Xbox keyboard once more, for when it was closed or did not come up by itself.
     ImGui::SameLine();
-    if (ImGui::Button("Keyboard", button)) {
+    if (ImGui::Button(ui::Translated("Keyboard").c_str(), button)) {
       focus_set_ = false;
       UWP::ShowKeyboard();
     }
