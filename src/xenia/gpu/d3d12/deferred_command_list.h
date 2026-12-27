@@ -63,6 +63,10 @@ class DeferredCommandList {
   ~DeferredCommandList();
 
   void Reset();
+  // Game Vault: bytes recorded since Reset, of MAX_SIZEOF_COMMANDLIST. Nothing
+  // stops WriteCommand at the end of the memory: the command processor submits
+  // long before it.
+  size_t GvRecordedBytes() const { return command_stream_.size(); }
   void Execute(ID3D12GraphicsCommandList* command_list,
                ID3D12GraphicsCommandList1* command_list_1,
                ID3D12GraphicsCommandList2* command_list_2);

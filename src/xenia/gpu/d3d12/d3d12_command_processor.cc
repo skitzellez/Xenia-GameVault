@@ -101,6 +101,7 @@ DEFINE_string(gv_probe_after_ps, "",
               "and (n+1)-th draws with that pixel shader (probe_after_ps_<k>.bin in LocalState). Empty = off.",
               "D3D12");
 DEFINE_int32(gv_probe_draw_every, 0, "Game Vault debugging: during a sequence trace, snapshot the bound color target after every N-th colour draw (0 = off).", "D3D12");
+DEFINE_int32(gv_command_list_split_kb, 4096, "Game Vault: the recorded commands are submitted when they pass this many KB (of 8192) without a swap.", "D3D12");
 DEFINE_int32(gv_readback_full_max_kb, 512, "Game Vault: with readback_resolve = \"full\", only copies up to this size (KB) wait for the GPU; bigger ones take the fast path. 0 = all full.", "D3D12");
 DEFINE_int32(gv_readback_max_kb, 0, "Game Vault: resolves bigger than this many KB are not read back (a game that only needs small ones, for its brightness). 0 = no limit.", "D3D12");
 DEFINE_bool(gv_readback_resolve_at_fence, false,
@@ -2304,6 +2305,9 @@ void D3D12CommandProcessor::WriteRegisterForceinline(uint32_t index,
                                                      uint32_t value) {
   // Parallel range check: is index within any of these GPU register ranges?
   // Each range maps to a bit in movmask (by byte pair position).
+  // Game Vault: packets reach up to 0x7FFF, the registers end at 0x5002. A game
+  // that writes 0x7F00 first thing closed Xenia at every start (12-27).
+  XE_UNLIKELY_IF(index >= RegisterFile::kRegisterCount) { return; }
   register_file_->values[index] = value;
 #if XE_ARCH_AMD64
   __m128i to_rangecheck = _mm_set1_epi16(static_cast<short>(index));
@@ -2665,11 +2669,18 @@ template <uint32_t register_lower_bound, uint32_t register_upper_bound>
 XE_FORCEINLINE void
 D3D12CommandProcessor::WriteRegisterRangeFromMem_WithKnownBound(
     uint32_t start_index, uint32_t* base, uint32_t num_registers) {
+  // Game Vault: nothing behind the last register (see WriteRegisterForceinline).
+  XE_UNLIKELY_IF(start_index >= RegisterFile::kRegisterCount) { return; }
+  num_registers =
+      std::min(num_registers,
+               uint32_t(RegisterFile::kRegisterCount) - start_index);
   uint32_t end = start_index + num_registers;
   LogRegisterSets(start_index, base, num_registers);
   uint32_t current_index = start_index;
 
-  auto get_end_before_qty = [&end, current_index](uint32_t regnum) {
+  // (current_index by reference: a write over two of the ranges below counted
+  // the first one again in the second)
+  auto get_end_before_qty = [&end, &current_index](uint32_t regnum) {
     return std::min<uint32_t>(regnum, end) - current_index;
   };
 #define REGULAR_WRITE_CALLBACK(s, e, i, b, n) \
@@ -3518,6 +3529,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     return GvDryDraw(primitive_type, index_count);
   }
   uint64_t gv_t = xe::gv_perf::DrawStart();
+  // Game Vault: a game that draws on and on without a swap (Forza Horizon while
+  // it loads) filled the 8 MB of the command list, and the next command was
+  // written behind it (two crashes of one player looked up, 12-27). Submitted between
+  // two draws when half full.
+  if (submission_open_ &&
+      deferred_command_list_.GvRecordedBytes() >=
+          size_t(std::clamp(cvars::gv_command_list_split_kb, 16, 6144)) * 1024) {
+    static uint32_t gv_splits = 0;
+    if (++gv_splits <= 5 || !(gv_splits % 1000)) {
+      XELOGI("Game Vault: command list at {} KB without a swap: submitted early ({} times so far)",
+             deferred_command_list_.GvRecordedBytes() >> 10, gv_splits);
+    }
+    EndSubmission(false);
+  }
   if (cvars::gv_replay_thread && cvars::async_shader_compilation &&
       submission_open_) {
     // Everything recorded so far is complete.
