@@ -86,6 +86,9 @@
 
 #endif  // XE_ARCH
 
+DEFINE_bool(gv_open_zero_on_fault, true,
+            "Game Vault: a game that uses a null pointer goes on with the zero page open instead of being ended.",
+            "Memory");
 DEFINE_bool(gv_test_restart_hang, false, "Game Vault test: a restarting game never stops.", "General");
 
 DEFINE_double(time_scalar, 1.0,
@@ -2183,6 +2186,39 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return false;
   }
 
+  // Game Vault: a game that uses a null pointer. The first 64 KB of guest memory are closed (protect_zero), and this ended
+  // the game: 24 games on 17 players' consoles in a week. Many of them run on when the page can be used, which is what
+  // the per-game protect_zero = false entries do, so the page is opened at the first such access instead.
+  if (cvars::gv_open_zero_on_fault && ex->code() == Exception::Code::kAccessViolation) {
+    const uint64_t zero_base = reinterpret_cast<uint64_t>(memory_->virtual_membase());
+    const uint64_t fault = ex->fault_address();
+    static std::atomic<uint32_t> gv_zero_faults{0};
+    if (fault >= zero_base && fault < zero_base + 0x10000 && gv_zero_faults.fetch_add(1) < 256) {
+      auto zero_heap = memory_->LookupHeap(0);
+      uint32_t protect = 0;
+      const bool open = zero_heap && zero_heap->QueryProtect(0, &protect) &&
+                        (protect & (kMemoryProtectRead | kMemoryProtectWrite)) ==
+                            (kMemoryProtectRead | kMemoryProtectWrite);
+      // Open already: another thread did it between this fault and here
+      if (open || (zero_heap && zero_heap->Protect(0, 0x10000, kMemoryProtectRead | kMemoryProtectWrite))) {
+        if (!open) {
+          auto zero_thread = kernel::XThread::GetCurrentThread();
+          auto zero_function = code_cache->LookupFunction(ex->pc());
+          XELOGE("Game Vault: the game used a null pointer ({} at {:08X}, game code {:08X}, lr {:08X}), going on with the "
+                 "zero page open",
+                 ex->access_violation_operation() == Exception::AccessViolationOperation::kWrite ? "write" : "read",
+                 uint32_t(fault - zero_base),
+                 zero_function ? zero_function->MapMachineCodeToGuestAddress(ex->pc()) : 0,
+                 zero_thread && zero_thread->thread_state()
+                     ? uint32_t(zero_thread->thread_state()->context()->lr)
+                     : 0);
+          xe::FlushLog();
+        }
+        return true;
+      }
+    }
+  }
+
   // Within range. Log the crash and suspend the faulting thread.
   auto current_thread = kernel::XThread::GetCurrentThread();
   assert_not_null(current_thread);
@@ -2260,6 +2296,10 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   if (display_window_ && imgui_drawer_) {
     display_window_->app_context().CallInUIThreadSynchronous([this,
                                                               &crash_dlg]() {
+      if (xe::ui::gv_game_stopped) {
+        xe::ui::gv_game_stopped();
+        return;
+      }
       xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_, "Uh-oh!", crash_dlg);
     });
   }

@@ -168,3 +168,6 @@
 {{"Join {}", "Entrar no jogo de {}", "Unirse a {}", "Rejoindre {}", "{} beitreten", "Unisciti a {}"}},
 {{"Could Not Join", "N\xC3\xA3o Foi Poss\xC3\xADvel Entrar", "No se Pudo Entrar", "Impossible de Rejoindre", "Beitritt Nicht M\xC3\xB6glich", "Impossibile Unirsi"}},
 {{"Their match is not open right now", "A partida n\xC3\xA3o est\xC3\xA1 aberta agora", "Su partida no est\xC3\xA1 abierta ahora", "Sa partie n'est pas ouverte en ce moment", "Das Match ist gerade nicht offen", "La partita non \xC3\xA8 aperta in questo momento"}},
+{{"The Game Has Stopped", "O Jogo Parou", "El Juego se Detuvo", "Le Jeu s'est Arr\xC3\xAAt\xC3\xA9", "Das Spiel Wurde Angehalten", "Il Gioco si \xC3\xA8 Fermato"}},
+{{"The game ran into a problem. Starting it again often helps.", "O jogo encontrou um problema. Inici\xC3\xA1-lo de novo costuma ajudar.", "El juego tuvo un problema. Iniciarlo de nuevo suele ayudar.", "Le jeu a rencontr\xC3\xA9 un probl\xC3\xA8me. Le relancer suffit souvent.", "Im Spiel ist ein Problem aufgetreten. Ein Neustart hilft oft.", "Il gioco ha avuto un problema. Riavviarlo spesso aiuta."}},
+{{"Try to Keep Playing", "Tentar Continuar Jogando", "Intentar Seguir Jugando", "Essayer de Continuer", "Weiterspielen Versuchen", "Prova a Continuare"}},

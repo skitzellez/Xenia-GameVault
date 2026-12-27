@@ -905,6 +905,10 @@ void KeBugCheckEx_entry(dword_t code, dword_t param1, dword_t param2,
         msg);
     display_window->app_context().CallInUIThreadSynchronous(
         [imgui_drawer, &dlg_msg]() {
+          if (xe::ui::gv_game_stopped) {
+            xe::ui::gv_game_stopped();
+            return;
+          }
           xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer,
                                               "Guest Kernel Crash", dlg_msg);
         });

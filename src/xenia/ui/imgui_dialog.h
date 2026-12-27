@@ -10,6 +10,7 @@
 #ifndef XENIA_UI_IMGUI_DIALOG_H_
 #define XENIA_UI_IMGUI_DIALOG_H_
 
+#include <functional>
 #include <memory>
 
 #include "xenia/base/threading.h"
@@ -45,6 +46,10 @@ class GvBoxStyle {
  private:
   float scale_;
 };
+
+// Game Vault: shows the "The Game Has Stopped" box instead of the technical one (that text goes to the log only).
+// Called on the UI thread; empty = no such box.
+extern std::function<void()> gv_game_stopped;
 
 class ImGuiDialog {
  public:

@@ -1789,6 +1789,58 @@ struct GameMenuActions {
   std::function<void(bool)> save_state;       // test only: true saves the state, false loads it
 };
 
+// A part of the game ended itself. The rest may go on (a lost sound thread, say), so the player decides.
+class GameStoppedBox final : public ui::ImGuiDialog {
+ public:
+  GameStoppedBox(ui::ImGuiDrawer* drawer, std::function<void()> restart, std::function<void()> leave)
+      : ui::ImGuiDialog(drawer), restart_(std::move(restart)), leave_(std::move(leave)) {
+    shown_ = true;
+  }
+  ~GameStoppedBox() override { shown_ = false; }
+  static bool shown() { return shown_; }
+
+ protected:
+  void OnDraw(ImGuiIO& io) override {
+    if (!opened_) {
+      ImGui::OpenPopup("##GvGameStopped");
+      opened_ = true;
+    }
+    const ui::GvBoxStyle box;
+    box.Place(760.0f);
+    if (!ImGui::BeginPopupModal("##GvGameStopped", nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+      Close();
+      return;
+    }
+    box.Heading(GvT("The Game Has Stopped"));
+    ImGui::TextWrapped("%s", GvT("The game ran into a problem. Starting it again often helps."));
+    ImGui::Spacing();
+    std::function<void()> action;
+    bool done = false;
+    if (box.Button(GvT("Restart Game"))) {
+      action = restart_;
+      done = true;
+    }
+    ImGui::SetItemDefaultFocus();
+    if (box.Button(GvT("Back to Game Vault"))) {
+      action = leave_;
+      done = true;
+    }
+    if (box.Button(GvT("Try to Keep Playing"))) done = true;
+    if (done) {
+      ImGui::CloseCurrentPopup();
+      Close();
+    }
+    ImGui::EndPopup();
+    if (action) action();
+  }
+
+ private:
+  static inline std::atomic<bool> shown_{false};
+  bool opened_ = false;
+  std::function<void()> restart_, leave_;
+};
+
 class GameMenu final : public ui::ImGuiDialog {
  public:
   GameMenu(ui::ImGuiDrawer* drawer, Emulator* emulator,
@@ -3933,6 +3985,13 @@ void GameVaultXeniaApp::EmulatorThread() {
                    &game_menu_);
     };
     UWP::SetHostGuideAction(open_menu);
+    ui::gv_game_stopped = [this]() {
+      if (GameStoppedBox::shown() || switching_) return;
+      new GameStoppedBox(
+          imgui_drawer_.get(),
+          [this]() { app_context().CallInUIThreadDeferred([this]() { RestartTitle("restart after the game stopped"); }); },
+          [this]() { UWP::ReturnToFrontend(imgui_drawer_.get()); });
+    };
     kernel::xam::gv_open_page = [this, open_menu](kernel::xam::GvPage page, std::function<void()> closed) {
       return app_context().CallInUIThread([this, open_menu, page, closed]() {
         if (game_menu_ || !emulator_->is_title_open() || switching_) {

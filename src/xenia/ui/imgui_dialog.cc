@@ -84,6 +84,8 @@ GvBoxStyle::GvBoxStyle() : scale_(ImGui::GetIO().DisplaySize.y / 1080.0f) {
   ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(34, 48, 78, 255));
 }
 
+std::function<void()> gv_game_stopped;
+
 GvBoxStyle::~GvBoxStyle() {
   ImGui::PopStyleColor(11);
   ImGui::PopStyleVar(6);
