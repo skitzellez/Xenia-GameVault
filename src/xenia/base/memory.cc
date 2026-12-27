@@ -26,6 +26,18 @@ namespace xe {
 namespace memory {
 
 bool IsWritableExecutableMemoryPreferred() {
+#if XE_PLATFORM_WINRT
+  // Game Vault: without it Xenia closes 2 s into every start on the Xbox. Players paste settings files made for the
+  // PC, which have it off.
+  if (!cvars::writable_executable_memory && IsWritableExecutableMemorySupported()) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      XELOGW("Game Vault: writable_executable_memory = false in the settings is left out: the Xbox needs it on");
+    }
+    return true;
+  }
+#endif
   return IsWritableExecutableMemorySupported() &&
          cvars::writable_executable_memory;
 }
