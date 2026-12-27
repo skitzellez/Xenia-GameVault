@@ -90,6 +90,7 @@
 #include "xenia/kernel/xam/friends_manager.h"
 #include "xenia/kernel/xam/presence_manager.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/ui/disc_swap_ui.h"
 #include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "XeniaUWP.h"
 
@@ -1633,7 +1634,7 @@ class StateNote final : public ui::ImGuiDialog {
     }
     ImDrawList* list = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
-    const float size = ImGui::GetFontSize() * 2.6f * io.DisplaySize.y / 1080.0f;
+    const float size = ImGui::GetFontSize() * 2.6f;
     const ImVec2 box = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
     const float pad = size * 0.6f;
     const ImVec2 at((io.DisplaySize.x - box.x) * 0.5f, io.DisplaySize.y * 0.08f);
@@ -1915,7 +1916,7 @@ class GameMenu final : public ui::ImGuiDialog {
                      ImGuiWindowFlags_AlwaysAutoResize);
     // ImGui hides the highlight until a direction is pressed, and A does nothing without it.
     if (frames_ <= page_frame_ + 3) {
-      ImGui::SetNavCursorVisible(true);
+      xe::ui::GvShowHighlight();
     }
     button_ = ImVec2(-FLT_MIN, 58.0f * scale);
     if (hold_guard_ && frames_ > page_frame_ + 2 && !AcceptKeyDown()) {
@@ -2046,16 +2047,16 @@ class GameMenu final : public ui::ImGuiDialog {
            ImGui::IsKeyDown(ImGuiKey_KeypadEnter) || ImGui::IsKeyDown(ImGuiKey_Space);
   }
   void Title(const char* text, float scale) {
-    ImGui::SetWindowFontScale(1.6f * scale);
+    ImGui::SetWindowFontScale(1.6f * xe::ui::kGvTextScale);
     ImGui::TextUnformatted(GvT(text));
-    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
     ImGui::Spacing();
     if (frames_ == page_frame_) {
       ImGui::SetKeyboardFocusHere();
     }
   }
   void Hint(const char* text, float scale) {
-    ImGui::SetWindowFontScale(0.95f * scale);
+    ImGui::SetWindowFontScale(0.95f * xe::ui::kGvTextScale);
     ImGui::PushTextWrapPos(0.0f);  // long lines (German, French) go on the next line
     ImGui::TextDisabled("%s", GvT(text));
     ImGui::PopTextWrapPos();
@@ -2212,7 +2213,7 @@ class GameMenu final : public ui::ImGuiDialog {
     }
     if (!OnlineOn()) {
       Hint("Play online with friends. Nothing to set up on your router.", scale);
-      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
       if (ImGui::Button(GvT("Turn On Online"), button_)) {
         Show(Page::kOnlineApply);
       }
@@ -2225,11 +2226,11 @@ class GameMenu final : public ui::ImGuiDialog {
       RefreshFriends(user);
       const std::string code = kernel::live_relay::FriendCode(user->GetOnlineXUID());
       if (!code.empty()) {
-        ImGui::SetWindowFontScale(0.95f * scale);
+        ImGui::SetWindowFontScale(0.95f * xe::ui::kGvTextScale);
         ImGui::TextDisabled("%s", GvT("Your Friend Code"));
-        ImGui::SetWindowFontScale(1.9f * scale);
+        ImGui::SetWindowFontScale(1.9f * xe::ui::kGvTextScale);
         ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", code.c_str());
-        ImGui::SetWindowFontScale(1.2f * scale);
+        ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
         ImGui::Spacing();
       }
       const auto invites = kernel::live_relay::Invites();
@@ -2296,9 +2297,9 @@ class GameMenu final : public ui::ImGuiDialog {
   void DrawOnlineApply(float scale) {
     const bool on = !turn_off_;
     Title(on ? "Turn On Online" : "Turn Off Online", scale);
-    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
     ImGui::TextWrapped("%s", GvT("The game has to start again. Save your game first."));
-    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
     ImGui::Spacing();
     const bool now = ImGui::Button(GvT("Restart the game now"), button_);
     if (now || ImGui::Button(GvT("Next time the game starts"), button_)) {
@@ -2373,9 +2374,9 @@ class GameMenu final : public ui::ImGuiDialog {
     RefreshFriends(user);
     constexpr size_t kPerPage = 8;
     if (friends_.empty()) {
-      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
       ImGui::TextWrapped("%s", GvT("No friends yet. Add one with their friend code, or pick a player in this game."));
-      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
       ImGui::Spacing();
     }
     const size_t first = ListPage(friends_.size(), kPerPage);
@@ -2441,9 +2442,9 @@ class GameMenu final : public ui::ImGuiDialog {
         JoinGame(user, xuid);
       }
     } else {
-      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
       ImGui::TextWrapped("%s", GvT("You can join when they host a match in this same game."));
-      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
       ImGui::Spacing();
     }
     const auto here = OthersHere(user);
@@ -2499,9 +2500,9 @@ class GameMenu final : public ui::ImGuiDialog {
     const auto here = OthersHere(user);
     constexpr size_t kPerPage = 8;
     if (here.empty()) {
-      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
       ImGui::TextWrapped("%s", GvT("Nobody else is in this game online right now."));
-      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
       ImGui::Spacing();
     }
     const size_t first = ListPage(here.size(), kPerPage);
@@ -2632,13 +2633,13 @@ class GameMenu final : public ui::ImGuiDialog {
   // One state per game: a save over an older one asks first (one wrong press lost it before).
   void DrawStates(float scale) {
     Title("Save States  (beta)", scale);
-    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
     if (state_saved_.empty()) {
       ImGui::TextWrapped("%s", GvT("Nothing saved for this game yet."));
     } else {
       ImGui::TextWrapped("%s", fmt::format(fmt::runtime(GvT("Saved: {}")), state_saved_).c_str());
     }
-    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
     ImGui::Spacing();
     if (ImGui::Button(GvT("Save Now"), button_)) {
       if (state_saved_.empty()) {
@@ -2657,9 +2658,9 @@ class GameMenu final : public ui::ImGuiDialog {
 
   void DrawStateReplace(float scale) {
     Title("Replace the Saved State?", scale);
-    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
     ImGui::TextWrapped("%s", fmt::format(fmt::runtime(GvT("Saved: {}")), state_saved_).c_str());
-    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
     ImGui::Spacing();
     if (ImGui::Button(GvT("Keep the Old One"), button_)) {
       Show(Page::kStates);
@@ -2744,7 +2745,7 @@ class GameMenu final : public ui::ImGuiDialog {
   void DrawAchievements(float scale) {
     Title("Achievements", scale);
     const auto& list = achievements_;
-    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
     const std::string summary =
         fmt::format(fmt::runtime(GvT("{} of {} unlocked     {} of {} G")), list.unlocked, list.items.size(), list.score,
                     list.max_score);
@@ -2806,14 +2807,14 @@ class GameMenu final : public ui::ImGuiDialog {
       }
       ImGui::SameLine(0.0f, 16.0f * scale);
       ImGui::BeginGroup();
-      ImGui::SetWindowFontScale(1.1f * scale);
+      ImGui::SetWindowFontScale(1.1f * xe::ui::kGvTextScale);
       const std::string name = hidden ? std::string(GvT("Secret achievement")) : a.name;
       if (a.unlocked) {
         ImGui::TextUnformatted(name.c_str());
       } else {
         ImGui::TextColored(ImVec4(0.72f, 0.75f, 0.82f, 1.0f), "%s", name.c_str());
       }
-      ImGui::SetWindowFontScale(0.9f * scale);
+      ImGui::SetWindowFontScale(0.9f * xe::ui::kGvTextScale);
       const std::string& about = hidden ? std::string(GvT("Keep playing to unlock it."))
                                         : (a.unlocked || a.locked_description.empty() ? a.description
                                                                                       : a.locked_description);
@@ -2833,7 +2834,7 @@ class GameMenu final : public ui::ImGuiDialog {
       ImGui::EndGroup();
       // gamerscore on the right, level with the name
       const float after_y = ImGui::GetCursorPosY();
-      ImGui::SetWindowFontScale(1.1f * scale);
+      ImGui::SetWindowFontScale(1.1f * xe::ui::kGvTextScale);
       const std::string g = fmt::format("{} G", a.gamerscore);
       ImGui::SetCursorPos(ImVec2(row_right - ImGui::CalcTextSize(g.c_str()).x, row_y));
       if (a.unlocked) {
@@ -2843,13 +2844,13 @@ class GameMenu final : public ui::ImGuiDialog {
       }
       ImGui::SetCursorPosY(std::max(after_y, row_y + icon) + 8.0f * scale);
     }
-    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
     ImGui::Spacing();
     if (ImGui::Button(GvT("Back"), button_)) {
       Show(Page::kMain);
     }
     if (pages > 1) {
-      ImGui::SetWindowFontScale(0.95f * scale);
+      ImGui::SetWindowFontScale(0.95f * xe::ui::kGvTextScale);
       ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int(pages));
       ImGui::SameLine();
     }
@@ -4294,6 +4295,16 @@ void GameVaultXeniaApp::GvAchievementsTick() {
     std::thread([this]() { GvAchievementsUnlockOneForTest(emulator_.get()); }).detach();
   } else if (what == "export") {
     GvAchievementsExport(emulator_.get());
+  } else if (what == "box") {  // the three boxes games open, to look at them
+    std::vector<std::string> answers{"Yes, Delete It", "No"};
+    new kernel::xam::MessageBoxDialog(imgui_drawer_.get(), emulator_->input_system(), "Delete This Save?",
+                                      "The save will be gone for good. This cannot be undone.", answers, 1);
+  } else if (what == "keys") {
+    std::string title = "Enter a Name", text = "Up to 15 letters.", start = "Spartan";
+    new kernel::xam::KeyboardInputDialog(imgui_drawer_.get(), emulator_->input_system(), title, text, start, 16);
+  } else if (what == "disc") {
+    std::vector<kernel::xam::ui::DiscSwapUI::DiscInfo> discs{{"Disc 1", "x"}, {"Disc 2", "y"}};
+    new kernel::xam::ui::DiscSwapUI(imgui_drawer_.get(), emulator_->input_system(), "Please insert disc 2.", discs, false);
   } else if (what == "menu") {
     // the menu must be open already (gv_menu.txt opens it)
     if (game_menu_) {

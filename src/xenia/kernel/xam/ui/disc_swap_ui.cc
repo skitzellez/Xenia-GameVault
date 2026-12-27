@@ -12,6 +12,7 @@
 #include "third_party/imgui/imgui.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 
 namespace xe {
 namespace kernel {
@@ -56,44 +57,20 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
     has_opened_ = true;
   }
 
-  // Center the window on screen
-  ImVec2 center = ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
-  ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  // Size constraints leave an auto-resize popup a pixel short of its contents
-  const float font_size = ImGui::GetFontSize();
-  ImGui::SetNextWindowSize(ImVec2(font_size * 36.0f, 0.0f), ImGuiCond_Always);
-
-  // Style like Xbox - white background, black text, Xbox green highlights
-  const ImVec4 xbox_green(0.063f, 0.486f, 0.063f, 1.0f);
-  const ImVec4 error_red(0.8f, 0.2f, 0.2f, 1.0f);
-  ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.7f, 0.7f, 0.7f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_TitleBg, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_TitleBgActive, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_ButtonActive, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.95f, 0.95f, 0.95f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,
-                        ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_Header, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_HeaderHovered, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_HeaderActive, xbox_green);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-  const ImVec2 padding = ImGui::GetStyle().WindowPadding;
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                      ImVec2(padding.x * 2.0f, padding.y * 2.0f));
-
+  const ImVec4 error_red(1.0f, 0.45f, 0.45f, 1.0f);
+  const xe::ui::GvBoxStyle box;
+  box.Place(760.0f);
   if (ImGui::BeginPopupModal(title_.c_str(), nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
+                             ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoTitleBar)) {
     // Handle keyboard escape or gamepad B/Back to cancel
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ShouldCloseFromGamepad()) {
       result_ = DiscSwapResult::kCancelled;
       ImGui::CloseCurrentPopup();
       Close();
     }
+
+    box.Heading(title_.c_str());
 
     // Show error message if present
     if (show_error_ && !error_message_.empty()) {
@@ -114,7 +91,7 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
     // Show disc count info and list
     if (!discs_.empty()) {
       if (list_prompt_.empty()) {
-        ImGui::Text("This game has %zu discs. Select which disc to load:",
+        ImGui::TextWrapped("This game has %zu discs. Select which disc to load:",
                     discs_.size());
       } else {
         ImGui::TextWrapped("%s", list_prompt_.c_str());
@@ -127,9 +104,10 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
         std::string label =
             disc.label.empty() ? fmt::format("Disc {}", i + 1) : disc.label;
 
-        bool is_selected = (selected_index_ == static_cast<int>(i));
-        if (ImGui::Selectable(label.c_str(), is_selected,
-                              ImGuiSelectableFlags_AllowDoubleClick)) {
+        ImGui::PushID(static_cast<int>(i));
+        const bool picked = box.Button(label.c_str());
+        ImGui::PopID();
+        if (picked) {
           // Single click or Enter key - select and close
           selected_path_ = disc.path;
           result_ = DiscSwapResult::kSelected;
@@ -144,17 +122,6 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
           selected_index_ = static_cast<int>(i);
         }
 
-        // Handle gamepad A button on focused item
-        if (ImGui::IsItemFocused() &&
-            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown)) {
-          selected_path_ = disc.path;
-          result_ = DiscSwapResult::kSelected;
-          XELOGI("DiscSwapUI: Selected disc {} from saved paths: {}", i + 1,
-                 xe::strip_pii(xe::path_to_utf8(selected_path_)));
-          ImGui::CloseCurrentPopup();
-          Close();
-        }
-
         // Set initial focus to first item
         if (i == 0) {
           ImGui::SetItemDefaultFocus();
@@ -165,36 +132,19 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
     }
 
     // Buttons
-    float browse_end_x = 0.0f;
     if (allow_browse_) {
-      if (ImGui::Button("Browse...")) {
+      if (box.Button(ui::Translated("Browse").c_str())) {
         result_ = DiscSwapResult::kBrowse;
         ImGui::CloseCurrentPopup();
         Close();
       }
-      browse_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
     }
 
     // With nothing to choose, the dialog is only a message to acknowledge.
     const char* cancel_label =
         discs_.empty() && !allow_browse_ ? "OK" : "Cancel";
 
-    // Push Cancel to the right edge, unless Browse already reaches it
-    const ImGuiStyle& style = ImGui::GetStyle();
-    float content_end_x =
-        ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    float cancel_width =
-        ImGui::CalcTextSize(cancel_label).x + style.FramePadding.x * 2.0f;
-    float cancel_x = content_end_x - cancel_width;
-    if (!allow_browse_) {
-      ImGui::SetCursorPosX(cancel_x);
-    } else if (cancel_x > browse_end_x + style.ItemSpacing.x) {
-      ImGui::SameLine(cancel_x);
-    } else {
-      ImGui::SameLine();
-    }
-
-    if (ImGui::Button(cancel_label)) {
+    if (box.Button(ui::Translated(cancel_label).c_str())) {
       result_ = DiscSwapResult::kCancelled;
       ImGui::CloseCurrentPopup();
       Close();
@@ -204,9 +154,6 @@ void DiscSwapUI::OnDraw(ImGuiIO& io) {
   } else {
     Close();
   }
-
-  ImGui::PopStyleVar(2);
-  ImGui::PopStyleColor(14);
 }
 
 }  // namespace ui

@@ -234,8 +234,11 @@ void MessageBoxDialog::OnDraw(ImGuiIO& io) {
     ImGui::OpenPopup(title_.c_str());
     has_opened_ = true;
   }
+  const xe::ui::GvBoxStyle box;
+  box.Place(680.0f);
   if (ImGui::BeginPopupModal(title_.c_str(), nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
+                             ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoTitleBar)) {
     // Handle keyboard escape or gamepad B/Back to cancel
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ShouldCloseFromGamepad()) {
       chosen_button_ = default_button_;
@@ -243,25 +246,26 @@ void MessageBoxDialog::OnDraw(ImGuiIO& io) {
       Close();
     }
 
+    box.Heading(title_ == "Message Box" ? "" : title_.c_str());
     if (description_.size()) {
-      ImGui::Text("%s", description_.c_str());
+      ImGui::TextWrapped("%s", description_.c_str());
+      ImGui::Spacing();
     }
 
     // Buttons - ImGui handles navigation, A button activates via ImGui
     for (size_t i = 0; i < buttons_.size(); ++i) {
-      if (ImGui::Button(buttons_[i].c_str())) {
+      ImGui::PushID(static_cast<int>(i));
+      if (box.Button(buttons_[i].c_str())) {
         chosen_button_ = static_cast<uint32_t>(i);
         ImGui::CloseCurrentPopup();
         Close();
       }
+      ImGui::PopID();
       // Set default focus on the default button
       if (i == default_button_) {
         ImGui::SetItemDefaultFocus();
       }
-      ImGui::SameLine();
     }
-    ImGui::Spacing();
-    ImGui::Spacing();
     ImGui::EndPopup();
   } else {
     Close();
@@ -307,33 +311,11 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
 #endif
   }
 
-  // Center the window on screen
-  ImVec2 center = ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
-  ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-  // Size constraints leave an auto-resize popup a pixel short of its contents
-  ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 42.0f, 0.0f),
-                           ImGuiCond_Always);
-
-  // Style like Xbox - white background, black text, Xbox green highlights
-  const ImVec4 xbox_green(0.063f, 0.486f, 0.063f, 1.0f);
-  ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.7f, 0.7f, 0.7f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_TitleBg, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_TitleBgActive, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_ButtonActive, xbox_green);
-  ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.95f, 0.95f, 0.95f, 1.0f));
-  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,
-                        ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28, 24));
-  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14, 10));
-  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12, 14));
-
+  const xe::ui::GvBoxStyle box;
+  box.Place(900.0f, 0.3f);  // above the Xbox keyboard
   if (ImGui::BeginPopupModal(title_.c_str(), nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
+                             ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoTitleBar)) {
     // Handle keyboard escape or gamepad B/Back to cancel
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ShouldCloseFromGamepad()) {
       text_ = "";
@@ -342,8 +324,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
       Close();
     }
 
-    // Game Vault: read from a sofa: larger letters, the text box and the buttons as wide as the window.
-    ImGui::SetWindowFontScale(1.45f);
+    box.Heading(title_.c_str());
     if (description_.size()) {
       ImGui::TextWrapped("%s", description_.c_str());
     }
@@ -385,7 +366,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
     const ImVec2 button(
         (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) /
             3.0f,
-        0.0f);
+        58.0f * box.scale());
     if (ImGui::Button(ui::Translated("OK").c_str(), button)) {
       text_ = std::string(text_buffer_.data());
       cancelled_ = false;
@@ -416,9 +397,6 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
   } else {
     Close();
   }
-
-  ImGui::PopStyleVar(4);
-  ImGui::PopStyleColor(10);
 }
 
 static dword_result_t XamShowMessageBoxUi(

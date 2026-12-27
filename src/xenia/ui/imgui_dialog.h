@@ -19,6 +19,33 @@
 namespace xe {
 namespace ui {
 
+// Game Vault: letters of our menus and boxes. ImGuiDrawer already makes text
+// grow with the screen; times the screen once more it was double size on 4K.
+constexpr float kGvTextScale = 1.25f;
+
+// Game Vault: the first button of a box or page is highlighted at once, not
+// only after a direction is pressed (and A works on it).
+void GvShowHighlight();
+
+// Game Vault: the look of the in-game menu for a box: dark blue, round corners,
+// wide buttons, a size to read from the couch. Around Begin and End.
+class GvBoxStyle {
+ public:
+  GvBoxStyle();
+  ~GvBoxStyle();
+  float scale() const { return scale_; }  // 1 at 1080p
+
+  // For ImGui::Begin or BeginPopupModal: in the middle, this wide at 1080p.
+  // |middle|: how far down its middle is (0.5 = the middle of the screen).
+  void Place(float width, float middle = 0.5f) const;
+  // Inside: the title, then the text size for what follows.
+  void Heading(const char* text) const;
+  bool Button(const char* label) const;
+
+ private:
+  float scale_;
+};
+
 class ImGuiDialog {
  public:
   virtual ~ImGuiDialog();

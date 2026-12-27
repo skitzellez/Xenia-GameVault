@@ -194,43 +194,45 @@ void ImGuiDrawer::Initialize() {
   InitializeFonts(title_font_size);
 
   auto& style = ImGui::GetStyle();
+  // Game Vault: the dark blue of its menus instead of green
   style.ScrollbarRounding = 6.0f;
-  style.WindowRounding = 6.0f;
-  style.PopupRounding = 6.0f;
+  style.WindowRounding = 9.0f;
+  style.PopupRounding = 9.0f;
+  style.FrameRounding = 5.0f;
   style.TabRounding = 6.0f;
 
   style.Colors[ImGuiCol_Text] = ImVec4(0.89f, 0.90f, 0.90f, 1.00f);
   style.Colors[ImGuiCol_TextDisabled] = ImVec4(0.60f, 0.60f, 0.60f, 1.00f);
-  style.Colors[ImGuiCol_WindowBg] = ImVec4(0.00f, 0.06f, 0.00f, 1.00f);
+  style.Colors[ImGuiCol_WindowBg] = ImVec4(0.05f, 0.07f, 0.13f, 0.98f);
   style.Colors[ImGuiCol_ChildBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-  style.Colors[ImGuiCol_Border] = ImVec4(0.00f, 0.35f, 0.00f, 1.00f);
+  style.Colors[ImGuiCol_Border] = ImVec4(0.24f, 0.32f, 0.49f, 1.00f);
   style.Colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-  style.Colors[ImGuiCol_FrameBg] = ImVec4(0.80f, 0.80f, 0.80f, 0.30f);
-  style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.90f, 0.80f, 0.80f, 0.40f);
-  style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.90f, 0.65f, 0.65f, 0.45f);
-  style.Colors[ImGuiCol_TitleBg] = ImVec4(0.00f, 0.40f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.00f, 0.33f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.16f, 0.65f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_MenuBarBg] = ImVec4(0.00f, 0.35f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0.00f, 0.40f, 0.11f, 0.59f);
-  style.Colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.00f, 0.68f, 0.00f, 0.68f);
+  style.Colors[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.14f, 0.23f, 1.00f);
+  style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.13f, 0.19f, 0.31f, 1.00f);
+  style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.13f, 0.19f, 0.31f, 1.00f);
+  style.Colors[ImGuiCol_TitleBg] = ImVec4(0.08f, 0.12f, 0.21f, 1.00f);
+  style.Colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.08f, 0.12f, 0.21f, 1.00f);
+  style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.12f, 0.20f, 0.38f, 1.00f);
+  style.Colors[ImGuiCol_MenuBarBg] = ImVec4(0.08f, 0.12f, 0.21f, 1.00f);
+  style.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0.05f, 0.07f, 0.13f, 0.60f);
+  style.Colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.24f, 0.32f, 0.49f, 1.00f);
   style.Colors[ImGuiCol_ScrollbarGrabHovered] =
-      ImVec4(0.00f, 1.00f, 0.15f, 0.62f);
+      ImVec4(0.16f, 0.43f, 0.86f, 1.00f);
   style.Colors[ImGuiCol_ScrollbarGrabActive] =
-      ImVec4(0.00f, 0.91f, 0.09f, 0.40f);
-  style.Colors[ImGuiCol_PopupBg] = ImVec4(0.20f, 0.20f, 0.20f, 0.99f);
-  style.Colors[ImGuiCol_CheckMark] = ImVec4(0.74f, 0.90f, 0.72f, 0.50f);
+      ImVec4(0.24f, 0.55f, 1.00f, 1.00f);
+  style.Colors[ImGuiCol_PopupBg] = ImVec4(0.05f, 0.07f, 0.13f, 0.98f);
+  style.Colors[ImGuiCol_CheckMark] = ImVec4(0.47f, 0.71f, 1.00f, 1.00f);
   style.Colors[ImGuiCol_SliderGrab] = ImVec4(1.00f, 1.00f, 1.00f, 0.30f);
-  style.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.34f, 0.75f, 0.11f, 1.00f);
-  style.Colors[ImGuiCol_Button] = ImVec4(0.15f, 0.56f, 0.11f, 0.60f);
-  style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.19f, 0.72f, 0.09f, 1.00f);
-  style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.19f, 0.60f, 0.09f, 1.00f);
-  style.Colors[ImGuiCol_Header] = ImVec4(0.00f, 0.40f, 0.00f, 0.71f);
-  style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.00f, 0.60f, 0.26f, 0.80f);
-  style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.00f, 0.75f, 0.00f, 0.80f);
-  style.Colors[ImGuiCol_Separator] = ImVec4(0.00f, 0.35f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_SeparatorHovered] = ImVec4(0.36f, 0.89f, 0.38f, 1.00f);
-  style.Colors[ImGuiCol_SeparatorActive] = ImVec4(0.13f, 0.50f, 0.11f, 1.00f);
+  style.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.24f, 0.55f, 1.00f, 1.00f);
+  style.Colors[ImGuiCol_Button] = ImVec4(0.13f, 0.17f, 0.27f, 1.00f);
+  style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.16f, 0.43f, 0.86f, 1.00f);
+  style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.24f, 0.55f, 1.00f, 1.00f);
+  style.Colors[ImGuiCol_Header] = ImVec4(0.13f, 0.20f, 0.35f, 1.00f);
+  style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.16f, 0.43f, 0.86f, 1.00f);
+  style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.55f, 1.00f, 1.00f);
+  style.Colors[ImGuiCol_Separator] = ImVec4(0.24f, 0.32f, 0.49f, 1.00f);
+  style.Colors[ImGuiCol_SeparatorHovered] = ImVec4(0.47f, 0.71f, 1.00f, 1.00f);
+  style.Colors[ImGuiCol_SeparatorActive] = ImVec4(0.47f, 0.71f, 1.00f, 1.00f);
   style.Colors[ImGuiCol_ResizeGrip] = ImVec4(1.00f, 1.00f, 1.00f, 0.30f);
   style.Colors[ImGuiCol_ResizeGripHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.60f);
   style.Colors[ImGuiCol_ResizeGripActive] = ImVec4(1.00f, 1.00f, 1.00f, 0.90f);
@@ -245,7 +247,8 @@ void ImGuiDrawer::Initialize() {
   style.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
   style.Colors[ImGuiCol_PlotHistogramHovered] =
       ImVec4(1.00f, 0.60f, 0.00f, 1.00f);
-  style.Colors[ImGuiCol_TextSelectedBg] = ImVec4(0.00f, 1.00f, 0.00f, 0.21f);
+  style.Colors[ImGuiCol_TextSelectedBg] = ImVec4(0.24f, 0.55f, 1.00f, 0.40f);
+  style.Colors[ImGuiCol_NavCursor] = ImVec4(0.47f, 0.71f, 1.00f, 1.00f);
   style.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.20f, 0.20f, 0.20f, 0.35f);
 
   frame_time_tick_frequency_ = double(Clock::QueryHostTickFrequency());
@@ -526,6 +529,11 @@ void ImGuiDrawer::InitializeFonts(const float font_size) {
 
   ImFontConfig font_config;
   font_config.OversampleH = font_config.OversampleV = 2;
+  if (io.Fonts->Fonts.empty()) {
+    // Game Vault: the text font is drawn up to four times this size on a 4K
+    // screen; twice the detail keeps the letters sharp.
+    font_config.RasterizerDensity = 2.0f;
+  }
   font_config.PixelSnapH = true;
 
   bool is_font_loaded = LoadCustomFont(io, font_config, font_size);
