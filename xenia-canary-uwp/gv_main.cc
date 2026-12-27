@@ -1803,7 +1803,10 @@ class GameMenu final : public ui::ImGuiDialog {
     auto* scheduler = emulator_->kernel_state()
                           ? emulator_->kernel_state()->guest_scheduler()
                           : nullptr;
-    if (scheduler && kernel::GuestScheduler::enabled()) {
+    if (WithOthers()) {
+      // Playing with other people: a paused game stops answering them, and they lose the match.
+      keeps_running_ = true;
+    } else if (scheduler && kernel::GuestScheduler::enabled()) {
       // Only the game's threads are held: with them stopped no new sound or
       // drawing comes, so both go quiet by themselves. (Xenia's own sound
       // pause waits for its worker to notice, which a worker running late,
@@ -1813,7 +1816,7 @@ class GameMenu final : public ui::ImGuiDialog {
     } else {
       emulator_->Pause();
     }
-    XELOGI("Game Vault: in-game menu open, game paused");
+    XELOGI("Game Vault: in-game menu open, game {}", keeps_running_ ? "goes on (others are in the match)" : "paused");
     achievements_ = GvAchievementsList(emulator_);
   }
 
@@ -1821,6 +1824,14 @@ class GameMenu final : public ui::ImGuiDialog {
   void ShowForGame(kernel::xam::GvPage page, std::function<void()> closed) {
     from_game_ = true;
     closed_ = std::move(closed);
+    if (!keeps_running_) {   // as on the console: the game goes on behind it (friends can come into the lobby)
+      keeps_running_ = true;
+      if (scheduler_) {
+        scheduler_->SetPaused(false);
+      } else {
+        emulator_->Resume();
+      }
+    }
     Show(page == kernel::xam::GvPage::kPlayers && OnlineReady() ? Page::kPlayersHere : Page::kOnline);
   }
 
@@ -1853,7 +1864,8 @@ class GameMenu final : public ui::ImGuiDialog {
   }
   ~GameMenu() override {
     OpenTyping(false);
-    if (scheduler_) {
+    if (keeps_running_) {
+    } else if (scheduler_) {
       scheduler_->SetPaused(false);
     } else {
       emulator_->Resume();
@@ -1901,6 +1913,10 @@ class GameMenu final : public ui::ImGuiDialog {
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_AlwaysAutoResize);
+    // ImGui hides the highlight until a direction is pressed, and A does nothing without it.
+    if (frames_ <= page_frame_ + 3) {
+      ImGui::SetNavCursorVisible(true);
+    }
     button_ = ImVec2(-FLT_MIN, 58.0f * scale);
     if (hold_guard_ && frames_ > page_frame_ + 2 && !AcceptKeyDown()) {
       hold_guard_ = false;
@@ -2048,6 +2064,17 @@ class GameMenu final : public ui::ImGuiDialog {
   void CloseThen(std::function<void()> action) {
     after_close_ = std::move(action);
     done_ = true;
+  }
+
+  // In a match over Xbox Live or System Link, and not alone in it.
+  bool WithOthers() const {
+    auto* user = GvPlayerOne();
+    if (!user) return false;
+    for (const auto& session : user->GetOwnedSessions()) {
+      if (!session->IsCreated() || !(session->IsXboxLiveSession() || session->IsSystemlinkSession())) continue;
+      if (session->GetMembersCount() > 1) return true;
+    }
+    return false;
   }
 
   // Game Vault: player 1's profile (signed in), whose gamertag the Gamertag page changes.
@@ -2436,12 +2463,12 @@ class GameMenu final : public ui::ImGuiDialog {
       online_message_.clear();
       Show(Page::kFriends);
     }
-    OnlineMessage();
     if (ImGui::Button(GvT("Remove Friend"), button_)) {
       emulator_->kernel_state()->friends_manager()->RemoveFriend(user->xuid(), xuid);
       friends_read_ = {};
       Show(Page::kFriends);
     }
+    OnlineMessage();
   }
 
   void AddFriend(kernel::xam::UserProfile* user, uint64_t xuid, const std::string& name) {
@@ -3166,6 +3193,7 @@ class GameMenu final : public ui::ImGuiDialog {
   GameMenuActions actions_;
   GameMenu** open_menu_;
   kernel::GuestScheduler* scheduler_ = nullptr;
+  bool keeps_running_ = false;
   Page page_ = Page::kMain;
   int scale_pick_ = 1;
   std::vector<std::filesystem::path> portal_files_;
