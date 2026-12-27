@@ -115,6 +115,7 @@ struct __declspec(uuid("5CA296B2-2C25-4D22-B785-B885C8201E6A")) GvStorageItemHan
 };
 
 namespace xe::ui::d3d12 { extern int gv_start_try; }
+void GvSmallerNextStart();   // surface_uwp.cpp
 
 namespace {
 UWP::AppLaunchState launch_state;
@@ -173,11 +174,22 @@ winrt::fire_and_forget GvStartAgain(std::wstring arguments) {
   if (!lower && arguments[kStartAgain.size()] > L'1') {
     co_await winrt::resume_after(std::chrono::milliseconds(3000 * (arguments[kStartAgain.size()] - L'1')));
   }
-  co_await winrt::resume_foreground(window);
+  // not on the window's thread first: with the graphics lost, that thread is soon stuck in the game's start for good, and
+  // after the wait above the request never ran (a black screen with sound)
   try {
     why = int32_t(co_await CoreApplication::RequestRestartAsync(arguments));
   } catch (const winrt::hresult_error& error) {
     why = error.code().value;
+  }
+  if (why != int32_t(AppRestartFailureReason::RestartPending)) {
+    XELOGW("Game Vault: starting again off the window's thread was refused ({:08X})", uint32_t(why));
+    xe::FlushLog();
+    co_await winrt::resume_foreground(window);
+    try {
+      why = int32_t(co_await CoreApplication::RequestRestartAsync(arguments));
+    } catch (const winrt::hresult_error& error) {
+      why = error.code().value;
+    }
   }
   // only here when it was refused
   if (why != int32_t(AppRestartFailureReason::RestartPending)) NetGame::ForgetSignIns(true);
@@ -210,6 +222,7 @@ bool GvLostAtStart() {
     return true;
   }
   if (gv_starting_again.exchange(true)) return true;
+  GvSmallerNextStart();
   XELOGW("Game Vault: the graphics device was lost before the game began, starting again (try {} of 3)", next);
   if (!NetGame::KeepSignInsForNextStart()) XELOGW("Game Vault: the network sign-in could not be kept");
   xe::FlushLog();

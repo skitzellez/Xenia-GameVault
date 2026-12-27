@@ -29,6 +29,7 @@
 #include "xenia/gpu/xenos_zpd_report.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/ui/presenter.h"
 #if !defined(NDEBUG)
 
 #define XE_ENABLE_GPU_REG_WRITE_LOGGING 1
@@ -349,6 +350,9 @@ void CommandProcessor::SetDesiredSwapPostEffect(
 
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    // Game Vault: the graphics were lost while they were being set up. This message closed Xenia while it was already
+    // starting the game again (4 of 7 such starts in players' logs), so the second try never came.
+    if (ui::gv_lost_at_start_hook && ui::gv_lost_at_start_hook()) return;
     xe::FatalError("Unable to setup command processor internal state");
     return;
   }
