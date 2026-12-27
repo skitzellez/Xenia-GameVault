@@ -72,6 +72,12 @@ void SetMe(uint64_t online_xuid, const std::string& gamertag);
 // Tells a player here that they were added as a friend.
 void TellAdded(uint64_t xuid);
 
+// Invites a player here to this console's match. False if they aren't in this
+// game right now. Invites() are those that came in, for five minutes.
+bool TellInvite(uint64_t xuid);
+std::vector<PlayerHere> Invites();
+void DropInvite(uint64_t xuid);
+
 // An online XUID as 10 letters and digits, "ABCDE-FGHJK", and back. The two
 // bits left over catch most typing mistakes. |text| can be a XUID too.
 std::string FriendCode(uint64_t online_xuid);

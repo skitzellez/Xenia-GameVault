@@ -29,6 +29,16 @@ namespace xe {
 namespace kernel {
 namespace xam {
 
+// Game Vault: the friends screens a game asks for are pages of the in-game menu
+// (gv_main.cc sets this). |closed| runs when the page is gone. False: no menu.
+enum class GvPage { kFriends, kPlayers };
+extern std::function<bool(GvPage page, std::function<void()> closed)>
+    gv_open_page;
+
+// Invites these players (online IDs) to this console's match, and shows who was
+// told and who isn't in this game right now.
+void GvSendInvites(const std::vector<uint64_t>& xuids);
+
 class XamDialog : public xe::ui::ImGuiDialog {
  public:
   void set_close_callback(std::function<void()> close_callback) {

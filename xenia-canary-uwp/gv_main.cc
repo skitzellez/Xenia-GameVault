@@ -70,6 +70,7 @@
 #include "xenia/vfs/file.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/xam_ui.h"
 #include "third_party/imgui/imgui.h"
 #include "third_party/imgui/imgui_internal.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -771,8 +772,8 @@ class GraphicsReadyOverlay final : public ui::ImGuiDialog {
     char line1[64], line2[64];
     const bool ready = built >= total;
     snprintf(line1, sizeof(line1), "%s", GvT(ready ? "Graphics Ready" : "Getting Graphics Ready"));
-    snprintf(line2, sizeof(line2), "%llu / %llu  -  %s",
-             (unsigned long long)built, (unsigned long long)total, GvT("wait in the menu for the smoothest game"));
+    snprintf(line2, sizeof(line2), "%llu / %llu   \xC2\xB7   %s",
+             (unsigned long long)built, (unsigned long long)total, GvT("Wait in the menu for the smoothest game"));
     ImDrawList* list = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     const float big = ImGui::GetFontSize() * 1.6f, sub_size = ImGui::GetFontSize() * 1.15f;
@@ -1816,6 +1817,13 @@ class GameMenu final : public ui::ImGuiDialog {
     achievements_ = GvAchievementsList(emulator_);
   }
 
+  // The game asked for its friends or players screen: straight to our page, and B goes back to the game.
+  void ShowForGame(kernel::xam::GvPage page, std::function<void()> closed) {
+    from_game_ = true;
+    closed_ = std::move(closed);
+    Show(page == kernel::xam::GvPage::kPlayers && OnlineReady() ? Page::kPlayersHere : Page::kOnline);
+  }
+
   // Straight to the Achievements page (test hook gv_ach_test.txt "menu").
   void ShowAchievements() {
     list_page_ = 0;
@@ -1855,6 +1863,9 @@ class GameMenu final : public ui::ImGuiDialog {
     }
     *open_menu_ = nullptr;
     XELOGI("Game Vault: in-game menu closed");
+    if (closed_) {
+      closed_();
+    }
     if (after_close_) {
       after_close_();
     }
@@ -1884,6 +1895,7 @@ class GameMenu final : public ui::ImGuiDialog {
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(40, 110, 220, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(60, 140, 255, 255));
     ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(120, 180, 255, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(60, 82, 126, 255));
     ImGui::Begin("##gamevault_menu", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -1970,13 +1982,13 @@ class GameMenu final : public ui::ImGuiDialog {
         break;
     }
     ImGui::End();
-    ImGui::PopStyleColor(5);
+    ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(4);
     // B: back a page, or resume (the View button that opened the menu is
     // still down for a moment, so the first frames don't count)
     if (!done_ && frames_ > 10 &&
         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
-      if (page_ == Page::kMain) {
+      if (page_ == Page::kMain || (from_game_ && page_ == Page::kOnline)) {
         done_ = true;
       } else if (page_ == Page::kStateReplace) {
         Show(Page::kStates);
@@ -2193,6 +2205,17 @@ class GameMenu final : public ui::ImGuiDialog {
         ImGui::SetWindowFontScale(1.2f * scale);
         ImGui::Spacing();
       }
+      const auto invites = kernel::live_relay::Invites();
+      for (size_t i = 0; i < std::min(invites.size(), size_t(3)); ++i) {
+        ImGui::PushStyleColor(ImGuiCol_Button, kJoinGreen);
+        const std::string label = fmt::format(fmt::runtime(GvT("Join {}")), invites[i].gamertag);
+        const bool join = ImGui::Button(fmt::format("{}###gv_invite{:016X}", label, invites[i].xuid).c_str(), button_);
+        ImGui::PopStyleColor();
+        if (join) {
+          JoinGame(user, invites[i].xuid);
+          return;
+        }
+      }
       int online = 0;
       for (const auto& f : friends_) {
         online += kernel::xam::ui::GetFriendStatus(f.state.get()).online ? 1 : 0;
@@ -2226,8 +2249,12 @@ class GameMenu final : public ui::ImGuiDialog {
       Show(Page::kOnlineApply);
       return;
     }
-    if (ImGui::Button(GvT("Back"), button_)) {
-      Show(Page::kMain);
+    if (ImGui::Button(GvT(from_game_ ? "Resume" : "Back"), button_)) {
+      if (from_game_) {
+        done_ = true;
+      } else {
+        Show(Page::kMain);
+      }
     }
     OnlineMessage();
   }
@@ -2298,6 +2325,7 @@ class GameMenu final : public ui::ImGuiDialog {
   static std::string FriendName(const kernel::X_ONLINE_FRIEND& f) {
     return kernel::live_relay::FriendName(f.xuid.get());
   }
+  static constexpr ImU32 kJoinGreen = IM_COL32(28, 104, 58, 255);
   bool CanJoin(const kernel::X_ONLINE_FRIEND& f) const {
     return f.session_id.as_uint64() && f.title_id.get() == emulator_->kernel_state()->title_id();
   }
@@ -2329,14 +2357,14 @@ class GameMenu final : public ui::ImGuiDialog {
       const bool on = kernel::xam::ui::GetFriendStatus(f.state.get()).online;
       const bool same = f.title_id.get() == emulator_->kernel_state()->title_id();
       const char* what = CanJoin(f) ? "You can join" : on && same ? "Playing this game" : on ? "Online" : "Offline";
-      ImGui::PushStyleColor(ImGuiCol_Text, CanJoin(f) ? IM_COL32(130, 225, 140, 255)
-                                           : on       ? IM_COL32(255, 255, 255, 255)
-                                                      : IM_COL32(205, 212, 226, 255));
+      ImGui::PushStyleColor(ImGuiCol_Button, CanJoin(f) ? kJoinGreen : ImGui::GetColorU32(ImGuiCol_Button));
+      ImGui::PushStyleColor(ImGuiCol_Text, on ? IM_COL32(255, 255, 255, 255) : IM_COL32(205, 212, 226, 255));
       const bool pick = ImGui::Button(
           fmt::format("{}   \xC2\xB7   {}###gv_friend{:016X}", FriendName(f), GvT(what), f.xuid.get()).c_str(), button_);
-      ImGui::PopStyleColor();
+      ImGui::PopStyleColor(2);
       if (pick) {
         friend_ = f;
+        online_message_.clear();
         Show(Page::kFriend);
       }
     }
@@ -2347,6 +2375,26 @@ class GameMenu final : public ui::ImGuiDialog {
       ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int((friends_.size() + kPerPage - 1) / kPerPage));
       Hint("LB / RB: page.  B: back.", scale);
     }
+  }
+
+  // The game takes it from here, as with an invite taken on the console.
+  void JoinGame(kernel::xam::UserProfile* user, uint64_t xuid) {
+    kernel::live_relay::DropInvite(xuid);
+    const uint64_t me = user->xuid();
+    CloseThen([this, me, xuid]() {   // the game takes it from here, as with an invite on the console
+      auto* ks = emulator_->kernel_state();
+      auto* profile = ks->xam_state()->GetUserProfile(me);
+      if (!profile) return;
+      kernel::X_INVITE_INFO invite = {};
+      invite.xuid_invitee = profile->GetOnlineXUID();
+      invite.xuid_inviter = xuid;
+      invite.title_id = ks->title_id();
+      invite.from_game_invite = true;
+      profile->SetSelfInvite(invite);
+      ks->BroadcastNotification(kXNotificationLiveInviteAccepted,
+                                ks->xam_state()->GetUserIndexAssignedToProfileFromXUID(me));
+      XELOGI("Game Vault: joining a friend's game from the menu");
+    });
   }
 
   void DrawFriend(float scale) {
@@ -2363,21 +2411,7 @@ class GameMenu final : public ui::ImGuiDialog {
     Title(FriendName(friend_).c_str(), scale);
     if (CanJoin(friend_)) {
       if (ImGui::Button(GvT("Join Game"), button_)) {
-        const uint64_t me = user->xuid();
-        CloseThen([this, me, xuid]() {   // the game takes it from here, as with an invite on the console
-          auto* ks = emulator_->kernel_state();
-          auto* profile = ks->xam_state()->GetUserProfile(me);
-          if (!profile) return;
-          kernel::X_INVITE_INFO invite = {};
-          invite.xuid_invitee = profile->GetOnlineXUID();
-          invite.xuid_inviter = xuid;
-          invite.title_id = ks->title_id();
-          invite.from_game_invite = true;
-          profile->SetSelfInvite(invite);
-          ks->BroadcastNotification(kXNotificationLiveInviteAccepted,
-                                    ks->xam_state()->GetUserIndexAssignedToProfileFromXUID(me));
-          XELOGI("Game Vault: joining a friend's game from the menu");
-        });
+        JoinGame(user, xuid);
       }
     } else {
       ImGui::SetWindowFontScale(1.0f * scale);
@@ -2385,9 +2419,24 @@ class GameMenu final : public ui::ImGuiDialog {
       ImGui::SetWindowFontScale(1.2f * scale);
       ImGui::Spacing();
     }
+    const auto here = OthersHere(user);
+    if (std::any_of(here.begin(), here.end(), [xuid](const auto& p) { return p.xuid == xuid; }) &&
+        ImGui::Button(GvT("Invite to My Game"), button_)) {
+      online_good_ = false;
+      if (!user->FindValidInviteSession()) {
+        online_message_ = GvT("Host a match in the game first");
+      } else if (kernel::live_relay::TellInvite(xuid)) {
+        online_good_ = true;
+        online_message_ = GvT("Invite Sent");
+      } else {
+        online_message_ = GvT("Not in This Game Right Now");
+      }
+    }
     if (ImGui::Button(GvT("Back"), button_)) {
+      online_message_.clear();
       Show(Page::kFriends);
     }
+    OnlineMessage();
     if (ImGui::Button(GvT("Remove Friend"), button_)) {
       emulator_->kernel_state()->friends_manager()->RemoveFriend(user->xuid(), xuid);
       friends_read_ = {};
@@ -3141,6 +3190,8 @@ class GameMenu final : public ui::ImGuiDialog {
   ImVec2 button_;
   bool done_ = false;
   std::function<void()> after_close_;
+  bool from_game_ = false;   // opened by the game's own Friends button
+  std::function<void()> closed_;
 };
 
 class GameVaultXeniaApp final : public ui::WindowedApp {
@@ -3779,7 +3830,7 @@ void GameVaultXeniaApp::EmulatorThread() {
     // Menu + LB + RB held 2 s: back to Game Vault, as the in-game menu's Back to Game Vault
     UWP::SetHostLeaveAction([this]() { UWP::ReturnToFrontend(imgui_drawer_.get()); });
     // View + Menu held: the in-game menu (Game Vault when no game runs).
-    UWP::SetHostGuideAction([this]() {
+    auto open_menu = [this]() {
       if (game_menu_) {
         return;
       }
@@ -3851,7 +3902,22 @@ void GameVaultXeniaApp::EmulatorThread() {
       };
       new GameMenu(imgui_drawer_.get(), emulator_.get(), std::move(actions),
                    &game_menu_);
-    });
+    };
+    UWP::SetHostGuideAction(open_menu);
+    kernel::xam::gv_open_page = [this, open_menu](kernel::xam::GvPage page, std::function<void()> closed) {
+      return app_context().CallInUIThread([this, open_menu, page, closed]() {
+        if (game_menu_ || !emulator_->is_title_open() || switching_) {
+          closed();
+          return;
+        }
+        open_menu();
+        if (game_menu_) {
+          game_menu_->ShowForGame(page, closed);
+        } else {
+          closed();
+        }
+      });
+    };
   });
   // Title updates and DLC Game Vault found on the USB drive: after the presenter is up, so the progress shows
   // instead of a black screen

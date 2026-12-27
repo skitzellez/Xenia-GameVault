@@ -68,7 +68,7 @@ Can't save right now	Não dá para salvar agora	No se puede guardar ahora	Imposs
 The saved state is damaged. Closing the game...	O estado salvo está danificado. Fechando o jogo...	El estado guardado está dañado. Cerrando el juego...	L'état sauvegardé est endommagé. Fermeture du jeu...	Der gespeicherte Zustand ist beschädigt. Spiel wird beendet...	Lo stato salvato è danneggiato. Chiusura del gioco...
 Getting Graphics Ready	Preparando os Gráficos	Preparando los Gráficos	Préparation des Graphismes	Grafik Wird Vorbereitet	Preparazione della Grafica
 Graphics Ready	Gráficos Prontos	Gráficos Listos	Graphismes Prêts	Grafik Bereit	Grafica Pronta
-wait in the menu for the smoothest game	espere no menu para o jogo rodar mais liso	espera en el menú para que el juego vaya más fluido	attendez dans le menu pour un jeu plus fluide	warte im Menü, damit das Spiel flüssiger läuft	aspetta nel menu per un gioco più fluido
+Wait in the menu for the smoothest game	Espere no menu para o jogo rodar mais liso	Espera en el menú para que el juego vaya más fluido	Attendez dans le menu pour un jeu plus fluide	Warte im Menü, damit das Spiel flüssiger läuft	Aspetta nel menu per un gioco più fluido
 Installing Xbox 360 updates and DLC: {} of {}	Instalando atualizações e DLC do Xbox 360: {} de {}	Instalando actualizaciones y DLC de Xbox 360: {} de {}	Installation des mises à jour et DLC Xbox 360 : {} sur {}	Xbox 360-Updates und DLC werden installiert: {} von {}	Installazione di aggiornamenti e DLC Xbox 360: {} di {}
 Only this once. The game starts when they are in: please don't close it.	Só desta vez. O jogo começa quando terminar: não feche, por favor.	Solo esta vez. El juego empieza cuando terminen: no lo cierres, por favor.	Seulement cette fois. Le jeu démarre ensuite : ne le fermez pas, s'il vous plaît.	Nur dieses eine Mal. Das Spiel startet danach: bitte nicht schließen.	Solo questa volta. Il gioco parte quando hanno finito: non chiuderlo, per favore.
 Moving Xbox 360 updates and DLC to your games drive	Movendo atualizações e DLC do Xbox 360 para o seu disco de jogos	Moviendo actualizaciones y DLC de Xbox 360 a tu disco de juegos	Déplacement des mises à jour et DLC Xbox 360 vers votre disque de jeux	Xbox 360-Updates und DLC werden auf dein Spielelaufwerk verschoben	Spostamento di aggiornamenti e DLC Xbox 360 sul tuo disco dei giochi
@@ -162,3 +162,12 @@ Players in This Game  ({})	Jogadores Neste Jogo  ({})	Jugadores en Este Juego  (
 Achievements  ({} of {})	Conquistas  ({} de {})	Logros  ({} de {})	Succès  ({} sur {})	Erfolge  ({} von {})	Obiettivi  ({} di {})
 Keyboard	Teclado	Teclado	Clavier	Tastatur	Tastiera
 Cancel	Cancelar	Cancelar	Annuler	Abbrechen	Annulla
+{} invites you to play	{} convidou você para jogar	{} te invita a jugar	{} vous invite à jouer	{} lädt dich zum Spielen ein	{} ti invita a giocare
+Hold View + Menu, then pick Friends & Online	Segure View + Menu e escolha Amigos e Online	Mantén View + Menu y elige Amigos y En Línea	Maintenez View + Menu, puis Amis et En Ligne	Halte View + Menu, dann Freunde & Online	Tieni premuto View + Menu, poi Amici e Online
+Invite Sent	Convite Enviado	Invitación Enviada	Invitation Envoyée	Einladung Gesendet	Invito Inviato
+Not in This Game Right Now	Não Está Neste Jogo Agora	No Está en Este Juego Ahora	Pas dans Ce Jeu en Ce Moment	Gerade Nicht in Diesem Spiel	Non È in Questo Gioco Ora
+Invite to My Game	Convidar para o Meu Jogo	Invitar a Mi Partida	Inviter dans Ma Partie	In Mein Spiel Einladen	Invita alla Mia Partita
+Host a match in the game first	Abra uma partida no jogo primeiro	Primero abre una partida en el juego	Ouvrez d'abord une partie dans le jeu	Erstelle zuerst ein Match im Spiel	Prima ospita una partita nel gioco
+Join {}	Entrar no jogo de {}	Unirse a {}	Rejoindre {}	{} beitreten	Unisciti a {}
+Could Not Join	Não Foi Possível Entrar	No se Pudo Entrar	Impossible de Rejoindre	Beitritt Nicht Möglich	Impossibile Unirsi
+Their match is not open right now	A partida não está aberta agora	Su partida no está abierta ahora	Sa partie n'est pas ouverte en ce moment	Das Match ist gerade nicht offen	La partita non è aperta in questo momento

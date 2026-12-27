@@ -2571,6 +2571,134 @@ dword_result_t XamShowGamerCardUIForXUID_entry(dword_t user_index,
 }
 DECLARE_XAM_EXPORT1(XamShowGamerCardUIForXUID, kUserProfiles, kStub);
 
+std::function<bool(GvPage, std::function<void()>)> gv_open_page;
+
+// The game is told that a system screen is up, and 0.2 s after it closed that
+// it is gone, as with Xenia's own boxes.
+static bool GvOpenPage(GvPage page) {
+  if (!gv_open_page) {
+    return false;
+  }
+  kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
+  kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
+  auto closed = []() {
+    kernel_state()->xam_state()->is_xam_dialog_present_.store(false);
+    std::thread([]() {
+      xe::threading::Sleep(kUIDelayMillis);
+      kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
+    }).detach();
+  };
+  if (!gv_open_page(page, closed)) {
+    closed();
+  }
+  return true;
+}
+
+// A system screen that is over at once: some games wait for it.
+static void GvScreenDone() {
+  kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
+  std::thread([]() {
+    xe::threading::Sleep(kUIDelayMillis);
+    kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
+  }).detach();
+}
+
+void GvSendInvites(const std::vector<uint64_t>& xuids) {
+  std::string sent, away;
+  for (const uint64_t xuid : xuids) {
+    std::string& names = live_relay::TellInvite(xuid) ? sent : away;
+    names += (names.empty() ? "" : ", ") + live_relay::FriendName(xuid);
+  }
+  XELOGI("Game Vault: the game invites {} player(s), {}", xuids.size(),
+         away.empty() ? "all told" : sent.empty() ? "none in this game" : "some in this game");
+  auto* drawer = kernel_state()->emulator()->imgui_drawer();
+  if (!sent.empty()) {
+    ui::ShowFriendNotification(drawer, "Invite Sent", sent);
+  }
+  if (!away.empty()) {
+    ui::ShowFriendNotification(drawer, "Not in This Game Right Now", away);
+  }
+}
+
+dword_result_t XamShowGameInviteUI_entry(dword_t user_index, lpqword_t xuids,
+                                         dword_t count, lpvoid_t reserved) {
+  auto* user = user_index < XUserMaxUserCount
+                   ? kernel_state()->xam_state()->GetUserProfile(user_index)
+                   : nullptr;
+  if (!user) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  if (kernel_state()->xam_state()->IsUIActive()) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  std::vector<uint64_t> to;
+  if (xuids && count && count <= X_ONLINE_MAX_FRIENDS) {
+    const auto* list =
+        kernel_memory()->TranslateVirtual<const xe::be<uint64_t>*>(
+            xuids.guest_address());
+    for (uint32_t i = 0; i < count; ++i) {
+      if (const uint64_t xuid = list[i]; IsOnlineXUID(xuid)) {
+        to.push_back(xuid);
+      }
+    }
+  }
+  if (to.empty()) {
+    return GvOpenPage(GvPage::kFriends) ? X_ERROR_SUCCESS
+                                        : X_ERROR_FUNCTION_FAILED;
+  }
+  GvSendInvites(to);
+  GvScreenDone();
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamShowGameInviteUI, kUserProfiles, kImplemented);
+
+dword_result_t XamShowFriendRequestUI_entry(dword_t user_index,
+                                            qword_t xuid_player) {
+  const uint64_t xuid = xuid_player;
+  auto* user = user_index < XUserMaxUserCount
+                   ? kernel_state()->xam_state()->GetUserProfile(user_index)
+                   : nullptr;
+  if (!user || !IsOnlineXUID(xuid) || xuid == user->GetOnlineXUID()) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  auto* friends = kernel_state()->friends_manager();
+  auto* drawer = kernel_state()->emulator()->imgui_drawer();
+  const std::string name = live_relay::FriendName(xuid);
+  if (friends->IsFriend(user->xuid(), xuid)) {
+    ui::ShowFriendNotification(drawer, "Already on your friends list", name);
+  } else if (friends->AddFriend(user->xuid(), xuid)) {
+    live_relay::SawName(xuid, name, true);
+    live_relay::TellAdded(xuid);
+    ui::ShowFriendNotification(drawer, "New Friend", name);
+    XELOGI("Game Vault: friend added from the game");
+  } else {
+    ui::ShowFriendNotification(
+        drawer, "Could not add them. Your list may be full", name);
+  }
+  GvScreenDone();
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamShowFriendRequestUI, kUserProfiles, kImplemented);
+
+dword_result_t XamShowPlayersUI_entry(dword_t user_index) {
+  if (kernel_state()->xam_state()->IsUIActive()) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  return GvOpenPage(GvPage::kPlayers) ? X_ERROR_SUCCESS
+                                      : X_ERROR_FUNCTION_FAILED;
+}
+DECLARE_XAM_EXPORT1(XamShowPlayersUI, kUserProfiles, kImplemented);
+
+// Invites are on the Friends & Online page.
+dword_result_t XamShowMessagesUI_entry(dword_t user_index) {
+  if (kernel_state()->xam_state()->IsUIActive()) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  return GvOpenPage(GvPage::kFriends) ? X_ERROR_SUCCESS
+                                      : X_ERROR_FUNCTION_FAILED;
+}
+DECLARE_XAM_EXPORT1(XamShowMessagesUI, kUserProfiles, kImplemented);
+
 dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
   if (user_index >= XUserMaxUserCount && user_index != XUserIndexAny) {
     return X_ERROR_FUNCTION_FAILED;
@@ -2600,6 +2728,10 @@ dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
 
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
+
+  if (GvOpenPage(GvPage::kFriends)) {
+    return X_ERROR_SUCCESS;
+  }
 
   // Game Vault: the game read every press made in this box too (Halo 3's menus moved behind it).
   kernel_state()->xam_state()->is_xam_dialog_present_.store(true);

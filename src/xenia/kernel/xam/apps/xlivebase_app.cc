@@ -11,6 +11,7 @@
 #include <span>
 
 #include "xenia/kernel/xam/apps/xlivebase_app.h"
+#include "xenia/kernel/xam/xam_ui.h"
 
 #include <regex>
 
@@ -952,9 +953,7 @@ X_HRESULT XLiveBaseApp::XInviteSend(uint32_t buffer_ptr) {
     return deserialize_result;
   }
 
-  xe::kernel::xam::ui::ShowFriendNotification(
-      kernel_state_->emulator()->imgui_drawer(), "Invites aren't supported!",
-      xe::to_utf8(unmarshaller.DisplayString()));
+  GvSendInvites(unmarshaller.Invitees());
 
   return X_E_SUCCESS;
 }
@@ -1007,14 +1006,22 @@ X_HRESULT XLiveBaseApp::XInviteGetAcceptedInfo(uint32_t buffer_ptr,
     session_id = presence->PlayersPresence().front().SessionID();
   }
 
-  if (!session_id) {
+  // Game Vault: the player pressed Join and saw nothing at all.
+  auto closed = []() {
+    ui::ShowFriendNotification(
+        kernel_state()->emulator()->imgui_drawer(), "Could Not Join",
+        ui::Translated("Their match is not open right now"));
     return X_ONLINE_E_SESSION_NOT_FOUND;
+  };
+
+  if (!session_id) {
+    return closed();
   }
 
   const auto session = kernel_state_->GetXboxLiveAPI()->XSessionGet(session_id);
 
   if (!session.SessionID_UInt()) {
-    return X_ONLINE_E_SESSION_NOT_FOUND;
+    return closed();
   }
 
   std::set<uint64_t> local_members = {};

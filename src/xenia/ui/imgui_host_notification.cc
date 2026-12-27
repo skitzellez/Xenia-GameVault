@@ -49,41 +49,53 @@ void HostNotificationWindow::OnDraw(ImGuiIO& io) {
     return;
   }
 
-  const std::string_view longest_notification_text_line =
-      GetTitle().size() > GetDescription().size() ? GetTitle()
-                                                  : GetDescription();
-
+  // Game Vault: drawn like the in-game menu (dark blue, round corners, a clear
+  // title), large enough to read from the couch.
   const ImVec2 screen_size = io.DisplaySize;
   const float window_scale =
       std::fminf(screen_size.x / default_drawing_resolution.x,
                  screen_size.y / default_drawing_resolution.y);
-  const float font_size = io.Fonts->Fonts[0]->FontSize;
-  const ImVec2 text_size = io.Fonts->Fonts[0]->CalcTextSizeA(
-      font_size * window_scale, FLT_MAX, -1.0f,
-      longest_notification_text_line.data());
+  ImFont* font = io.Fonts->Fonts[0];
+  const std::string title(GetTitle());
+  const std::string text(GetDescription());
+  const float title_px = font->FontSize * 1.5f * window_scale;
+  const float text_px = font->FontSize * 1.2f * window_scale;
+  const ImVec2 title_size =
+      font->CalcTextSizeA(title_px, FLT_MAX, -1.0f, title.c_str());
+  const ImVec2 text_size =
+      text.empty() ? ImVec2(0.0f, 0.0f)
+                   : font->CalcTextSizeA(text_px, FLT_MAX, -1.0f, text.c_str());
+  const ImVec2 pad(22.0f * window_scale, 15.0f * window_scale);
+  const float gap = text.empty() ? 0.0f : 6.0f * window_scale;
+  const ImVec2 size(std::fmaxf(title_size.x, text_size.x) + pad.x * 2.0f,
+                    title_size.y + gap + text_size.y + pad.y * 2.0f);
 
-  const ImVec2 notification_size =
-      CalculateNotificationSize(text_size, window_scale);
-
-  const ImVec2 notification_position = CalculateNotificationScreenPosition(
-      screen_size, notification_size, GetPositionId());
-
-  if (std::isnan(notification_position.x) ||
-      std::isnan(notification_position.y)) {
+  ImVec2 position =
+      CalculateNotificationScreenPosition(screen_size, size, GetPositionId());
+  if (std::isnan(position.x) || std::isnan(position.y)) {
     return;
   }
+  // Long names stay on the screen.
+  const float edge = 24.0f * window_scale;
+  position.x = std::fmaxf(
+      edge, std::fminf(position.x, screen_size.x - size.x - edge));
+  position.y = std::fmaxf(
+      edge, std::fminf(position.y, screen_size.y - size.y - edge));
 
-  ImGui::SetNextWindowPos(notification_position);
-
-  ImGui::Begin("Notification Window", NULL, NOTIFY_TOAST_FLAGS);
-  {
-    ImGui::SetWindowFontScale(window_scale);
-
-    ImGui::Text("%s", GetTitle().data());
-    ImGui::Separator();
-    ImGui::Text("%s", GetDescription().data());
+  ImDrawList* list = ImGui::GetForegroundDrawList();
+  const ImVec2 end(position.x + size.x, position.y + size.y);
+  const float round = 12.0f * window_scale;
+  list->AddRectFilled(position, end, IM_COL32(12, 18, 32, 245), round);
+  list->AddRect(position, end, IM_COL32(60, 82, 126, 255), round, 0,
+                std::fmaxf(1.0f, 1.5f * window_scale));
+  list->AddText(font, title_px, ImVec2(position.x + pad.x, position.y + pad.y),
+                IM_COL32(255, 255, 255, 255), title.c_str());
+  if (!text.empty()) {
+    list->AddText(font, text_px,
+                  ImVec2(position.x + pad.x,
+                         position.y + pad.y + title_size.y + gap),
+                  IM_COL32(178, 192, 220, 255), text.c_str());
   }
-  ImGui::End();
 }
 
 }  // namespace ui

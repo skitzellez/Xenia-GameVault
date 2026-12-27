@@ -68,7 +68,9 @@ constexpr uint8_t kData = 3;
 constexpr uint8_t kHere = 4;
 constexpr uint8_t kHereToo = 5;
 constexpr uint8_t kAdded = 6;
+constexpr uint8_t kInvite = 7;  // Come and join my match.
 constexpr uint64_t kHereMs = 10000;
+constexpr uint64_t kInviteMs = 5 * 60 * 1000;
 constexpr size_t kGamertag = 15;
 constexpr Mac kEverybody = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 // What the relay passes on.
@@ -95,6 +97,7 @@ struct Player {
   std::string gamertag;
   uint64_t here_at = 0;
   bool added_me = false;
+  uint64_t invite_at = 0;  // When they last invited this console.
 };
 
 // A local socket that hands the datagrams of one player's port to the game.
@@ -150,6 +153,42 @@ class Relay {
     for (const auto& [mac, player] : players_) {
       if (player.xuid == xuid) {
         SayHere(mac, kAdded);
+      }
+    }
+  }
+
+  bool TellInvite(uint64_t xuid) {
+    std::lock_guard lock(mutex_);
+    const uint64_t now = Now();
+    bool told = false;
+    for (const auto& [mac, player] : players_) {
+      if (xuid && player.xuid == xuid &&
+          now - player.here_at < 3 * kHereMs + 2000) {
+        SayHere(mac, kInvite);
+        told = true;
+      }
+    }
+    return told;
+  }
+
+  std::vector<PlayerHere> Invites() {
+    std::lock_guard lock(mutex_);
+    std::vector<PlayerHere> list;
+    const uint64_t now = Now();
+    for (const auto& [mac, player] : players_) {
+      if (player.invite_at && now - player.invite_at < kInviteMs &&
+          now - player.here_at < 3 * kHereMs + 2000) {
+        list.push_back({player.xuid, player.gamertag});
+      }
+    }
+    return list;
+  }
+
+  void DropInvite(uint64_t xuid) {
+    std::lock_guard lock(mutex_);
+    for (auto& [mac, player] : players_) {
+      if (player.xuid == xuid) {
+        player.invite_at = 0;
       }
     }
   }
@@ -337,7 +376,7 @@ class Relay {
     if (!IsOnlineXUID(xuid) || !xam::ProfileManager::IsGamertagValid(gamertag)) {
       return;
     }
-    bool added = false;
+    bool added = false, invited = false;
     {
       std::lock_guard lock(mutex_);
       Player* player = Add(mac, 0);
@@ -354,6 +393,13 @@ class Relay {
       if (kind == kAdded && !player->added_me) {
         player->added_me = added = true;
       }
+      if (kind == kInvite) {
+        // One notice a minute per player, however often they press.
+        invited = !player->invite_at || Now() - player->invite_at > 60000;
+        if (invited) {
+          player->invite_at = Now();
+        }
+      }
     }
     if (added) {
       xe::kernel::xam::ui::ShowFriendNotification(
@@ -361,6 +407,16 @@ class Relay {
           fmt::format(fmt::runtime(xe::kernel::xam::ui::Translated(
                           "{} added you as a friend")),
                       gamertag));
+    }
+    if (invited) {
+      XELOGI("Live relay: an invite came in");
+      xe::kernel::xam::ui::ShowFriendNotification(
+          xe::kernel::kernel_state()->emulator()->imgui_drawer(),
+          fmt::format(fmt::runtime(xe::kernel::xam::ui::Translated(
+                          "{} invites you to play")),
+                      gamertag),
+          xe::kernel::xam::ui::Translated(
+              "Hold View + Menu, then pick Friends & Online"));
     }
   }
 
@@ -398,7 +454,8 @@ class Relay {
     const uint8_t* body = frame.data() + kHeader;
     const size_t size = frame.size() - kHeader;
 
-    if (kind == kHere || kind == kHereToo || kind == kAdded) {
+    if (kind == kHere || kind == kHereToo || kind == kAdded ||
+        kind == kInvite) {
       HandleHere(mac, kind, body, size);
       return;
     }
@@ -625,6 +682,22 @@ void SetMe(uint64_t online_xuid, const std::string& gamertag) {
 void TellAdded(uint64_t xuid) {
   if (Relay* r = relay.load(std::memory_order_acquire)) {
     r->TellAdded(xuid);
+  }
+}
+
+bool TellInvite(uint64_t xuid) {
+  Relay* r = relay.load(std::memory_order_acquire);
+  return r && r->TellInvite(xuid);
+}
+
+std::vector<PlayerHere> Invites() {
+  Relay* r = relay.load(std::memory_order_acquire);
+  return r ? r->Invites() : std::vector<PlayerHere>();
+}
+
+void DropInvite(uint64_t xuid) {
+  if (Relay* r = relay.load(std::memory_order_acquire)) {
+    r->DropInvite(xuid);
   }
 }
 
