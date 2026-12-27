@@ -3367,6 +3367,7 @@ bool GameVaultXeniaApp::OnInitialize() {
     XELOGI("Game Vault: menu language {}", lang.empty() ? "en (Game Vault has not set one)" : lang);
   }
   // The unlock popup says where to see them all (the in-game menu, View + Menu)
+  kernel::xam::ui::gv_translate = [](const char* english) { return GvT(english); };
   kernel::xam::gv_achievement_popup_title = GvT("Achievement unlocked  -  View + Menu: see all");
 
   std::filesystem::path content_root = cvars::content_root;

@@ -1506,24 +1506,10 @@ void XSession::NotifySessionCreationWarning(uint32_t user_index) const {
             ->GetUserIndexAssignedToProfile(user_profile->xuid());
 
     if (user_slot > 0) {
-      const auto profile =
-          kernel_state()->xam_state()->profile_manager()->GetProfile(
-              uint8_t(0));
-
-      std::string warning_msg =
-          "Currently only profile slot 1 is allowed to host Xbox Live "
-          "sessions!";
-
-      if (profile) {
-        warning_msg = fmt::format(
-            "Currently only profile slot 1 (signed in as {}) is allowed to "
-            "host Xbox Live sessions!",
-            profile->name());
-      }
-
       xe::kernel::xam::ui::ShowFriendNotification(
-          kernel_state()->emulator()->imgui_drawer(),
-          "Session Creation Warning!", warning_msg);
+          kernel_state()->emulator()->imgui_drawer(), "Hosting Online",
+          xe::kernel::xam::ui::Translated(
+              "Only player 1 can host an online game"));
     }
   }
 }

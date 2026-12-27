@@ -51,6 +51,11 @@ std::string FriendsCountString(uint64_t xuid);
 
 bool PasteXUID(char* buffer, size_t buffer_size, const char* text);
 
+// Game Vault: set by the app, gives a text in the player's language.
+extern const char* (*gv_translate)(const char* english);
+std::string Translated(const char* english);
+
+// May be called from any thread. The title is translated.
 void ShowFriendNotification(xe::ui::ImGuiDrawer* imgui_drawer,
                             std::string title, std::string description);
 

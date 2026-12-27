@@ -73,10 +73,16 @@ bool PasteXUID(char* buffer, size_t buffer_size, const char* text) {
   return true;
 }
 
+const char* (*gv_translate)(const char* english) = nullptr;
+
+std::string Translated(const char* english) {
+  return gv_translate ? gv_translate(english) : english;
+}
+
 void ShowFriendNotification(xe::ui::ImGuiDrawer* imgui_drawer,
                             std::string title, std::string description) {
   kernel_state()->emulator()->display_window()->app_context().CallInUIThread(
-      [imgui_drawer, title = std::move(title),
+      [imgui_drawer, title = Translated(title.c_str()),
        description = std::move(description)]() {
         new xe::ui::HostNotificationWindow(imgui_drawer, title, description, 0);
       });

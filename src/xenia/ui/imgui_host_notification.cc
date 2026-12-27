@@ -25,6 +25,7 @@ ImGuiHostNotification::ImGuiHostNotification(ui::ImGuiDrawer* imgui_drawer,
     : ImGuiNotification(imgui_drawer, NotificationType::Host, title,
                         description, user_index, position_id) {
   SetCreationTime(Clock::QueryHostUptimeMillis() + notification_initial_delay);
+  SetTimeToClose(7000);  // Game Vault: long enough to read from the couch
   imgui_drawer->AddNotification(this);
 }
 

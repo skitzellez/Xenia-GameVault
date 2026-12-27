@@ -358,7 +358,9 @@ class Relay {
     if (added) {
       xe::kernel::xam::ui::ShowFriendNotification(
           xe::kernel::kernel_state()->emulator()->imgui_drawer(), "New Friend",
-          fmt::format("{} added you as a friend", gamertag));
+          fmt::format(fmt::runtime(xe::kernel::xam::ui::Translated(
+                          "{} added you as a friend")),
+                      gamertag));
     }
   }
 
