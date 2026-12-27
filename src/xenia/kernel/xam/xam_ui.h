@@ -127,7 +127,8 @@ class KeyboardInputDialog : public XamGamepadDialog {
       }
     }
     text_ = default_text;
-    text_buffer_.resize(max_length);
+    // Game Vault: the game's limit counts letters; one letter takes up to 3 bytes here.
+    text_buffer_.resize(max_length * 3 + 1);
     xe::string_util::copy_truncating(text_buffer_.data(), default_text_,
                                      text_buffer_.size());
   }

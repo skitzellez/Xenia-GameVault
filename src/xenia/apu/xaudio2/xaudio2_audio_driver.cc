@@ -11,19 +11,41 @@
 
 #include <chrono>
 
+#include <cmath>
+
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
 #include "xenia/apu/xaudio2/xaudio2_api.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/spartan_trace.h"
 #include "xenia/base/platform_win.h"
 #include "xenia/base/threading.h"
 
+DEFINE_bool(gv_louder_voices, false,
+            "Game Vault: speech louder against music and effects. 360 games play speech on the centre speaker, which a "
+            "stereo TV plays quieter than the rest.",
+            "APU");
+
 namespace xe {
 namespace apu {
 namespace xaudio2 {
+
+// Game Vault, Louder Voices: the centre speaker up, the others down a little, peaks rounded off instead of cut.
+static void GvLouderVoices(float* f, uint32_t samples) {
+  auto soft = [](float x) {
+    const float a = std::fabs(x);
+    if (a <= 0.8f) return x;
+    const float y = 0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f);
+    return x < 0 ? -y : y;
+  };
+  for (uint32_t i = 0; i < samples; ++i, f += 6) {
+    f[0] *= 0.75f, f[1] *= 0.75f, f[3] *= 0.75f, f[4] *= 0.75f, f[5] *= 0.75f;
+    f[2] = soft(f[2] * 2.0f);
+  }
+}
 
 class XAudio2AudioDriver::VoiceCallback : public api::IXAudio2VoiceCallback {
  public:
@@ -246,6 +268,9 @@ void XAudio2AudioDriver::SubmitFrame(float* frame) {
                                                     channel_samples_);
   } else {
     memcpy(output_frame, frame, frame_size_);
+  }
+  if (frame_channels_ == 6 && cvars::gv_louder_voices) {
+    GvLouderVoices(output_frame, channel_samples_);
   }
 
   api::XAUDIO2_BUFFER buffer;

@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <cfloat>
+
 #include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/xam/xam_ui.h"
 
@@ -275,6 +277,25 @@ KeyboardInputDialog::~KeyboardInputDialog() {
 #endif
 }
 
+// Game Vault: keeps the text within the game's own limit, counted the way the game counts it (accented letters used
+// to take two or three places).
+static int GvKeepToLimit(ImGuiInputTextCallbackData* data) {
+  const size_t most = *static_cast<const size_t*>(data->UserData);
+  size_t units = 0;
+  int at = 0;
+  while (at < data->BufTextLen) {
+    const uint8_t lead = static_cast<uint8_t>(data->Buf[at]);
+    const int bytes = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    units += bytes == 4 ? 2 : 1;
+    if (units > most) {
+      data->DeleteChars(at, data->BufTextLen - at);
+      break;
+    }
+    at += bytes;
+  }
+  return 0;
+}
+
 void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
   if (!has_opened_) {
     ImGui::OpenPopup(title_.c_str());
@@ -290,7 +311,7 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
   ImVec2 center = ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
   ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   // Size constraints leave an auto-resize popup a pixel short of its contents
-  ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 30.0f, 0.0f),
+  ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 42.0f, 0.0f),
                            ImGuiCond_Always);
 
   // Style like Xbox - white background, black text, Xbox green highlights
@@ -307,7 +328,9 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
   ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,
                         ImVec4(0.9f, 0.9f, 0.9f, 1.0f));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 16));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28, 24));
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14, 10));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12, 14));
 
   if (ImGui::BeginPopupModal(title_.c_str(), nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -319,6 +342,8 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
       Close();
     }
 
+    // Game Vault: read from a sofa: larger letters, the text box and the buttons as wide as the window.
+    ImGui::SetWindowFontScale(1.45f);
     if (description_.size()) {
       ImGui::TextWrapped("%s", description_.c_str());
     }
@@ -329,9 +354,13 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
       ImGui::SetKeyboardFocusHere();
       focus_set_ = true;
     }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    size_t most = max_length_ ? max_length_ - 1 : 0;
     bool input_submitted =
         ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
-                         ImGuiInputTextFlags_EnterReturnsTrue);
+                         ImGuiInputTextFlags_EnterReturnsTrue |
+                             ImGuiInputTextFlags_CallbackEdit,
+                         GvKeepToLimit, &most);
     // Context menu for paste functionality
     if (ImGui::BeginPopupContextItem("input_context_menu")) {
       if (ImGui::MenuItem("Paste")) {
@@ -346,15 +375,19 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
     ImGui::PopID();
 
     if (input_submitted) {
-      text_ = std::string(text_buffer_.data(), text_buffer_.size());
+      text_ = std::string(text_buffer_.data());
       cancelled_ = false;
       ImGui::CloseCurrentPopup();
       Close();
     }
 
     // OK button
-    if (ImGui::Button("OK")) {
-      text_ = std::string(text_buffer_.data(), text_buffer_.size());
+    const ImVec2 button(
+        (ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x) /
+            3.0f,
+        0.0f);
+    if (ImGui::Button("OK", button)) {
+      text_ = std::string(text_buffer_.data());
       cancelled_ = false;
       ImGui::CloseCurrentPopup();
       Close();
@@ -364,19 +397,27 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
     ImGui::SameLine();
 
     // Cancel button
-    if (ImGui::Button("Cancel")) {
+    if (ImGui::Button("Cancel", button)) {
       text_ = "";
       cancelled_ = true;
       ImGui::CloseCurrentPopup();
       Close();
     }
+#if XE_PLATFORM_WINRT
+    // Game Vault: the Xbox keyboard once more, for when it was closed or did not come up by itself.
+    ImGui::SameLine();
+    if (ImGui::Button("Keyboard", button)) {
+      focus_set_ = false;
+      UWP::ShowKeyboard();
+    }
+#endif
     ImGui::Spacing();
     ImGui::EndPopup();
   } else {
     Close();
   }
 
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleVar(4);
   ImGui::PopStyleColor(10);
 }
 
@@ -542,9 +583,11 @@ dword_result_t XamShowKeyboardUI_entry(
                                        uint32_t& extended_error,
                                        uint32_t& length) -> X_RESULT {
     if (dialog->cancelled()) {
+      // Game Vault: the result says so too, as the storage picker's does. With
+      // success here Halo 3 took the text after B or Cancel ("Invalid Format").
       extended_error = X_ERROR_CANCELLED;
       length = 0;
-      return X_ERROR_SUCCESS;
+      return X_ERROR_CANCELLED;
     } else {
       // Zero the output buffer.
       auto text = xe::to_utf16(dialog->text());

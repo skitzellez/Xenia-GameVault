@@ -75,6 +75,12 @@ void TellAdded(uint64_t xuid);
 // An online XUID as 10 letters and digits, "ABCDE-FGHJK", and back. The two
 // bits left over catch most typing mistakes. |text| can be a XUID too.
 std::string FriendCode(uint64_t online_xuid);
+
+// The names of the friends on the list, kept between starts (the list itself
+// holds only their IDs). FriendName is the last name seen, else their code;
+// asking for it also puts the friend among those whose name is kept.
+std::string FriendName(uint64_t online_xuid);
+void SawName(uint64_t online_xuid, const std::string& gamertag, bool keep = false);
 std::optional<uint64_t> ParseFriendCode(std::string_view text);
 
 }  // namespace live_relay

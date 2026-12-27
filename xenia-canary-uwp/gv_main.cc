@@ -128,6 +128,7 @@ DEFINE_bool(gv_save_states_beta, true,
             "General");
 
 DECLARE_bool(gv_smooth_motion);
+DECLARE_bool(gv_louder_voices);
 DECLARE_int32(network_mode);
 namespace xe::ui::d3d12 {
 uint64_t gv_smooth_made_total();
@@ -1778,6 +1779,7 @@ static const std::vector<GvInfinityEntry>& GvInfinityList() {
 struct GameMenuActions {
   std::function<void()> fps_changed;    // the counter was turned on or off
   std::function<void(bool)> set_smooth;   // smooth motion, for every game
+  std::function<void(bool)> set_voices;   // louder voices, for every game
   std::function<void()> restart;        // the game starts again
   std::function<void()> leave;          // back to Game Vault
   std::function<void()> clear_shaders;  // stored shaders go, then restart
@@ -1859,7 +1861,7 @@ class GameMenu final : public ui::ImGuiDialog {
   }
 
  protected:
-  enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
+  enum class Page { kMain, kStates, kStateReplace, kPicture, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
                     kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements, kGamertag,
                     kOnline, kOnlineApply, kFriends, kFriend, kPlayersHere, kAddFriend };
 
@@ -1902,6 +1904,15 @@ class GameMenu final : public ui::ImGuiDialog {
     switch (page_) {
       case Page::kMain:
         DrawMain(scale);
+        break;
+      case Page::kStates:
+        DrawStates(scale);
+        break;
+      case Page::kStateReplace:
+        DrawStateReplace(scale);
+        break;
+      case Page::kPicture:
+        DrawPicture(scale);
         break;
       case Page::kScale:
         DrawScale(scale);
@@ -1967,6 +1978,10 @@ class GameMenu final : public ui::ImGuiDialog {
         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
       if (page_ == Page::kMain) {
         done_ = true;
+      } else if (page_ == Page::kStateReplace) {
+        Show(Page::kStates);
+      } else if (page_ == Page::kScale || page_ == Page::kScaleApply) {
+        Show(Page::kPicture);
       } else if (page_ == Page::kPortalPlace || page_ == Page::kPortalCreate) {
         Show(Page::kPortal);
       } else if (page_ == Page::kBasePlace || page_ == Page::kBaseKind) {
@@ -2256,11 +2271,21 @@ class GameMenu final : public ui::ImGuiDialog {
     if (now - friends_read_ > std::chrono::milliseconds(500)) {
       friends_read_ = now;
       friends_ = presence->GetFriendsPresenceSorted(user->xuid());
+      // seen in this very game right now (live_relay): online, also when the online service has not heard of it yet
+      const auto here = OthersHere(user);
+      for (auto& f : friends_) {
+        const bool seen = std::any_of(here.begin(), here.end(), [&f](const auto& p) { return p.xuid == f.xuid.get(); });
+        if (seen && !kernel::xam::ui::GetFriendStatus(f.state.get()).online) {
+          f.state = f.state.get() | 1u;   // X_ONLINE_FRIENDSTATE_FLAG_ONLINE
+          f.title_id = emulator_->kernel_state()->title_id();
+        }
+      }
+      std::stable_partition(friends_.begin(), friends_.end(),
+                            [](const auto& f) { return kernel::xam::ui::GetFriendStatus(f.state.get()).online; });
     }
   }
   static std::string FriendName(const kernel::X_ONLINE_FRIEND& f) {
-    const std::string name(f.Gamertag, strnlen(f.Gamertag, sizeof(f.Gamertag)));
-    return name.empty() ? kernel::live_relay::FriendCode(f.xuid.get()) : name;
+    return kernel::live_relay::FriendName(f.xuid.get());
   }
   bool CanJoin(const kernel::X_ONLINE_FRIEND& f) const {
     return f.session_id.as_uint64() && f.title_id.get() == emulator_->kernel_state()->title_id();
@@ -2295,7 +2320,7 @@ class GameMenu final : public ui::ImGuiDialog {
       const char* what = CanJoin(f) ? "You can join" : on && same ? "Playing this game" : on ? "Online" : "Offline";
       ImGui::PushStyleColor(ImGuiCol_Text, CanJoin(f) ? IM_COL32(130, 225, 140, 255)
                                            : on       ? IM_COL32(255, 255, 255, 255)
-                                                      : IM_COL32(150, 158, 175, 255));
+                                                      : IM_COL32(205, 212, 226, 255));
       const bool pick = ImGui::Button(
           fmt::format("{}   \xC2\xB7   {}###gv_friend{:016X}", FriendName(f), GvT(what), f.xuid.get()).c_str(), button_);
       ImGui::PopStyleColor();
@@ -2366,7 +2391,7 @@ class GameMenu final : public ui::ImGuiDialog {
       online_message_ = GvT("That is your own code");
     } else if (friends->IsFriend(user->xuid(), xuid)) {
       online_message_ = GvT("Already on your friends list");
-    } else if (!friends->AddFriend(user->xuid(), xuid)) {
+    } else if (kernel::live_relay::SawName(xuid, name, true); !friends->AddFriend(user->xuid(), xuid)) {
       online_message_ = GvT("Could not add them. Your list may be full");
     } else {
       kernel::live_relay::TellAdded(xuid);
@@ -2456,20 +2481,13 @@ class GameMenu final : public ui::ImGuiDialog {
     if (ImGui::Button(GvT("Restart game"), button_)) {
       CloseThen(actions_.restart);
     }
-    if ((cvars::gv_save_states_beta || cvars::gv_savestate_test) && actions_.save_state) {   // TEST BUILD
-      if (ImGui::Button(GvT("Save state  (beta)"), button_)) {
-        CloseThen([this]() { actions_.save_state(true); });
-      }
-      if (ImGui::Button(GvT("Load state  (beta)"), button_)) {
-        CloseThen([this]() { actions_.save_state(false); });
-      }
+    if ((cvars::gv_save_states_beta || cvars::gv_savestate_test) && actions_.save_state &&
+        ImGui::Button(GvT("Save States  (beta)"), button_)) {
+      state_saved_ = StateSavedAt();
+      Show(Page::kStates);
     }
-    const int chosen = std::max(1, int(cvars::draw_resolution_scale_x));
-    const std::string scale_label =
-        chosen == GvDrawingScale() ? fmt::format(fmt::runtime(GvT("Resolution scale: {}x")), chosen)
-                                   : fmt::format(fmt::runtime(GvT("Resolution scale: {}x  ({}x next start)")), GvDrawingScale(), chosen);
-    if (ImGui::Button(scale_label.c_str(), button_)) {
-      Show(Page::kScale);
+    if (ImGui::Button(GvT("Picture & Sound"), button_)) {
+      Show(Page::kPicture);
     }
     if (ImGui::Button(GvT("Controllers"), button_)) {
       Show(Page::kControllers);
@@ -2503,6 +2521,77 @@ class GameMenu final : public ui::ImGuiDialog {
         Show(Page::kBase);
       }
     }
+    if (ImGui::Button(GvT("Back to Game Vault"), button_)) {
+      CloseThen(actions_.leave);
+    }
+    Hint("B: resume.", scale);
+  }
+
+  // When this game's state was saved ("" = none), in the console's own time.
+  std::string StateSavedAt() {
+    std::error_code ec;
+    const auto written = std::filesystem::last_write_time(GvStateFile(emulator_->title_id()), ec);
+    if (ec) return "";
+    const std::time_t at = std::chrono::system_clock::to_time_t(
+        std::chrono::time_point_cast<std::chrono::system_clock::duration>(std::chrono::clock_cast<std::chrono::system_clock>(written)));
+    std::tm local = {};
+    if (localtime_s(&local, &at)) return "";
+    char text[32] = {};
+    std::strftime(text, sizeof(text), "%Y-%m-%d  %H:%M", &local);
+    return text;
+  }
+
+  // One state per game: a save over an older one asks first (one wrong press lost it before).
+  void DrawStates(float scale) {
+    Title("Save States  (beta)", scale);
+    ImGui::SetWindowFontScale(1.0f * scale);
+    if (state_saved_.empty()) {
+      ImGui::TextWrapped("%s", GvT("Nothing saved for this game yet."));
+    } else {
+      ImGui::TextWrapped("%s", fmt::format(fmt::runtime(GvT("Saved: {}")), state_saved_).c_str());
+    }
+    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::Spacing();
+    if (ImGui::Button(GvT("Save Now"), button_)) {
+      if (state_saved_.empty()) {
+        CloseThen([this]() { actions_.save_state(true); });
+      } else {
+        Show(Page::kStateReplace);
+      }
+    }
+    if (!state_saved_.empty() && ImGui::Button(GvT("Load"), button_)) {
+      CloseThen([this]() { actions_.save_state(false); });
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kMain);
+    }
+  }
+
+  void DrawStateReplace(float scale) {
+    Title("Replace the Saved State?", scale);
+    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::TextWrapped("%s", fmt::format(fmt::runtime(GvT("Saved: {}")), state_saved_).c_str());
+    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::Spacing();
+    if (ImGui::Button(GvT("Keep the Old One"), button_)) {
+      Show(Page::kStates);
+    }
+    if (ImGui::Button(GvT("Replace It"), button_)) {
+      CloseThen([this]() { actions_.save_state(true); });
+    }
+  }
+  std::string state_saved_;
+
+  // Everything about how the game looks and sounds, off the first page (12 buttons were too many to find one in).
+  void DrawPicture(float scale) {
+    Title("Picture & Sound", scale);
+    const int chosen = std::max(1, int(cvars::draw_resolution_scale_x));
+    const std::string scale_label =
+        chosen == GvDrawingScale() ? fmt::format(fmt::runtime(GvT("Resolution scale: {}x")), chosen)
+                                   : fmt::format(fmt::runtime(GvT("Resolution scale: {}x  ({}x next start)")), GvDrawingScale(), chosen);
+    if (ImGui::Button(scale_label.c_str(), button_)) {
+      Show(Page::kScale);
+    }
     const bool fps = UWP::GetShowFps();
     if (ImGui::Button(GvT(fps ? "Show frame rate: On" : "Show frame rate: Off"),
                       button_)) {
@@ -2513,13 +2602,17 @@ class GameMenu final : public ui::ImGuiDialog {
     if (ImGui::Button(GvT(smooth ? "Smooth Motion (30 to 60 FPS): On" : "Smooth Motion (30 to 60 FPS): Off"), button_)) {
       if (actions_.set_smooth) actions_.set_smooth(!smooth);
     }
+    const bool voices = cvars::gv_louder_voices;
+    if (ImGui::Button(GvT(voices ? "Louder Voices: On" : "Louder Voices: Off"), button_)) {
+      if (actions_.set_voices) actions_.set_voices(!voices);
+    }
     if (ImGui::Button(GvT("Clear shader cache"), button_)) {
       CloseThen(actions_.clear_shaders);
     }
-    if (ImGui::Button(GvT("Back to Game Vault"), button_)) {
-      CloseThen(actions_.leave);
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kMain);
     }
-    Hint("B: resume.  Clearing the shader cache restarts the game.", scale);
+    Hint("For every Xbox 360 game.  Clearing the shader cache restarts the game.", scale);
   }
 
   // Game Vault: the FSR picture's sharpness (Game Vault's "Sharper picture" strength), changed live with
@@ -3705,6 +3798,14 @@ void GameVaultXeniaApp::EmulatorThread() {
         if (auto* var = dynamic_cast<cvar::ConfigVar<bool>*>(it->second)) var->OverrideConfigValue(on);
         config::SaveConfig();
         XELOGI("Game Vault: in-game menu: smooth motion {}", on ? "on" : "off");
+      };
+      actions.set_voices = [](bool on) {
+        if (!cvar::ConfigVars) return;
+        auto it = cvar::ConfigVars->find("gv_louder_voices");
+        if (it == cvar::ConfigVars->end()) return;
+        if (auto* var = dynamic_cast<cvar::ConfigVar<bool>*>(it->second)) var->OverrideConfigValue(on);
+        config::SaveConfig();
+        XELOGI("Game Vault: in-game menu: louder voices {}", on ? "on" : "off");
       };
       actions.set_scale = [this](int scale, bool restart_now) {
         // Saved as Xenia's own setting: a plain assignment changed only the live value, and SaveConfig wrote the

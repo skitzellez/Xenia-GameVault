@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/xam/friends_manager.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/kernel_state.h"
@@ -65,7 +66,7 @@ bool FriendsManager::AddFriend(const uint64_t xuid, const uint64_t friend_xuid,
   X_ONLINE_FRIEND peer = {.xuid = friend_xuid};
 
   const std::string default_gamertag =
-      fmt::format("Friend {}", user->friends_.size() + 1);
+      live_relay::FriendName(friend_xuid);
 
   xe::string_util::copy_truncating(peer.Gamertag, default_gamertag.c_str(),
                                    xe::countof(peer.Gamertag));
@@ -113,6 +114,7 @@ bool FriendsManager::UpdateFriend(const uint64_t xuid,
   }
 
   *it = update_friend;
+  live_relay::SawName(update_friend.xuid.get(), std::string(update_friend.Gamertag, strnlen(update_friend.Gamertag, sizeof(update_friend.Gamertag))));
 
   return true;
 }

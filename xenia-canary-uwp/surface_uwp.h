@@ -14,6 +14,9 @@
 namespace xe {
 namespace ui {
 
+// Game Vault: the size of the picture drawn for the TV (surface_uwp.cpp)
+void GvScreenSize(uint32_t& width_out, uint32_t& height_out);
+
 class UWPWindowSurface final : public Surface {
  public:
   UWPWindowSurface();

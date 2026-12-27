@@ -1,5 +1,7 @@
 #include "surface_uwp.h"
 
+#include "xenia/base/cvar.h"
+
 #include <windows.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -13,22 +15,47 @@
 #include <winrt/windows.graphics.display.core.h>
 #include <Gamingdeviceinformation.h>
 
-xe::ui::UWPWindowSurface::UWPWindowSurface() { }
+DEFINE_uint32(gv_screen_max_small, 1440,
+              "Game Vault: tallest picture sent to the TV on a Series S or Xbox One (the console makes it bigger on a 4K "
+              "TV). 0 = as big as the TV.",
+              "Display");
+DEFINE_uint32(gv_screen_test, 0, "Game Vault, testing: act as if the TV had this many lines.", "Display");
 
-bool xe::ui::UWPWindowSurface::GetSizeImpl(uint32_t& width_out,
-                                           uint32_t& height_out) const {
+// Game Vault: the picture the emulator draws for the TV. On a Series S with a 4K TV, 44 of 63 starts lost the graphics
+// device before the first picture (players' logs, 2026-12-27): three 4K buffers and everything drawn at that size are
+// too much for its 8 GB. A 360 game draws 720p, so 1440p loses nothing that can be seen.
+void xe::ui::GvScreenSize(uint32_t& width_out, uint32_t& height_out) {
   width_out = 1920;
   height_out = 1080;
   GAMING_DEVICE_MODEL_INFORMATION info = {};
   GetGamingDeviceModelInformation(&info);
-  if (info.vendorId == GAMING_DEVICE_VENDOR_ID_MICROSOFT) {
-    auto hdi = winrt::Windows::Graphics::Display::Core::HdmiDisplayInformation::
-        GetForCurrentView();
-    if (hdi) {
-      width_out = hdi.GetCurrentDisplayMode().ResolutionWidthInRawPixels();
-      height_out = hdi.GetCurrentDisplayMode().ResolutionHeightInRawPixels();
-    }
+  if (info.vendorId != GAMING_DEVICE_VENDOR_ID_MICROSOFT) {
+    return;
   }
+  auto hdi = winrt::Windows::Graphics::Display::Core::HdmiDisplayInformation::
+      GetForCurrentView();
+  if (hdi) {
+    width_out = hdi.GetCurrentDisplayMode().ResolutionWidthInRawPixels();
+    height_out = hdi.GetCurrentDisplayMode().ResolutionHeightInRawPixels();
+  }
+  if (cvars::gv_screen_test) {
+    width_out = cvars::gv_screen_test * 16 / 9;
+    height_out = cvars::gv_screen_test;
+  }
+  const bool small = info.deviceId != GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X &&
+                     info.deviceId != GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X_DEVKIT &&
+                     info.deviceId != GAMING_DEVICE_DEVICE_ID_XBOX_ONE_X;
+  const uint32_t most = cvars::gv_screen_max_small;
+  if (small && most && height_out > most) {
+    width_out = uint32_t(uint64_t(width_out) * most / height_out) & ~1u;
+    height_out = most;
+  }
+}
 
+xe::ui::UWPWindowSurface::UWPWindowSurface() { }
+
+bool xe::ui::UWPWindowSurface::GetSizeImpl(uint32_t& width_out,
+                                           uint32_t& height_out) const {
+  GvScreenSize(width_out, height_out);
   return true;
 }

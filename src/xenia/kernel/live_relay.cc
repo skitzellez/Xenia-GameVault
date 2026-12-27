@@ -17,6 +17,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "xenia/base/platform.h"
@@ -25,6 +27,7 @@
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/config.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -343,6 +346,7 @@ class Relay {
       player->xuid = xuid;
       player->gamertag = gamertag;
       player->here_at = Now();
+      SawName(xuid, gamertag);
       if (kind == kHere) {
         SayHere(mac, kHereToo);
       }
@@ -501,6 +505,77 @@ std::mutex start_mutex;
 }  // namespace
 
 bool Active() { return relay.load(std::memory_order_acquire) != nullptr; }
+
+namespace {
+
+struct FriendNames {
+  std::mutex mutex;
+  bool read = false;
+  std::map<uint64_t, std::string> names;  // Empty: a friend not seen yet.
+
+  static std::filesystem::path File() {
+    return config::gamevault_settings_folder.empty()
+               ? std::filesystem::path()
+               : config::gamevault_settings_folder / "friend_names.txt";
+  }
+  void Read() {
+    if (read) {
+      return;
+    }
+    read = true;
+    const auto file = File();
+    std::ifstream in(file);
+    std::string line;
+    while (!file.empty() && std::getline(in, line)) {
+      const size_t tab = line.find('\t');
+      if (tab == 16) {
+        names[std::strtoull(line.c_str(), nullptr, 16)] = line.substr(17);
+      }
+    }
+  }
+  void Write() {
+    const auto file = File();
+    if (file.empty()) {
+      return;
+    }
+    std::ofstream out(file, std::ios::trunc);
+    for (const auto& [xuid, name] : names) {
+      if (!name.empty()) {
+        out << fmt::format("{:016X}\t{}\n", xuid, name);
+      }
+    }
+  }
+};
+
+FriendNames& Names() {
+  static FriendNames* names = new FriendNames();
+  return *names;
+}
+
+}  // namespace
+
+std::string FriendName(uint64_t online_xuid) {
+  auto& n = Names();
+  std::lock_guard lock(n.mutex);
+  n.Read();
+  const std::string& name = n.names[online_xuid];
+  return name.empty() ? FriendCode(online_xuid) : name;
+}
+
+void SawName(uint64_t online_xuid, const std::string& gamertag, bool keep) {
+  if (gamertag.empty() || gamertag == FriendCode(online_xuid)) {
+    return;
+  }
+  auto& n = Names();
+  std::lock_guard lock(n.mutex);
+  n.Read();
+  const auto it = n.names.find(online_xuid);
+  if (it == n.names.end() ? !keep : it->second == gamertag) {
+    return;
+  }
+  n.names[online_xuid] = gamertag;
+  n.Write();
+}
 
 void Start(uint32_t title_id) {
   std::lock_guard lock(start_mutex);
