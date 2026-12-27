@@ -907,6 +907,19 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     {"544307D2", "[GPU]\nclear_memory_page_state = true\n"},
     {"4D5307DB", "[GPU]\nclear_memory_page_state = true\n"},
     {"4343081E", "[GPU]\nclear_memory_page_state = true\n"},
+    // From players' reports on Discord and upstream game-compatibility, 2026-12-26. Not tested here (we do not own
+    // these games). LEGO games: models burst into spikes without memory export read-back (#236 Star Wars III, #1022
+    // Harry Potter 1-4, #1040 Batman 2, #1141 Marvel's Avengers, #1166 Marvel Super Heroes). Read once per GPU mark,
+    // as for Disney Infinity: waiting after every draw is far too slow on the Xbox.
+#define GV_LEGO_SETTINGS "[GPU]\nreadback_memexport = true\n[D3D12]\ngv_readback_memexport_mode = 2\n"
+    {"4C4107F3", GV_LEGO_SETTINGS},   // LEGO Star Wars III: The Clone Wars
+    {"42560802", GV_LEGO_SETTINGS},   // LEGO Pirates of the Caribbean (same engine and same picture, no upstream report)
+    {"575207E6", GV_LEGO_SETTINGS},   // LEGO Harry Potter: Years 1-4
+    {"57520817", GV_LEGO_SETTINGS},   // LEGO Batman 2: DC Super Heroes
+    {"57520835", GV_LEGO_SETTINGS},   // LEGO Marvel Super Heroes
+    {"5752084F", GV_LEGO_SETTINGS},   // LEGO Marvel's Avengers
+    // Resident Evil 5 #337: far too dark, and flickering, without resolve read-back.
+    {"434307D4", "[GPU]\nreadback_resolve = \"fast\"\n"},
 };
 
 void ApplyBuiltInGameConfig(const std::string_view title_id) {

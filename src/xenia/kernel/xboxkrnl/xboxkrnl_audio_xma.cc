@@ -158,6 +158,10 @@ dword_result_t XMAInitializeContext_entry(
     return X_E_FALSE;
   }
 
+  // Reset the decoder's state for the context first: the Clear also resets
+  // the read offset, which comes from the init struct.
+  StoreXmaContextIndexedRegister(kernel_state(), 0x1A80, context_ptr);
+
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   XMA_CONTEXT_DATA context(context_ptr);
@@ -172,13 +176,17 @@ dword_result_t XMAInitializeContext_entry(
   context.output_buffer_ptr = output_buffer_physical_address;
   context.output_buffer_block_count = context_init->output_buffer_block_count;
 
-  // Stored unchecked
-  if (context_init->work_buffer) {
-    context.work_buffer_ptr =
-        kernel_memory()->GetPhysicalAddress(context_init->work_buffer);
+  uint32_t work_buffer_guest_ptr = context_init->work_buffer;
+  if (work_buffer_guest_ptr) {
+    uint32_t work_buffer_physical_address =
+        kernel_memory()->GetPhysicalAddress(work_buffer_guest_ptr);
+    if (work_buffer_physical_address != UINT32_MAX) {
+      context.work_buffer_ptr = work_buffer_physical_address;
+    }
   }
   context.subframe_decode_count = context_init->subframe_decode_count;
-  context.is_stereo = context_init->channel_count >= 1;
+  // Channel count is 0-based: only bit 0 is used.
+  context.is_stereo = context_init->channel_count & 1;
   context.sample_rate = context_init->sample_rate;
 
   context.loop_start = context_init->loop_data.loop_start;
@@ -188,8 +196,6 @@ dword_result_t XMAInitializeContext_entry(
   context.loop_subframe_skip = context_init->loop_data.loop_subframe_skip;
 
   context.Store(context_ptr);
-
-  StoreXmaContextIndexedRegister(kernel_state(), 0x1A80, context_ptr);
 
   return 0;
 }
@@ -379,27 +385,34 @@ dword_result_t XMAEnableContext_entry(lpvoid_t context_ptr) {
 DECLARE_XBOXKRNL_EXPORT2(XMAEnableContext, kAudio, kImplemented,
                          kHighFrequency);
 
-dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
-  X_HRESULT result = X_E_SUCCESS;
-  StoreXmaContextIndexedRegister(kernel_state(), 0x1A40, context_ptr);
+// Waits until the decoder isn't working on the context.
+void BlockWhileContextInUse(uint32_t context_ptr) {
   auto* decoder = kernel_state()->emulator()->audio_system()->xma_decoder();
-  if (wait && XThread::GetCurrentFiberThread()) {
-    // Retry the non-blocking form, since taking the decoder lock would stall
-    // every guest thread sharing this dispatch thread.
-    while (!decoder->BlockOnContext(context_ptr, true)) {
-      GuestScheduler::SpinYield(std::chrono::milliseconds(1));
-    }
-  } else if (!decoder->BlockOnContext(context_ptr, !wait)) {
-    result = X_E_FALSE;
+  if (!XThread::GetCurrentFiberThread()) {
+    decoder->BlockOnContext(context_ptr, false);
+    return;
   }
-  return result;
+  // Retry the non-blocking form, since taking the decoder lock would stall
+  // every guest thread sharing this dispatch thread.
+  while (!decoder->BlockOnContext(context_ptr, true)) {
+    GuestScheduler::SpinYield(std::chrono::milliseconds(1));
+  }
+}
+
+dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
+  StoreXmaContextIndexedRegister(kernel_state(), 0x1A40, context_ptr);
+  if (wait) {
+    BlockWhileContextInUse(context_ptr);
+    return X_E_SUCCESS;
+  }
+  auto* decoder = kernel_state()->emulator()->audio_system()->xma_decoder();
+  return decoder->BlockOnContext(context_ptr, true) ? X_E_SUCCESS : X_E_FALSE;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
-  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
-      context_ptr, false);
+  BlockWhileContextInUse(context_ptr);
   return 0;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMABlockWhileInUse, kAudio, kImplemented,
