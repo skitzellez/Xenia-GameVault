@@ -1263,10 +1263,38 @@ static void GvMoveShadersToDrive(Emulator* emulator, const std::filesystem::path
   XELOGI("Game Vault: stored shaders kept in {}", xe::path_to_utf8(to));
 }
 
+// The drives a game's cache is on, put on |to|'s folders.
+static void GvMountGameCache(Emulator* emulator, const std::filesystem::path& to) {
+  auto* fs = emulator->file_system();
+  for (const auto& [device, name] : {std::pair<const char*, const char*>{"\\SCRATCH", "scratch"},
+                                     {"\\CACHE0", "cache0"},
+                                     {"\\CACHE1", "cache1"},
+                                     {"\\CACHE", "cache"}}) {
+    if (!fs->RetireDevice(device)) continue;   // not mounted (mount_cache / mount_scratch off)
+    auto moved = std::make_unique<xe::vfs::HostPathDevice>(device, to / name, false);
+    if (!moved->Initialize() || !fs->RegisterDevice(std::move(moved)))
+      XELOGE("Game Vault: {} could not be mounted on {}", device, xe::path_to_utf8(to));
+  }
+}
+
 // The games' cache partitions and scratch (cache, cache0, cache1, scratch): only scratch data the games remake, so
 // the console's are removed, not copied, once the drive's folder is in use (12-06, player Pitfall3D: the 30 GB filled)
 static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path& home) {
+  static bool on_drive = false;   // the drives were moved to the games drive by an earlier game of this run
   const auto to = home / "xenia game cache";
+  // A games drive that is nearly full: the game's cache writes fail and the game reports a disc read error (Halo 3
+  // on a full Dev storage, 12-27). The console's own space is used then, when it has more.
+  constexpr uint64_t kCacheRoom = 3ull << 30;
+  uint64_t drive_free = 0, console_free = 0, total = 0;
+  std::string how;
+  if (xe::filesystem::DriveSpace(home, drive_free, total, how) && drive_free < kCacheRoom &&
+      xe::filesystem::DriveSpace(emulator->storage_root(), console_free, total, how) && console_free > drive_free) {
+    XELOGW("Game Vault: games drive has {} MB free, the console {} MB: the games' cache stays on the console",
+           drive_free >> 20, console_free >> 20);
+    if (on_drive) GvMountGameCache(emulator, emulator->storage_root());
+    on_drive = false;
+    return;
+  }
   if (xe::filesystem::CreateFolder(to)) {
     XELOGW("Game Vault: no game cache folder on the games drive; the games' cache stays on the console");
     return;
@@ -1276,16 +1304,8 @@ static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path&
   // folder now, BEFORE the console's are removed. Before 1.1.8.580 they stayed on the removed folders, so every new
   // file a game made there was refused (player VINI 12-09: Forza Horizon 1 + 2 crashed making their race replay
   // file; same refusal in GTA IV, FIFA, Forza Motorsport 4, Halo 3, SHIFT, WWE logs since 1.1.8.572).
-  auto* fs = emulator->file_system();
-  for (const auto& [device, name] : {std::pair<const char*, const char*>{"\\SCRATCH", "scratch"},
-                                     {"\\CACHE0", "cache0"},
-                                     {"\\CACHE1", "cache1"},
-                                     {"\\CACHE", "cache"}}) {
-    if (!fs->RetireDevice(device)) continue;   // not mounted (mount_cache / mount_scratch off)
-    auto moved = std::make_unique<xe::vfs::HostPathDevice>(device, to / name, false);
-    if (!moved->Initialize() || !fs->RegisterDevice(std::move(moved)))
-      XELOGE("Game Vault: {} could not be mounted on the games drive", device);
-  }
+  GvMountGameCache(emulator, to);
+  on_drive = true;
   std::error_code ec;
   uint64_t freed = 0;
   for (const char* name : {"cache", "cache0", "cache1", "scratch"}) {

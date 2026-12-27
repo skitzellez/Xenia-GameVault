@@ -17,6 +17,8 @@
 #if !XE_PLATFORM_WINRT  // (not used here; the desktop window header pulls in wxWidgets)
 #include "xenia/app/emulator_window.h"
 #endif
+#include "xenia/base/filesystem.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/png_utils.h"
 #include "xenia/emulator.h"
 #include "xenia/base/system.h"
@@ -700,6 +702,23 @@ const char kDiscReadErrorDescription[] =
     "There's been an issue reading content from the game disc.\nThis is "
     "likely caused by bad or unimplemented file IO calls.";
 
+// Game Vault: games copy parts of the disc to their cache first; with no space left for it they report a disc read
+// error too. True when that is the likely cause, so the player is told about the space and not about the disc.
+static bool GameCacheIsFull() {
+  uint64_t free_bytes = 0, total_bytes = 0;
+  std::string how;
+  if (!xe::filesystem::DriveSpace(kernel_state()->emulator()->game_cache_base(),
+                                  free_bytes, total_bytes, how)) {
+    return false;
+  }
+  XELOGI("Game Vault: {} MB free where the games' cache is", free_bytes >> 20);
+  return free_bytes < (200ull << 20);
+}
+const char kStorageFullTitle[] = "Storage Is Full";
+const char kStorageFullDescription[] =
+    "This game needs free space to load, and there is none left.\n"
+    "Free up some space on your games drive, then start it again.";
+
 void XamShowDirtyDiscErrorUI_entry(dword_t user_index,
                                    const ppc_context_t& context) {
   XELOGE("XamShowDirtyDiscErrorUI: title reported a disc read error, lr {:08X}",
@@ -708,9 +727,12 @@ void XamShowDirtyDiscErrorUI_entry(dword_t user_index,
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   xe::hid::InputSystem* input_system = emulator->input_system();
+  const bool full = GameCacheIsFull();
   xeXamDispatchDialog<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, input_system, kDiscReadErrorTitle,
-                           kDiscReadErrorDescription, {"OK"}, 0),
+      new MessageBoxDialog(imgui_drawer, input_system,
+                           full ? kStorageFullTitle : kDiscReadErrorTitle,
+                           full ? kStorageFullDescription : kDiscReadErrorDescription,
+                           {"OK"}, 0),
       [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   // Does not return.
   kernel_state()->ExitToDashboard();
@@ -741,9 +763,12 @@ dword_result_t XamShowNuiDirtyDiscErrorUI_entry(dword_t tracking_id) {
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   xe::hid::InputSystem* input_system = emulator->input_system();
+  const bool full = GameCacheIsFull();
   xeXamDispatchDialog<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, input_system, kDiscReadErrorTitle,
-                           kDiscReadErrorDescription, {"OK"}, 0),
+      new MessageBoxDialog(imgui_drawer, input_system,
+                           full ? kStorageFullTitle : kDiscReadErrorTitle,
+                           full ? kStorageFullDescription : kDiscReadErrorDescription,
+                           {"OK"}, 0),
       [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   return X_ERROR_SUCCESS;
 }
