@@ -47,6 +47,7 @@ struct CreateProfileUIArgs {
       downloaded_gamerpics;
   std::unique_ptr<xe::ui::ImmediateTexture> big_gamerpic_texture;
   std::optional<GamerPictureKey> gamerpic_key;
+  uint64_t created_xuid = 0;  // Game Vault: set once a profile was made
 };
 
 class CreateProfileUI final : public XamDialog {

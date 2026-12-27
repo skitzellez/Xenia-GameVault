@@ -107,3 +107,35 @@ Your name in games and online. Some games show it after a restart.	Seu nome nos 
 Smooth Motion (30 to 60 FPS): On	Movimento Suave (30 para 60 FPS): Ligado	Movimiento Fluido (de 30 a 60 FPS): Activado	Mouvement Fluide (30 à 60 FPS) : Activé	Flüssige Bewegung (30 auf 60 FPS): An	Movimento Fluido (da 30 a 60 FPS): Attivo
 Smooth Motion (30 to 60 FPS): Off	Movimento Suave (30 para 60 FPS): Desligado	Movimiento Fluido (de 30 a 60 FPS): Desactivado	Mouvement Fluide (30 à 60 FPS) : Désactivé	Flüssige Bewegung (30 auf 60 FPS): Aus	Movimento Fluido (da 30 a 60 FPS): Disattivo
 Game	Jogo	Juego	Jeu	Spiel	Gioco
+Friends & Online	Amigos e Online	Amigos y En Línea	Amis et En Ligne	Freunde & Online	Amici e Online
+Play online with friends. Nothing to set up on your router.	Jogue online com amigos. Nada para configurar no roteador.	Juega en línea con amigos. Nada que configurar en el router.	Jouez en ligne avec vos amis. Rien à régler sur votre box.	Online mit Freunden spielen. Am Router ist nichts einzustellen.	Gioca online con gli amici. Niente da configurare sul router.
+Turn On Online	Ligar o Online	Activar En Línea	Activer En Ligne	Online Einschalten	Attiva Online
+Turn Off Online	Desligar o Online	Desactivar En Línea	Désactiver En Ligne	Online Ausschalten	Disattiva Online
+The online server did not answer.	O servidor online não respondeu.	El servidor en línea no respondió.	Le serveur en ligne n'a pas répondu.	Der Online-Server hat nicht geantwortet.	Il server online non ha risposto.
+Try Again	Tentar de Novo	Intentar de Nuevo	Réessayer	Erneut Versuchen	Riprova
+Your Friend Code	Seu Código de Amigo	Tu Código de Amigo	Votre Code Ami	Dein Freundescode	Il Tuo Codice Amico
+Friends  ({} online)###gv_friends	Amigos  ({} online)###gv_friends	Amigos  ({} en línea)###gv_friends	Amis  ({} en ligne)###gv_friends	Freunde  ({} online)###gv_friends	Amici  ({} online)###gv_friends
+Players in This Game  ({})###gv_here	Jogadores Neste Jogo  ({})###gv_here	Jugadores en Este Juego  ({})###gv_here	Joueurs Dans Ce Jeu  ({})###gv_here	Spieler in Diesem Spiel  ({})###gv_here	Giocatori in Questo Gioco  ({})###gv_here
+Players in This Game	Jogadores Neste Jogo	Jugadores en Este Juego	Joueurs Dans Ce Jeu	Spieler in Diesem Spiel	Giocatori in Questo Gioco
+Add a Friend	Adicionar um Amigo	Agregar un Amigo	Ajouter un Ami	Freund Hinzufügen	Aggiungi un Amico
+The game has to start again. Save your game first.	O jogo precisa reiniciar. Salve antes.	El juego debe reiniciarse. Guarda antes tu partida.	Le jeu doit redémarrer. Sauvegardez d'abord.	Das Spiel muss neu starten. Speichere vorher.	Il gioco deve riavviarsi. Salva prima la partita.
+Saved for the next start	Salvo para o próximo início	Guardado para el próximo inicio	Enregistré pour le prochain démarrage	Für den nächsten Start gespeichert	Salvato per il prossimo avvio
+Friends	Amigos	Amigos	Amis	Freunde	Amici
+No friends yet. Add one with their friend code, or pick a player in this game.	Nenhum amigo ainda. Adicione com o código de amigo ou escolha um jogador neste jogo.	Aún no hay amigos. Agrega uno con su código o elige un jugador de este juego.	Pas encore d'amis. Ajoutez-en un avec son code ami ou choisissez un joueur de ce jeu.	Noch keine Freunde. Füge einen mit seinem Freundescode hinzu oder wähle einen Spieler in diesem Spiel.	Ancora nessun amico. Aggiungine uno con il codice amico o scegli un giocatore di questo gioco.
+You can join	Você pode entrar	Puedes unirte	Vous pouvez rejoindre	Beitritt möglich	Puoi unirti
+Playing this game	Jogando este jogo	Jugando a este juego	Joue à ce jeu	Spielt dieses Spiel	Sta giocando a questo gioco
+Online	Online	En línea	En ligne	Online	Online
+Offline	Offline	Desconectado	Hors ligne	Offline	Offline
+Join Game	Entrar no Jogo	Unirse a la Partida	Rejoindre la Partie	Spiel Beitreten	Unisciti alla Partita
+You can join when they host a match in this same game.	Você pode entrar quando abrirem uma partida neste mesmo jogo.	Puedes unirte cuando abran una partida en este mismo juego.	Vous pourrez rejoindre quand cet ami ouvrira une partie dans ce même jeu.	Du kannst beitreten, sobald ein Match in diesem Spiel offen ist.	Puoi unirti quando ospitano una partita in questo stesso gioco.
+Remove Friend	Remover Amigo	Eliminar Amigo	Retirer l'Ami	Freund Entfernen	Rimuovi Amico
+That is your own code	Esse é o seu próprio código	Ese es tu propio código	C'est votre propre code	Das ist dein eigener Code	Questo è il tuo codice
+Already on your friends list	Já está na sua lista de amigos	Ya está en tu lista de amigos	Déjà dans votre liste d'amis	Schon in deiner Freundesliste	Già nella tua lista amici
+Could not add them. Your list may be full	Não foi possível adicionar. Sua lista pode estar cheia	No se pudo agregar. Tu lista puede estar llena	Ajout impossible. Votre liste est peut-être pleine	Hinzufügen nicht möglich. Deine Liste ist vielleicht voll	Impossibile aggiungere. La lista potrebbe essere piena
+Added {}	{} adicionado	{} agregado	{} ajouté	{} hinzugefügt	{} aggiunto
+Nobody else is in this game online right now.	Ninguém mais está online neste jogo agora.	Nadie más está en línea en este juego ahora.	Personne d'autre n'est en ligne dans ce jeu.	Gerade ist sonst niemand online in diesem Spiel.	Nessun altro è online in questo gioco adesso.
+Your friend	Seu amigo	Tu amigo	Votre ami	Dein Freund	Tuo amico
+Add friend	Adicionar	Agregar	Ajouter	Hinzufügen	Aggiungi
+Add Friend	Adicionar Amigo	Agregar Amigo	Ajouter l'Ami	Freund Hinzufügen	Aggiungi Amico
+That code is not right. Check each letter	Esse código não está certo. Confira cada letra	Ese código no es correcto. Revisa cada letra	Ce code n'est pas bon. Vérifiez chaque lettre	Der Code stimmt nicht. Prüfe jeden Buchstaben	Il codice non è corretto. Controlla ogni lettera
+Your friend finds the code in this menu, under Friends & Online.	Seu amigo vê o código neste menu, em Amigos e Online.	Tu amigo ve el código en este menú, en Amigos y En Línea.	Votre ami trouve le code dans ce menu, sous Amis et En Ligne.	Dein Freund findet den Code in diesem Menü unter Freunde & Online.	Il tuo amico trova il codice in questo menu, in Amici e Online.

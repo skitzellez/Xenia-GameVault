@@ -11,6 +11,7 @@
 
 #include "xenia/kernel/xam/ui/signin_ui.h"
 
+#include "xenia/base/logging.h"
 #include "xenia/kernel/XLiveAPI.h"
 
 namespace xe {
@@ -157,6 +158,27 @@ void SigninUI::OnDraw(ImGuiIO& io) {
       if (!xeDrawCreateProfile(imgui_drawer(), kernel_state()->emulator(),
                                create_profile_args_)) {
         ReloadProfiles(false, flags_);
+      }
+      // Game Vault: the profile the player just made is the one they want to play with. It stayed on the automatic
+      // "Player" profile, and the new one had to be found in the list.
+      if (const uint64_t made = create_profile_args_.created_xuid) {
+        create_profile_args_.created_xuid = 0;
+        ReloadProfiles(false, flags_);
+        uint32_t at = 0;
+        for (uint32_t i = 0; i < users_needed_; i++) {
+          if (chosen_slots_[i] != XUserIndexAny && !chosen_xuids_[i]) {
+            at = i;
+            break;
+          }
+        }
+        const auto first = profile_manager_->GetAccount(chosen_xuids_[0]);
+        if (first && first->GetGamertagString() == "Player") {
+          at = 0;
+        }
+        if (chosen_slots_[at] != XUserIndexAny) {
+          chosen_xuids_[at] = made;
+          XELOGI("Game Vault: the new profile is chosen for player {}", at + 1);
+        }
       }
     }
 

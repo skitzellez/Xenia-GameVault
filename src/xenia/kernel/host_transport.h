@@ -72,6 +72,9 @@ class HostTransport final : public SocketTransport {
 
  private:
   void ReportTimeout(int ret, uint32_t timeout_ms) const;
+  // Sends a datagram to an Xbox Live player on the Game Vault relay. False if
+  // it has to go over the host socket. |to| is null on a connected socket.
+  bool SendToLivePlayer(const uint8_t* buf, uint32_t len, const sockaddr* to);
   void RememberPeer();
 
   void StopEventWatcher();
@@ -82,6 +85,9 @@ class HostTransport final : public SocketTransport {
 
   uint64_t native_handle_ = X_INVALID_SOCKET;
   bool datagram_ = false;
+
+  // The Xbox Live player a datagram socket is connected to through the relay.
+  sockaddr_in live_peer_ = {};
 
   bool event_select_active_ = false;
   bool shutdown_send_ = false;

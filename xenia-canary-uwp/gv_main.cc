@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <fstream>
 #include <map>
 #include <set>
@@ -83,7 +84,12 @@
 #include "UWPUtil.h"
 #include "WinRTKeyboard.h"
 #include "xenia/base/string_util.h"
+#include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/live_relay.h"
+#include "xenia/kernel/xam/friends_manager.h"
+#include "xenia/kernel/xam/presence_manager.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/ui/friends_ui_util.h"
 #include "XeniaUWP.h"
 
 #if XE_PLATFORM_WIN32 == 1 || defined(_WIN32)
@@ -122,6 +128,7 @@ DEFINE_bool(gv_save_states_beta, true,
             "General");
 
 DECLARE_bool(gv_smooth_motion);
+DECLARE_int32(network_mode);
 namespace xe::ui::d3d12 {
 uint64_t gv_smooth_made_total();
 }
@@ -1853,7 +1860,8 @@ class GameMenu final : public ui::ImGuiDialog {
 
  protected:
   enum class Page { kMain, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
-                    kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements, kGamertag };
+                    kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements, kGamertag,
+                    kOnline, kOnlineApply, kFriends, kFriend, kPlayersHere, kAddFriend };
 
   void OnDraw(ImGuiIO& io) override {
     ++frames_;
@@ -1931,6 +1939,24 @@ class GameMenu final : public ui::ImGuiDialog {
       case Page::kGamertag:
         DrawGamertag(scale);
         break;
+      case Page::kOnline:
+        DrawOnline(scale);
+        break;
+      case Page::kOnlineApply:
+        DrawOnlineApply(scale);
+        break;
+      case Page::kFriends:
+        DrawFriends(scale);
+        break;
+      case Page::kFriend:
+        DrawFriend(scale);
+        break;
+      case Page::kPlayersHere:
+        DrawPlayersHere(scale);
+        break;
+      case Page::kAddFriend:
+        DrawAddFriend(scale);
+        break;
     }
     ImGui::End();
     ImGui::PopStyleColor(5);
@@ -1947,6 +1973,12 @@ class GameMenu final : public ui::ImGuiDialog {
         Show(Page::kBase);
       } else if (page_ == Page::kBaseCreate) {
         Show(Page::kBaseKind);
+      } else if (page_ == Page::kFriend) {
+        Show(Page::kFriends);
+      } else if (page_ == Page::kGamertag || page_ == Page::kOnlineApply || page_ == Page::kFriends ||
+                 page_ == Page::kPlayersHere || page_ == Page::kAddFriend) {
+        OpenTyping(false);
+        Show(Page::kOnline);
       } else {
         OpenTyping(false);
         Show(Page::kMain);
@@ -2037,8 +2069,9 @@ class GameMenu final : public ui::ImGuiDialog {
                                                   xe::countof(changed.gamertag));
         if (profiles->UpdateAccount(user->xuid(), &changed)) {
           XELOGI("Game Vault: gamertag changed ({} letters)", name.size());
+          kernel::live_relay::SetMe(user->GetOnlineXUID(), name);
           OpenTyping(false);
-          Show(Page::kMain);
+          Show(Page::kOnline);
         } else {
           gamertag_message_ = GvT("Could not save it. Try again");
         }
@@ -2046,12 +2079,372 @@ class GameMenu final : public ui::ImGuiDialog {
     }
     if (ImGui::Button(GvT("Back"), button_)) {
       OpenTyping(false);
-      Show(Page::kMain);
+      Show(Page::kOnline);
     }
     if (!gamertag_message_.empty()) {
       ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "%s", gamertag_message_.c_str());
     }
     Hint("Your name in games and online. Some games show it after a restart.", scale);
+  }
+
+  // ---- Friends & Online -------------------------------------------------------------------------------------
+  // Game Vault: everything for playing with other people in one place, with buttons only. Players had to find
+  // Online in Game Vault's settings, make a Live profile, and type a friend's 16-digit XUID: in a month nobody
+  // added one friend.
+  static bool OnlineOn() { return cvars::network_mode == 2; }
+  bool OnlineReady() const {
+    return OnlineOn() && emulator_->kernel_state()->GetXboxLiveAPI()->GetInitState() == kernel::XLiveAPI::InitState::Success;
+  }
+
+  // The game's own settings file, the one Game Vault's Xbox 360 Settings page writes: only its [Live] network_mode
+  // line changes.
+  bool SaveOnline(bool on) {
+    if (config::gamevault_settings_folder.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(config::gamevault_settings_folder, ec);
+    const auto path = config::gamevault_settings_folder /
+                      fmt::format("{:08X}.config.toml", emulator_->game_config_title_id());
+    std::vector<std::string> lines;
+    {
+      std::ifstream in(path);
+      for (std::string line; std::getline(in, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        lines.push_back(line);
+      }
+    }
+    const std::string value = fmt::format("network_mode = {}", on ? 2 : 0);
+    size_t section = lines.size(), found = lines.size();
+    bool inside = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (!lines[i].empty() && lines[i][0] == '[') {
+        inside = lines[i] == "[Live]";
+        if (inside) section = i;
+      } else if (inside && lines[i].rfind("network_mode", 0) == 0) {
+        found = i;
+      }
+    }
+    if (found < lines.size()) {
+      lines[found] = value;
+    } else if (section < lines.size()) {
+      lines.insert(lines.begin() + section + 1, value);
+    } else {
+      lines.push_back("[Live]");
+      lines.push_back(value);
+    }
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& line : lines) out << line << "\n";
+    out.flush();
+    XELOGI("Game Vault: Online turned {} in the menu{}", on ? "on" : "off", out.good() ? "" : ", not saved");
+    return out.good();
+  }
+
+  void DrawOnline(float scale) {
+    Title("Friends & Online", scale);
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user) {
+      Show(Page::kMain);
+      return;
+    }
+    if (!OnlineOn()) {
+      Hint("Play online with friends. Nothing to set up on your router.", scale);
+      ImGui::SetWindowFontScale(1.2f * scale);
+      if (ImGui::Button(GvT("Turn On Online"), button_)) {
+        Show(Page::kOnlineApply);
+      }
+    } else if (!OnlineReady()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.70f, 0.40f, 1.0f), "%s", GvT("The online server did not answer."));
+      if (ImGui::Button(GvT("Try Again"), button_)) {
+        Show(Page::kOnlineApply);
+      }
+    } else {
+      RefreshFriends(user);
+      const std::string code = kernel::live_relay::FriendCode(user->GetOnlineXUID());
+      if (!code.empty()) {
+        ImGui::SetWindowFontScale(0.95f * scale);
+        ImGui::TextDisabled("%s", GvT("Your Friend Code"));
+        ImGui::SetWindowFontScale(1.9f * scale);
+        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", code.c_str());
+        ImGui::SetWindowFontScale(1.2f * scale);
+        ImGui::Spacing();
+      }
+      int online = 0;
+      for (const auto& f : friends_) {
+        online += kernel::xam::ui::GetFriendStatus(f.state.get()).online ? 1 : 0;
+      }
+      if (ImGui::Button(fmt::format(fmt::runtime(GvT("Friends  ({} online)###gv_friends")), online).c_str(), button_)) {
+        list_page_ = 0;
+        Show(Page::kFriends);
+      }
+      const size_t here = OthersHere(user).size();
+      if (ImGui::Button(fmt::format(fmt::runtime(GvT("Players in This Game  ({})###gv_here")), here).c_str(), button_)) {
+        list_page_ = 0;
+        Show(Page::kPlayersHere);
+      }
+      if (ImGui::Button(GvT("Add a Friend"), button_)) {
+        friend_buf_.fill(0);
+        online_message_.clear();
+        OpenTyping(true);
+        Show(Page::kAddFriend);
+      }
+    }
+    if (ImGui::Button(fmt::format(fmt::runtime(GvT("Gamertag: {}###gv_gamertag")), user->name()).c_str(), button_)) {
+      gamertag_buf_.fill(0);
+      const std::string now = user->name();
+      std::memcpy(gamertag_buf_.data(), now.data(), std::min(now.size(), size_t(15)));
+      gamertag_message_.clear();
+      OpenTyping(true);
+      Show(Page::kGamertag);
+    }
+    if (OnlineOn() && ImGui::Button(GvT("Turn Off Online"), button_)) {
+      turn_off_ = true;
+      Show(Page::kOnlineApply);
+      return;
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kMain);
+    }
+    OnlineMessage();
+  }
+
+  void OnlineMessage() {
+    if (!online_message_.empty()) {
+      ImGui::TextColored(online_good_ ? ImVec4(0.40f, 0.85f, 0.45f, 1.0f) : ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "%s",
+                         online_message_.c_str());
+    }
+  }
+
+  void DrawOnlineApply(float scale) {
+    const bool on = !turn_off_;
+    Title(on ? "Turn On Online" : "Turn Off Online", scale);
+    ImGui::SetWindowFontScale(1.0f * scale);
+    ImGui::TextWrapped("%s", GvT("The game has to start again. Save your game first."));
+    ImGui::SetWindowFontScale(1.2f * scale);
+    ImGui::Spacing();
+    const bool now = ImGui::Button(GvT("Restart the game now"), button_);
+    if (now || ImGui::Button(GvT("Next time the game starts"), button_)) {
+      turn_off_ = false;
+      online_good_ = SaveOnline(on);
+      if (!online_good_) {
+        online_message_ = GvT("Could not save it. Try again");
+        Show(Page::kOnline);
+      } else if (now) {
+        CloseThen([this]() {
+          emulator_->kernel_state()->GetXboxLiveAPI()->ConnectAtNextTitle();
+          actions_.restart();
+        });
+      } else {
+        online_message_ = GvT("Saved for the next start");
+        Show(Page::kOnline);
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      turn_off_ = false;
+      Show(Page::kOnline);
+    }
+  }
+
+  // The list as the server has it, asked for again every 6 seconds while a page shows it.
+  void RefreshFriends(kernel::xam::UserProfile* user) {
+    auto* presence = emulator_->kernel_state()->presence_manager();
+    const auto now = std::chrono::steady_clock::now();
+    const bool busy = friends_sync_.valid() &&
+                      friends_sync_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    if (!busy && (friends_at_ == std::chrono::steady_clock::time_point{} || now - friends_at_ > std::chrono::seconds(6))) {
+      friends_at_ = now;
+      friends_sync_ = presence->SyncPresenceAsync(user->xuid());
+    }
+    if (now - friends_read_ > std::chrono::milliseconds(500)) {
+      friends_read_ = now;
+      friends_ = presence->GetFriendsPresenceSorted(user->xuid());
+    }
+  }
+  static std::string FriendName(const kernel::X_ONLINE_FRIEND& f) {
+    const std::string name(f.Gamertag, strnlen(f.Gamertag, sizeof(f.Gamertag)));
+    return name.empty() ? kernel::live_relay::FriendCode(f.xuid.get()) : name;
+  }
+  bool CanJoin(const kernel::X_ONLINE_FRIEND& f) const {
+    return f.session_id.as_uint64() && f.title_id.get() == emulator_->kernel_state()->title_id();
+  }
+  static std::vector<kernel::live_relay::PlayerHere> OthersHere(kernel::xam::UserProfile* user) {
+    auto here = kernel::live_relay::PlayersHere();
+    const uint64_t me = user->GetOnlineXUID();
+    std::erase_if(here, [me](const auto& p) { return p.xuid == me; });
+    return here;
+  }
+
+  void DrawFriends(float scale) {
+    Title("Friends", scale);
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user || !OnlineReady()) {
+      Show(Page::kOnline);
+      return;
+    }
+    RefreshFriends(user);
+    constexpr size_t kPerPage = 8;
+    if (friends_.empty()) {
+      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::TextWrapped("%s", GvT("No friends yet. Add one with their friend code, or pick a player in this game."));
+      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::Spacing();
+    }
+    const size_t first = ListPage(friends_.size(), kPerPage);
+    for (size_t i = first; i < std::min(first + kPerPage, friends_.size()); ++i) {
+      const auto& f = friends_[i];
+      const bool on = kernel::xam::ui::GetFriendStatus(f.state.get()).online;
+      const bool same = f.title_id.get() == emulator_->kernel_state()->title_id();
+      const char* what = CanJoin(f) ? "You can join" : on && same ? "Playing this game" : on ? "Online" : "Offline";
+      ImGui::PushStyleColor(ImGuiCol_Text, CanJoin(f) ? IM_COL32(130, 225, 140, 255)
+                                           : on       ? IM_COL32(255, 255, 255, 255)
+                                                      : IM_COL32(150, 158, 175, 255));
+      const bool pick = ImGui::Button(
+          fmt::format("{}   \xC2\xB7   {}###gv_friend{:016X}", FriendName(f), GvT(what), f.xuid.get()).c_str(), button_);
+      ImGui::PopStyleColor();
+      if (pick) {
+        friend_ = f;
+        Show(Page::kFriend);
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kOnline);
+    }
+    if (friends_.size() > kPerPage) {
+      ImGui::TextDisabled(GvT("Page %d of %d"), int(list_page_ + 1), int((friends_.size() + kPerPage - 1) / kPerPage));
+      Hint("LB / RB: page.  B: back.", scale);
+    }
+  }
+
+  void DrawFriend(float scale) {
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user || !OnlineReady()) {
+      Show(Page::kOnline);
+      return;
+    }
+    RefreshFriends(user);
+    const uint64_t xuid = friend_.xuid.get();
+    for (const auto& f : friends_) {
+      if (f.xuid.get() == xuid) friend_ = f;   // a game may have opened meanwhile
+    }
+    Title(FriendName(friend_).c_str(), scale);
+    if (CanJoin(friend_)) {
+      if (ImGui::Button(GvT("Join Game"), button_)) {
+        const uint64_t me = user->xuid();
+        CloseThen([this, me, xuid]() {   // the game takes it from here, as with an invite on the console
+          auto* ks = emulator_->kernel_state();
+          auto* profile = ks->xam_state()->GetUserProfile(me);
+          if (!profile) return;
+          kernel::X_INVITE_INFO invite = {};
+          invite.xuid_invitee = profile->GetOnlineXUID();
+          invite.xuid_inviter = xuid;
+          invite.title_id = ks->title_id();
+          invite.from_game_invite = true;
+          profile->SetSelfInvite(invite);
+          ks->BroadcastNotification(kXNotificationLiveInviteAccepted,
+                                    ks->xam_state()->GetUserIndexAssignedToProfileFromXUID(me));
+          XELOGI("Game Vault: joining a friend's game from the menu");
+        });
+      }
+    } else {
+      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::TextWrapped("%s", GvT("You can join when they host a match in this same game."));
+      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::Spacing();
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kFriends);
+    }
+    if (ImGui::Button(GvT("Remove Friend"), button_)) {
+      emulator_->kernel_state()->friends_manager()->RemoveFriend(user->xuid(), xuid);
+      friends_read_ = {};
+      Show(Page::kFriends);
+    }
+  }
+
+  void AddFriend(kernel::xam::UserProfile* user, uint64_t xuid, const std::string& name) {
+    auto* friends = emulator_->kernel_state()->friends_manager();
+    online_good_ = false;
+    if (xuid == user->GetOnlineXUID()) {
+      online_message_ = GvT("That is your own code");
+    } else if (friends->IsFriend(user->xuid(), xuid)) {
+      online_message_ = GvT("Already on your friends list");
+    } else if (!friends->AddFriend(user->xuid(), xuid)) {
+      online_message_ = GvT("Could not add them. Your list may be full");
+    } else {
+      kernel::live_relay::TellAdded(xuid);
+      online_good_ = true;
+      online_message_ = fmt::format(fmt::runtime(GvT("Added {}")), name);
+      friends_at_ = {}, friends_read_ = {};
+      XELOGI("Game Vault: friend added in the menu");
+    }
+  }
+
+  void DrawPlayersHere(float scale) {
+    Title("Players in This Game", scale);
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user || !OnlineReady()) {
+      Show(Page::kOnline);
+      return;
+    }
+    const auto here = OthersHere(user);
+    constexpr size_t kPerPage = 8;
+    if (here.empty()) {
+      ImGui::SetWindowFontScale(1.0f * scale);
+      ImGui::TextWrapped("%s", GvT("Nobody else is in this game online right now."));
+      ImGui::SetWindowFontScale(1.2f * scale);
+      ImGui::Spacing();
+    }
+    const size_t first = ListPage(here.size(), kPerPage);
+    for (size_t i = first; i < std::min(first + kPerPage, here.size()); ++i) {
+      const auto& p = here[i];
+      const bool already = emulator_->kernel_state()->friends_manager()->IsFriend(user->xuid(), p.xuid);
+      if (ImGui::Button(fmt::format("{}   \xC2\xB7   {}###gv_here{:016X}", p.gamertag,
+                                    GvT(already ? "Your friend" : "Add friend"), p.xuid).c_str(), button_)) {
+        AddFriend(user, p.xuid, p.gamertag);
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      online_message_.clear();
+      Show(Page::kOnline);
+    }
+    if (here.size() > kPerPage) Hint("LB / RB: page.  B: back.", scale);
+    OnlineMessage();
+  }
+
+  void DrawAddFriend(float scale) {
+    Title("Add a Friend", scale);
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user || !OnlineReady()) {
+      OpenTyping(false);
+      Show(Page::kOnline);
+      return;
+    }
+    ImGui::PushItemWidth(-FLT_MIN);
+    if (frames_ == page_frame_ + 1) {
+      ImGui::SetKeyboardFocusHere();
+    }
+    const bool entered = ImGui::InputTextWithHint("##gv_friend_code", "ABCDE-12345", friend_buf_.data(), friend_buf_.size(),
+                                                  ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase);
+    ImGui::PopItemWidth();
+    ImGui::Spacing();
+    if (ImGui::Button(GvT("Add Friend"), button_) || entered) {
+      const std::string text(friend_buf_.data());
+      if (const auto xuid = kernel::live_relay::ParseFriendCode(text)) {
+        AddFriend(user, *xuid, kernel::live_relay::FriendCode(*xuid));
+        if (online_good_) {
+          OpenTyping(false);
+          Show(Page::kOnline);
+        }
+      } else {
+        online_good_ = false;
+        online_message_ = GvT("That code is not right. Check each letter");
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      OpenTyping(false);
+      online_message_.clear();
+      Show(Page::kOnline);
+    }
+    OnlineMessage();
+    Hint("Your friend finds the code in this menu, under Friends & Online.", scale);
   }
 
   void DrawMain(float scale) {
@@ -2081,16 +2474,9 @@ class GameMenu final : public ui::ImGuiDialog {
     if (ImGui::Button(GvT("Controllers"), button_)) {
       Show(Page::kControllers);
     }
-    if (kernel::xam::UserProfile* user = GvPlayerOne()) {
-      const std::string label = fmt::format(fmt::runtime(GvT("Gamertag: {}###gv_gamertag")), user->name());
-      if (ImGui::Button(label.c_str(), button_)) {
-        gamertag_buf_.fill(0);
-        const std::string now = user->name();
-        std::memcpy(gamertag_buf_.data(), now.data(), std::min(now.size(), size_t(15)));
-        gamertag_message_.clear();
-        OpenTyping(true);
-        Show(Page::kGamertag);
-      }
+    if (GvPlayerOne() && ImGui::Button(GvT("Friends & Online"), button_)) {
+      online_message_.clear();
+      Show(Page::kOnline);
     }
     if (!achievements_.items.empty()) {
       const std::string label = fmt::format(fmt::runtime(GvT("Achievements  ({} of {})###gv_achievements")),
@@ -2632,6 +3018,13 @@ class GameMenu final : public ui::ImGuiDialog {
   std::string portal_message_;
   std::array<char, 16> gamertag_buf_{};
   std::string gamertag_message_;
+  std::array<char, 24> friend_buf_{};
+  std::string online_message_;
+  bool online_good_ = false, turn_off_ = false;
+  std::vector<kernel::X_ONLINE_FRIEND> friends_;
+  kernel::X_ONLINE_FRIEND friend_{};
+  std::future<void> friends_sync_;
+  std::chrono::steady_clock::time_point friends_at_{}, friends_read_{};
   bool typing_ = false;
   bool hold_guard_ = true;
   int base_player_ = 0;

@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "xenia/base/byte_order.h"
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/xsocket.h"
 
 // The calls that differ between hosts are in host_transport_win.cc and
@@ -98,6 +99,10 @@ uint16_t HostTransport::GetBoundPort() const {
 
 int HostTransport::SendTo(const uint8_t* buf, uint32_t len, const sockaddr* to,
                           socklen_t to_len) {
+  if (SendToLivePlayer(buf, len, to)) {
+    return static_cast<int>(len);
+  }
+
   const int ret = ReportHostError(sendto(
       native_handle_, reinterpret_cast<const char*>(buf), len, 0, to, to_len));
 
@@ -108,6 +113,38 @@ int HostTransport::SendTo(const uint8_t* buf, uint32_t len, const sockaddr* to,
   ReportTimeout(ret, send_timeout_ms_);
 
   return ret;
+}
+
+bool HostTransport::SendToLivePlayer(const uint8_t* buf, uint32_t len,
+                                     const sockaddr* to) {
+  if (!datagram_ || !live_relay::Active()) {
+    return false;
+  }
+
+  const sockaddr_in* player =
+      to ? reinterpret_cast<const sockaddr_in*>(to) : &live_peer_;
+  if (!player->sin_port) {
+    return false;
+  }
+
+  // Sending binds a socket that isn't bound yet.
+  sockaddr_in local = {};
+  socklen_t local_len = sizeof(local);
+  if (getsockname(native_handle_, reinterpret_cast<sockaddr*>(&local),
+                  &local_len) < 0 ||
+      !local.sin_port) {
+    local = {};
+    local.sin_family = AF_INET;
+    local_len = sizeof(local);
+    if (bind(native_handle_, reinterpret_cast<sockaddr*>(&local),
+             sizeof(local)) < 0 ||
+        getsockname(native_handle_, reinterpret_cast<sockaddr*>(&local),
+                    &local_len) < 0) {
+      return false;
+    }
+  }
+
+  return live_relay::Send(local.sin_port, *player, buf, len);
 }
 
 void HostTransport::EventReset() { last_queued_bytes_ = QueuedReceiveBytes(); }

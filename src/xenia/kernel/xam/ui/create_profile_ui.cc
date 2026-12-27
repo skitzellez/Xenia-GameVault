@@ -161,6 +161,7 @@ void CreateProfileFromArgs(Emulator* emulator, CreateProfileUIArgs& args) {
   }
 
   ApplyNewProfileDefaults(kernel_state, xuid, autologin, args);
+  args.created_xuid = xuid;
 }
 
 bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,

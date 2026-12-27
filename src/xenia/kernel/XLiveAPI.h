@@ -102,6 +102,7 @@ class XLiveAPI {
   static std::string BuildEndpoint(std::string endpoint);
 
   void Init();
+  void ConnectAtNextTitle();
 
   NETWORK_MODE RefreshNetworkMode(bool lan_limit);
 

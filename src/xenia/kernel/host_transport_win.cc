@@ -14,6 +14,7 @@
 #include <chrono>
 
 #include "xenia/base/byte_order.h"
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/xsocket.h"
 
 namespace xe {
@@ -185,6 +186,16 @@ int HostTransport::Connect(const sockaddr* addr) {
              sizeof(rto), nullptr, 0, &bytes_returned, nullptr, nullptr);
   }
 
+  // Datagrams of an Xbox Live player on the relay come from a local address.
+  live_peer_ = {};
+  sockaddr_in local = {};
+  if (datagram_ && live_relay::LocalAddress(*addr_in, &local)) {
+    live_peer_ = *addr_in;
+    return ReportHostError(connect(native_handle_,
+                                   reinterpret_cast<const sockaddr*>(&local),
+                                   sizeof(local)));
+  }
+
   // The guest's length is ignored, the whole address is always read.
   return ReportHostError(connect(native_handle_, addr, sizeof(sockaddr_in)));
 }
@@ -194,7 +205,11 @@ int HostTransport::Listen(int backlog) {
 }
 
 int HostTransport::GetPeerName(sockaddr* addr, socklen_t* len) {
-  return ReportHostError(getpeername(native_handle_, addr, len));
+  const int ret = ReportHostError(getpeername(native_handle_, addr, len));
+  if (!ret && live_peer_.sin_port) {
+    live_relay::FixSource(addr);
+  }
+  return ret;
 }
 
 // The host already reports a timed out receive or send as WSAETIMEDOUT.
@@ -207,11 +222,20 @@ int HostTransport::Recv(uint8_t* buf, uint32_t len) {
 
 int HostTransport::RecvFrom(uint8_t* buf, uint32_t len, sockaddr* from,
                             socklen_t* from_len) {
-  return ReportHostError(recvfrom(native_handle_, reinterpret_cast<char*>(buf),
-                                  len, 0, from, from_len));
+  const int ret =
+      ReportHostError(recvfrom(native_handle_, reinterpret_cast<char*>(buf),
+                               len, 0, from, from_len));
+  if (datagram_ && from) {
+    live_relay::FixSource(from);
+  }
+  return ret;
 }
 
 int HostTransport::Send(const uint8_t* buf, uint32_t len) {
+  if (live_peer_.sin_port && SendToLivePlayer(buf, len, nullptr)) {
+    return static_cast<int>(len);
+  }
+
   return ReportHostError(
       send(native_handle_, reinterpret_cast<const char*>(buf), len, 0));
 }
@@ -219,6 +243,20 @@ int HostTransport::Send(const uint8_t* buf, uint32_t len) {
 int HostTransport::SendBuffers(const std::vector<HostBuffer>& buffers,
                                const sockaddr* to, int to_len,
                                uint32_t* bytes_sent) {
+  if (datagram_ && live_relay::Active()) {
+    std::vector<uint8_t> datagram;
+    for (const HostBuffer& buffer : buffers) {
+      datagram.insert(datagram.end(), buffer.data, buffer.data + buffer.len);
+    }
+    if (SendToLivePlayer(datagram.data(),
+                         static_cast<uint32_t>(datagram.size()), to)) {
+      *bytes_sent = static_cast<uint32_t>(datagram.size());
+      // The callers read the last error even after a send that worked.
+      XSocket::XWSASetLastError(X_WSA_ERROR::X_WSA_NO_ERROR);
+      return X_ERROR_SUCCESS;
+    }
+  }
+
   std::vector<WSABUF> host_buffers(buffers.size());
 
   for (size_t i = 0; i < buffers.size(); i++) {
@@ -239,9 +277,13 @@ int HostTransport::ReceiveBuffer(const HostBuffer& buffer, sockaddr* from,
   recv_buffer.buf = buffer.data;
   recv_buffer.len = buffer.len;
 
-  return ReportHostError(::WSARecvFrom(
+  const int ret = ReportHostError(::WSARecvFrom(
       native_handle_, &recv_buffer, 1, reinterpret_cast<DWORD*>(bytes_received),
       reinterpret_cast<DWORD*>(flags), from, from_len, nullptr, nullptr));
+  if (datagram_ && from) {
+    live_relay::FixSource(from);
+  }
+  return ret;
 }
 
 int HostTransport::Select(bool write, long timeout_us) {

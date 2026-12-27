@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/xam/xam_ui.h"
 
 #include <algorithm>
@@ -1333,8 +1334,9 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
 
     bool is_self = false;
 
-    if (xuid_string.length() == 16) {
-      xuid = string_util::from_string<uint64_t>(xuid_string, true);
+    // Game Vault: a friend code (ABCDE-12345), or the 16-digit XUID as before
+    if (const auto code = live_relay::ParseFriendCode(xuid_string)) {
+      xuid = *code;
 
       args.valid_xuid = IsOnlineXUID(xuid);
 
@@ -1348,7 +1350,7 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
     const bool can_add =
         args.valid_xuid && !args.are_friends && !is_self && !max_friends;
 
-    ImGui::TextUnformatted("Friend's Online XUID:");
+    ImGui::TextUnformatted("Friend Code:");
 
     ImGui::SameLine();
 
@@ -1372,10 +1374,9 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
 
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     const bool submitted =
-        ImGui::InputTextWithHint("##AddFriend", "0009XXXXXXXXXXXX",
+        ImGui::InputTextWithHint("##AddFriend", "ABCDE-12345",
                                  args.add_xuid_, sizeof(args.add_xuid_),
-                                 ImGuiInputTextFlags_CharsHexadecimal |
-                                     ImGuiInputTextFlags_CharsUppercase |
+                                 ImGuiInputTextFlags_CharsUppercase |
                                      ImGuiInputTextFlags_EnterReturnsTrue);
 
 #if !XE_PLATFORM_WINRT   // Game Vault: on a TV the tip covered the Add button
@@ -1427,15 +1428,13 @@ bool xeDrawAddFriend(xe::ui::ImGuiDrawer* imgui_drawer, UserProfile* profile,
       ImGui::TextColored(ImColor(ui::kAddFriendErrorColor),
                          "Your friends list is full.");
     } else if (xuid_string.empty()) {
-      ImGui::TextDisabled("Enter a 16 digit online XUID.");
-    } else if (xuid_string.length() < 16) {
-      ImGui::TextDisabled("%zu/16 digits", xuid_string.length());
-    } else if (IsOfflineXUID(xuid)) {
-      ImGui::TextColored(ImColor(ui::kAddFriendErrorColor),
-                         "This is an offline XUID.");
+      ImGui::TextDisabled("Your code: %s",
+                          live_relay::FriendCode(profile->GetOnlineXUID()).c_str());
+    } else if (!args.valid_xuid && xuid_string.length() < 10) {
+      ImGui::TextDisabled("10 letters and numbers");
     } else if (!args.valid_xuid) {
       ImGui::TextColored(ImColor(ui::kAddFriendErrorColor),
-                         "Online XUIDs start with 0009.");
+                         "That code is not right.");
     } else if (is_self) {
       ImGui::TextColored(ImColor(ui::kAddFriendWarningColor),
                          "You can't add yourself.");

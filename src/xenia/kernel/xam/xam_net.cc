@@ -22,6 +22,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/util/net_utils.h"
 #include "xenia/kernel/util/network_adapter_manager_interface.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -816,7 +817,10 @@ dword_result_t NetDll_XNetXnAddrToInAddr_entry(dword_t caller,
   }
 
   if (cvars::network_mode == NETWORK_MODE::XBOXLIVE) {
-    in_addr->s_addr = xn_addr->inaOnline.s_addr;
+    // Game Vault: the relay knows players apart that share a public address.
+    const uint32_t player = live_relay::GuestAddress(
+        *xn_addr, xid ? uint64_t(xid->as_uintBE64()) : 0);
+    in_addr->s_addr = player ? player : xn_addr->inaOnline.s_addr;
   }
 
   return X_ERROR_SUCCESS;
@@ -864,6 +868,21 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
 
   const uint64_t cached_session_id =
       kernel_state()->GetXboxLiveAPI()->GetSystemlinkID();
+
+  // Game Vault: a player on the relay is known by console, not by address.
+  XNADDR relay_address;
+  uint64_t relay_session = 0;
+  if (live_relay::FindPlayer(xn_addr->inaOnline.s_addr, &relay_address,
+                             &relay_session) &&
+      (relay_session || cached_session_id || !xid_ptr)) {
+    std::memcpy(xn_addr, &relay_address, sizeof(relay_address));
+    if (xid_ptr) {
+      const xe::be<uint64_t> session_id =
+          cached_session_id ? cached_session_id : relay_session;
+      std::memcpy(xid_ptr, &session_id, sizeof(session_id));
+    }
+    return X_STATUS_SUCCESS;
+  }
 
   const uint32_t online_ip = xn_addr->inaOnline.s_addr;
 

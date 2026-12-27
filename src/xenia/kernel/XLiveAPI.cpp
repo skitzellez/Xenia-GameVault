@@ -25,6 +25,7 @@
 #include "xenia/base/string_util.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/live_relay.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/curl_utils.h"
 #include "xenia/kernel/util/friends_util.h"
@@ -329,8 +330,29 @@ std::string XLiveAPI::BuildEndpoint(std::string endpoint) {
   return fmt::format("{}{}/{}", GetApiAddress(), kApiVersion, endpoint);
 }
 
+// Game Vault: the player turned Online on in the in-game menu; the game that starts next connects as after a
+// fresh start.
+void XLiveAPI::ConnectAtNextTitle() {
+  whoami_result_ = {};
+  initialized_ = InitState::Pending;
+}
+
+static void StartLiveRelay() {
+  // Game Vault: players reach each other through our relay, with no router port to open.
+  if (cvars::network_mode != NETWORK_MODE::XBOXLIVE) {
+    return;
+  }
+  live_relay::Start(kernel_state()->title_id());
+  if (const auto player_one = kernel_state()->xam_state()->GetUserProfile(static_cast<uint32_t>(0))) {
+    live_relay::SetMe(player_one->GetOnlineXUID(), player_one->name());
+  }
+}
+
 void XLiveAPI::Init() {
   if (GetInitState() != InitState::Pending) {
+    if (GetInitState() == InitState::Success) {
+      StartLiveRelay();   // a game that started its next part, or another game
+    }
     return;
   }
 
@@ -385,6 +407,8 @@ void XLiveAPI::Init() {
 
   // Delete sessions on start-up.
   DeleteAllSessions();
+
+  StartLiveRelay();
 }
 
 NETWORK_MODE XLiveAPI::RefreshNetworkMode(bool lan_limit) {
