@@ -45,6 +45,8 @@ class X64CodeCache;
 
 typedef void* (*HostToGuestThunk)(void* target, void* arg0, void* arg1);
 typedef void* (*GuestToHostThunk)(void* target, void* arg0, void* arg1);
+// Game Vault: what ResolveFunction answers for a call that just returns.
+inline constexpr uint64_t kGvReturnToCaller = 1;
 typedef void (*ResolveFunctionThunk)();
 // Host entry to a stwcx. helper, returns 1 if the store landed. The value is
 // guest endian.

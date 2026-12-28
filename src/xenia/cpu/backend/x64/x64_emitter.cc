@@ -705,6 +705,18 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
       thread_state->processor()->ResolveCallTarget(guest_context, &address);
   if (!fn) {
     XELOGE("No guest code at {:08X} for a call", address);
+    // Game Vault: a jump to host address 0 stopped the whole game thread (NBA
+    // 2K10 and NBA Elite 11 call a function pointer that is still 0). The call
+    // returns 0 to the game instead. A game that keeps doing it is lost and
+    // stops as before.
+    static std::atomic<uint32_t> gv_missing_calls{0};
+    if (address < 0x10000 &&
+        gv_missing_calls.fetch_add(1, std::memory_order_relaxed) < 64) {
+      XELOGE("Game Vault: the game called a function that is not there (lr {:08X}), going on",
+             static_cast<uint32_t>(guest_context->lr));
+      guest_context->r[3] = 0;
+      return kGvReturnToCaller;
+    }
     return 0;
   }
   auto x64_fn = static_cast<X64Function*>(fn);

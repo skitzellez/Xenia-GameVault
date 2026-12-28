@@ -734,7 +734,13 @@ ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {
   code_offsets.epilog = getSize();
 
   add(rsp, stack_size);
+  // Game Vault: no function there, back to the caller (see ResolveFunction).
+  Xbyak::Label gv_return;
+  cmp(rax, uint32_t(kGvReturnToCaller));
+  je(gv_return);
   jmp(rax);
+  L(gv_return);
+  ret();
 #else
   // Function is called with the following params:
   // edx = target PPC address
