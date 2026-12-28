@@ -40,6 +40,14 @@ class DriveTiming {
   // Where the previous request ended.
   const Entry* head_entry_ = nullptr;
   uint64_t head_offset_ = 0;
+  // Game Vault: where the last few files being read side by side are at (gv_drive_near_kb)
+  struct Place {
+    const Entry* entry = nullptr;
+    uint64_t offset = 0;
+    uint64_t used = 0;
+  };
+  Place places_[8];
+  uint64_t requests_ = 0, seeks_ = 0, near_ = 0;
 };
 
 class Device {

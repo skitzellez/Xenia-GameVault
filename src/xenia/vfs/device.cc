@@ -27,11 +27,22 @@ DEFINE_double(gv_drive_speed, 8.0,
               "Finding it always takes the drive's own time. "
               "1 = as on the console.",
               "Storage");
+// Game Vault: every jump cost a full seek, also one of a few hundred bytes, and one between two files read side by side.
+// nail'd reads its files half a KB at a time: 14,779 reads, 4 s of real reading, 86 s of waiting for the model (12-28).
+// A real drive keeps reading ahead for several files at once, so what is near the place it read last is there already.
+DEFINE_int32(gv_drive_near_kb, 512,
+             "Game Vault: with storage_request_timing, a small read (up to 32 KB) this near (KB) to one of the last 8 places read is found without a seek. "
+             "0 = every jump is a seek.",
+             "Storage");
 
 namespace xe {
 namespace vfs {
 
 namespace {
+// Game Vault: handing over what the drive's memory holds. Only for small reads: the games that need a read to take its time
+// (UEFA Champions League 2006-2007, Counter-Strike: GO) need it for the big ones they load with.
+constexpr double kNearMs = 0.5;
+constexpr size_t kNearLargest = 32 * 1024;
 // Positioning and rotational latency, unscaled since scaling reopens the races.
 constexpr double kSeekMs = 6.0;
 // A 360 hard disk, which is what installed content is read from.
@@ -50,11 +61,38 @@ uint64_t DriveTiming::Reserve(const Entry* entry, uint64_t offset,
   }
 
   std::lock_guard<std::mutex> lock(lock_);
-  const bool seek = entry != head_entry_ || offset != head_offset_;
+  bool seek = entry != head_entry_ || offset != head_offset_;
   head_entry_ = entry;
   head_offset_ = offset + length;
+  double place_ms = seek ? kSeekMs : 0.0;
+  if (cvars::gv_drive_near_kb > 0) {
+    const uint64_t reach = uint64_t(cvars::gv_drive_near_kb) * 1024;
+    Place* place = nullptr;
+    Place* oldest = &places_[0];
+    for (Place& p : places_) {
+      if (p.entry == entry && offset + reach >= p.offset && offset <= p.offset + reach) {
+        place = &p;
+        break;
+      }
+      if (p.used < oldest->used) oldest = &p;
+    }
+    if (place && seek && length <= kNearLargest) {
+      seek = false;
+      // reading ahead for it takes one seek for every stretch this long
+      place_ms = kNearMs + kSeekMs * double(length) / double(reach);
+      near_++;
+    }
+    if (!place) place = oldest;
+    *place = {entry, offset + length, ++requests_};
+  } else {
+    requests_++;
+  }
+  seeks_ += seek;
+  if (requests_ % 5000 == 0) {
+    XELOGI("Game Vault: the model of the console's drive: {} reads, {} seeks, {} found near the last ones", requests_, seeks_, near_);
+  }
   // The seek stays as it is (see kSeekMs): 1.1.8.730 divided it too.
-  const double ms = (seek ? kSeekMs : 0.0) +
+  const double ms = place_ms +
                     double(length) / kBytesPerMs / std::max(cvars::gv_drive_speed, 0.1);
 
   const double now = double(Clock::QueryHostUptimeMillis());

@@ -872,7 +872,7 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     // one player's console, 0 of 17 on .679). What .730 changed about when things happen is as before for it.
     {"5841125A", "[GPU]\nreadback_resolve = \"full\"\n"
                  "[CPU]\ngv_precompile_used_functions = 0\n"
-                 "[Storage]\ngv_drive_speed = 1.0\n[D3D12]\ngv_upload_thread = false\ngv_replay_thread = false\n"},
+                 "[Storage]\ngv_drive_speed = 1.0\ngv_drive_near_kb = 0\n[D3D12]\ngv_upload_thread = false\ngv_replay_thread = false\n"},
     {"55530804", "[GPU]\nreadback_resolve = \"full\"\n"},   // Dark Messiah: Might and Magic Elements
     // Call of Duty: Modern Warfare 3: blood pools drawn as solid red squares with gv_depth_no_alpha_kill (made for
     // Naughty Bear, which needs it); without it the splatter shape is right (console check 2026-11-24).
