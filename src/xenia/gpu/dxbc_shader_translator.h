@@ -1132,9 +1132,15 @@ class DxbcShaderTranslator : public ShaderTranslator {
     return cf_exec_bool_constant_ != kCfExecBoolConstantNone ||
            cf_exec_predicated_;
   }
-  void GvStoreFetched(const InstructionResult& result, bool is_predicated) {
+  void GvStoreFetched(const InstructionResult& result, bool is_predicated,
+                      bool any_float32 = false) {
     // Not infinite in any Xbox 360 texture format games sample in practice.
-    const GvValue values[4] = {};
+    // 32-bit floats of vertices may be any bits though (WWE '13: 0 * NaN has to
+    // be 0, or the face hangs on the wrong bone).
+    GvValue values[4] = {};
+    for (GvValue& value : values) {
+      value.special = any_float32;
+    }
     GvStoreValues(result, values, false, is_predicated || GvInConditional());
   }
   void GvScalarZeroCheck(const dxbc::Src& factor_0, const dxbc::Src& factor_1);

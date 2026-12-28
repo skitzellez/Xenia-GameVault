@@ -592,7 +592,14 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
              dxbc::Src::LF(0.0f));
   }
 
-  GvStoreFetched(instr.result, instr.is_predicated);
+  GvStoreFetched(instr.result, instr.is_predicated,
+                 instr.attributes.data_format == xenos::VertexFormat::k_32_FLOAT ||
+                     instr.attributes.data_format ==
+                         xenos::VertexFormat::k_32_32_FLOAT ||
+                     instr.attributes.data_format ==
+                         xenos::VertexFormat::k_32_32_32_FLOAT ||
+                     instr.attributes.data_format ==
+                         xenos::VertexFormat::k_32_32_32_32_FLOAT);
   StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
 }
 
