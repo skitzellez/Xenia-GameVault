@@ -1494,12 +1494,29 @@ static void InstallGameVaultAddOns(Emulator* emulator) {
     write_done(&original, size);
     XELOGI("Game Vault: installing add-on {}", original);
     {
-      // the folder in "xbox 360 add-ons" it came from: the game's name, as the player put it there
-      std::string name = original;
-      const size_t at = name.find("xbox 360 add-ons");
-      if (at != std::string::npos) name = name.substr(at + 17);
-      const size_t cut = name.find_first_of("\\/");
-      if (cut != std::string::npos && cut > 0) name = name.substr(0, cut);
+      // the folder it came from, the game's name as the player put it there: in "xbox 360 add-ons", else the one
+      // the title ID's folder is in ("E:\\Games\\WWE\\54510866\\00000002\\..." = WWE; it said "E:" before 12-28)
+      auto is_id = [](const std::string& s) {
+        return s.size() == 8 && s.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+      };
+      std::vector<std::string> parts(1);
+      const size_t at = original.find("xbox 360 add-ons");
+      for (char c : at != std::string::npos ? original.substr(std::min(at + 17, original.size())) : original) {
+        if (c == '\\' || c == '/') {
+          parts.emplace_back();
+        } else {
+          parts.back() += c;
+        }
+      }
+      std::string name;
+      if (at != std::string::npos) {
+        if (parts.size() > 1) name = parts[0];
+      } else {
+        for (size_t i = 1; i + 1 < parts.size() && name.empty(); i++) {
+          if (is_id(parts[i])) name = parts[i - 1];
+        }
+      }
+      if (is_id(name) || (!name.empty() && name.back() == ':')) name.clear();   // a code or a drive is no name
       std::lock_guard<std::mutex> lock(gv_addons_name_lock);
       gv_addons_name = name;
     }
