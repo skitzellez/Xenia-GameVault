@@ -524,7 +524,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
                   dxbc::Src::LU(0, 16, 0, 16),
                   dxbc::Src::R(system_temp_result_, 0b01010000));
         a_.OpF16ToF32(result_unpacked_dest, result_src);
-        if (gv_track_values_) {
+        {
           // Game Vault: there are no infinities and NaNs in this format, the
           // values are treated as finite in multiplications.
           a_.OpMax(result_unpacked_dest, result_src,
