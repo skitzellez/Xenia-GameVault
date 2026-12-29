@@ -920,6 +920,13 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     {"5752084F", GV_LEGO_SETTINGS},   // LEGO Marvel's Avengers
     // Resident Evil 5 #337: far too dark, and flickering, without resolve read-back.
     {"434307D4", "[GPU]\nreadback_resolve = \"fast\"\n"},
+    // Fight Night Round 4: blotchy skin and gloves (compressed cube maps, as Disney Infinity 3.0) and scrambled shorts and
+    // robes. The game draws each boxer's clothes once while loading, then compresses that picture on the CPU as soon as the
+    // GPU says it is done, so the read-back has to be in memory before that. Plain "fast" lands too late (shorts still
+    // scrambled), readback_resolve_deferred = false gives a second fight the clothes of the first. Two settings found by
+    // PSYCHO; console check 2026-12-29 on the Series S: gym, two fights in a row, entrances, 60 fps.
+    {"45410894", "[GPU]\nreadback_resolve = \"fast\"\n"
+                 "[D3D12]\ngv_decompress_cubes = true\ngv_readback_resolve_at_fence = true\n"},
 };
 
 void ApplyBuiltInGameConfig(const std::string_view title_id) {
