@@ -1976,7 +1976,8 @@ class GameMenu final : public ui::ImGuiDialog {
  protected:
   enum class Page { kMain, kStates, kStateReplace, kPicture, kScale, kScaleApply, kControllers, kPortal, kPortalPlace, kPortalCreate,
                     kBase, kBasePlace, kBaseKind, kBaseCreate, kAchievements, kGamertag,
-                    kOnline, kOnlineApply, kFriends, kFriend, kPlayersHere, kAddFriend };
+                    kOnline, kOnlineApply, kFriends, kFriend, kPlayersHere, kAddFriend,
+                    kAccounts, kAccountApply };
 
   void OnDraw(ImGuiIO& io) override {
     ++frames_;
@@ -2086,6 +2087,12 @@ class GameMenu final : public ui::ImGuiDialog {
       case Page::kAddFriend:
         DrawAddFriend(scale);
         break;
+      case Page::kAccounts:
+        DrawAccounts(scale);
+        break;
+      case Page::kAccountApply:
+        DrawAccountApply(scale);
+        break;
     }
     ImGui::End();
     ImGui::PopStyleColor(6);
@@ -2108,8 +2115,10 @@ class GameMenu final : public ui::ImGuiDialog {
         Show(Page::kBaseKind);
       } else if (page_ == Page::kFriend) {
         Show(Page::kFriends);
+      } else if (page_ == Page::kAccountApply) {
+        Show(Page::kAccounts);
       } else if (page_ == Page::kGamertag || page_ == Page::kOnlineApply || page_ == Page::kFriends ||
-                 page_ == Page::kPlayersHere || page_ == Page::kAddFriend) {
+                 page_ == Page::kAccounts || page_ == Page::kPlayersHere || page_ == Page::kAddFriend) {
         OpenTyping(false);
         Show(Page::kOnline);
       } else {
@@ -2361,6 +2370,11 @@ class GameMenu final : public ui::ImGuiDialog {
       OpenTyping(true);
       Show(Page::kGamertag);
     }
+    if (ImGui::Button(GvT("Switch Account"), button_)) {
+      list_page_ = 0;
+      online_message_.clear();
+      Show(Page::kAccounts);
+    }
     if (OnlineOn() && ImGui::Button(GvT("Turn Off Online"), button_)) {
       turn_off_ = true;
       Show(Page::kOnlineApply);
@@ -2410,6 +2424,88 @@ class GameMenu final : public ui::ImGuiDialog {
     if (ImGui::Button(GvT("Back"), button_)) {
       turn_off_ = false;
       Show(Page::kOnline);
+    }
+  }
+
+  // ---- Switch Account ----------------------------------------------------------------------------------------
+  // Game Vault: with several accounts on the console, the one signed in could only be changed in a game that opens
+  // the Sign In box itself. The choice counts from the next start, so one game never runs on two accounts.
+  void DrawAccounts(float scale) {
+    Title("Switch Account", scale);
+    kernel::xam::UserProfile* user = GvPlayerOne();
+    if (!user) {
+      Show(Page::kMain);
+      return;
+    }
+    auto* profiles = emulator_->kernel_state()->xam_state()->profile_manager();
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    for (const auto& [xuid, account] : *profiles->GetAccounts()) {
+      rows.emplace_back(xuid, account.GetGamertagString());
+    }
+    const uint64_t next = profiles->PlayerOneAtNextStart();
+    constexpr size_t kPerPage = 7;
+    const size_t first = ListPage(rows.size(), kPerPage);
+    for (size_t i = first; i < std::min(first + kPerPage, rows.size()); ++i) {
+      const uint64_t xuid = rows[i].first;
+      std::string name = rows[i].second;
+      // two accounts with one name ("Player"): the end of the ID tells them apart
+      if (std::count_if(rows.begin(), rows.end(), [&](const auto& r) { return r.second == rows[i].second; }) > 1) {
+        name += fmt::format("  ({:04X})", xuid & 0xFFFF);
+      }
+      const bool now = xuid == user->xuid();
+      std::string label = name;
+      if (now) {
+        label += fmt::format("   \xC2\xB7   {}", GvT("Signed In"));
+      } else if (xuid == next) {
+        label += fmt::format("   \xC2\xB7   {}", GvT("Next Start"));
+      }
+      if (ImGui::Button(fmt::format("{}###gv_account{:016X}", label, xuid).c_str(), button_)) {
+        if (now) {
+          // also takes back another one picked for the next start
+          if (next != xuid) profiles->SetPlayerOneAtNextStart(xuid);
+          Show(Page::kOnline);
+        } else {
+          account_pick_ = xuid;
+          account_name_ = name;
+          Show(Page::kAccountApply);
+        }
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kOnline);
+    }
+    Hint(rows.size() > 1 ? "Each account has its own saved games and achievements."
+                         : "This is the only account on this Xbox.", scale);
+  }
+
+  void DrawAccountApply(float scale) {
+    Title("Switch Account", scale);
+    ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", account_name_.c_str());
+    ImGui::SetWindowFontScale(1.0f * xe::ui::kGvTextScale);
+    ImGui::TextWrapped("%s", GvT("The game has to start again. Save your game first."));
+    ImGui::SetWindowFontScale(1.2f * xe::ui::kGvTextScale);
+    ImGui::Spacing();
+    const bool now = ImGui::Button(GvT("Restart the Game Now"), button_);
+    if (now || ImGui::Button(GvT("Next Time the Game Starts"), button_)) {
+      online_good_ = emulator_->kernel_state()->xam_state()->profile_manager()->SetPlayerOneAtNextStart(account_pick_);
+      XELOGI("Game Vault: switch account to {:016X}, {}: {}", account_pick_, now ? "now" : "at the next start",
+             online_good_ ? "saved" : "not found");
+      if (!online_good_) {
+        online_message_ = GvT("Could not save it. Try again");
+        Show(Page::kOnline);
+      } else if (now) {
+        CloseThen([this]() {
+          // online, the new account has to be signed in at the server too
+          if (OnlineOn()) emulator_->kernel_state()->GetXboxLiveAPI()->ConnectAtNextTitle();
+          actions_.restart();
+        });
+      } else {
+        online_message_ = GvT("Saved for the next start");
+        Show(Page::kOnline);
+      }
+    }
+    if (ImGui::Button(GvT("Back"), button_)) {
+      Show(Page::kAccounts);
     }
   }
 
@@ -3290,6 +3386,8 @@ class GameMenu final : public ui::ImGuiDialog {
   std::string portal_message_;
   std::array<char, 16> gamertag_buf_{};
   std::string gamertag_message_;
+  uint64_t account_pick_ = 0;
+  std::string account_name_;
   std::array<char, 24> friend_buf_{};
   std::string online_message_;
   bool online_good_ = false, turn_off_ = false;

@@ -137,6 +137,12 @@ class ProfileManager {
   void LogoutMultiple(const std::map<uint8_t, uint64_t>& profiles);
 
   void Logout(const uint8_t user_index, bool notify = true);
+  // Game Vault: |xuid| is player 1 from the next game start on. Whoever is signed in now stays until then: a
+  // running game keeps its saves and its online session on one account.
+  bool SetPlayerOneAtNextStart(const uint64_t xuid);
+  uint64_t PlayerOneAtNextStart() const;
+  // The account that was player 1 last, also when the settings file was replaced or reset. 0: none, or it is gone.
+  uint64_t LastPlayerOne() const;
   void LoginMultiple(const std::map<uint8_t, uint64_t>& profiles);
 
   bool LoadAccount(const uint64_t xuid);

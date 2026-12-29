@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <fstream>
 #include <regex>
 
 #include "xenia/kernel/xam/profile_manager.h"
@@ -485,6 +486,50 @@ void ProfileManager::Logout(const uint8_t user_index, bool notify) {
   UpdateConfig(0, user_index);
 }
 
+uint64_t ProfileManager::PlayerOneAtNextStart() const {
+  return cvars::logged_profile_slot_0_xuid.empty()
+             ? 0
+             : xe::string_util::from_string<uint64_t>(
+                   cvars::logged_profile_slot_0_xuid, true);
+}
+
+bool ProfileManager::SetPlayerOneAtNextStart(const uint64_t xuid) {
+  if (!accounts_.contains(xuid)) {
+    return false;
+  }
+  const uint64_t before = PlayerOneAtNextStart();
+  // An account in two slots would be moved to the later one at the start, and player 1 would be empty: the two
+  // change places.
+  const std::string* others[] = {&cvars::logged_profile_slot_1_xuid,
+                                 &cvars::logged_profile_slot_2_xuid,
+                                 &cvars::logged_profile_slot_3_xuid};
+  for (uint8_t i = 0; i < 3; ++i) {
+    if (!others[i]->empty() &&
+        xe::string_util::from_string<uint64_t>(*others[i], true) == xuid) {
+      UpdateConfig(before == xuid ? 0 : before, i + 1);
+    }
+  }
+  UpdateConfig(xuid, 0);
+  return true;
+}
+
+// Game Vault: players put another settings file in place of ours (an old one with no account in it), and the first
+// account in the folder was signed in instead of theirs. Player 1 is kept in a file of its own too.
+static std::filesystem::path GvLastAccountFile() {
+  return config::config_folder / "gv_last_account.txt";
+}
+
+uint64_t ProfileManager::LastPlayerOne() const {
+  std::ifstream file(GvLastAccountFile());
+  std::string text;
+  if (!(file >> text) || text.size() != 16 ||
+      text.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos) {
+    return 0;
+  }
+  const uint64_t xuid = xe::string_util::from_string<uint64_t>(text, true);
+  return accounts_.contains(xuid) ? xuid : 0;
+}
+
 void ProfileManager::LogoutMultiple(
     const std::map<uint8_t, uint64_t>& profiles) {
   for (auto& [slot, xuid] : profiles) {
@@ -859,6 +904,11 @@ void ProfileManager::UpdateConfig(const uint64_t xuid, const uint8_t slot) {
       break;
     default:
       break;
+  }
+
+  if (slot == 0 && xuid && !config::config_folder.empty()) {
+    std::ofstream file(GvLastAccountFile(), std::ios::trunc);
+    file << fmt::format("{:016X}", xuid);
   }
 
   // Save config immediately to persist login/logout changes

@@ -171,3 +171,8 @@
 {{"The Game Has Stopped", "O Jogo Parou", "El Juego se Detuvo", "Le Jeu s'est Arr\xC3\xAAt\xC3\xA9", "Das Spiel Wurde Angehalten", "Il Gioco si \xC3\xA8 Fermato"}},
 {{"The game ran into a problem. Starting it again often helps.", "O jogo encontrou um problema. Inici\xC3\xA1-lo de novo costuma ajudar.", "El juego tuvo un problema. Iniciarlo de nuevo suele ayudar.", "Le jeu a rencontr\xC3\xA9 un probl\xC3\xA8me. Le relancer suffit souvent.", "Im Spiel ist ein Problem aufgetreten. Ein Neustart hilft oft.", "Il gioco ha avuto un problema. Riavviarlo spesso aiuta."}},
 {{"Try to Keep Playing", "Tentar Continuar Jogando", "Intentar Seguir Jugando", "Essayer de Continuer", "Weiterspielen Versuchen", "Prova a Continuare"}},
+{{"Switch Account", "Trocar de Conta", "Cambiar de Cuenta", "Changer de Compte", "Konto Wechseln", "Cambia Account"}},
+{{"Signed In", "Conectada", "Conectada", "Connect\xC3\xA9", "Angemeldet", "Connesso"}},
+{{"Next Start", "Pr\xC3\xB3ximo In\xC3\xAD" "cio", "Pr\xC3\xB3ximo Inicio", "Prochain D\xC3\xA9marrage", "N\xC3\xA4" "chster Start", "Prossimo Avvio"}},
+{{"Each account has its own saved games and achievements.", "Cada conta tem seus pr\xC3\xB3prios jogos salvos e conquistas.", "Cada cuenta tiene sus propias partidas guardadas y logros.", "Chaque compte a ses propres sauvegardes et succ\xC3\xA8s.", "Jedes Konto hat eigene Spielst\xC3\xA4nde und Erfolge.", "Ogni account ha i propri salvataggi e obiettivi."}},
+{{"This is the only account on this Xbox.", "Esta \xC3\xA9 a \xC3\xBAnica conta neste Xbox.", "Esta es la \xC3\xBAnica cuenta en esta Xbox.", "C'est le seul compte sur cette Xbox.", "Dies ist das einzige Konto auf dieser Xbox.", "Questo \xC3\xA8 l'unico account su questa Xbox."}},
