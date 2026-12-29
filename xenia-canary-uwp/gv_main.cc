@@ -2448,9 +2448,12 @@ class GameMenu final : public ui::ImGuiDialog {
     for (size_t i = first; i < std::min(first + kPerPage, rows.size()); ++i) {
       const uint64_t xuid = rows[i].first;
       std::string name = rows[i].second;
-      // two accounts with one name ("Player"): the end of the ID tells them apart
-      if (std::count_if(rows.begin(), rows.end(), [&](const auto& r) { return r.second == rows[i].second; }) > 1) {
-        name += fmt::format("  ({:04X})", xuid & 0xFFFF);
+      // no name, or two accounts with one name ("Player"): a short number from the ID tells them apart
+      const bool no_name = name.find_first_not_of(' ') == std::string::npos;
+      if (no_name) name = GvT("No Name");
+      if (no_name ||
+          std::count_if(rows.begin(), rows.end(), [&](const auto& r) { return r.second == rows[i].second; }) > 1) {
+        name += fmt::format("  ({:04X})", (xuid ^ (xuid >> 32)) & 0xFFFF);
       }
       const bool now = xuid == user->xuid();
       std::string label = name;

@@ -176,3 +176,4 @@
 {{"Next Start", "Pr\xC3\xB3ximo In\xC3\xAD" "cio", "Pr\xC3\xB3ximo Inicio", "Prochain D\xC3\xA9marrage", "N\xC3\xA4" "chster Start", "Prossimo Avvio"}},
 {{"Each account has its own saved games and achievements.", "Cada conta tem seus pr\xC3\xB3prios jogos salvos e conquistas.", "Cada cuenta tiene sus propias partidas guardadas y logros.", "Chaque compte a ses propres sauvegardes et succ\xC3\xA8s.", "Jedes Konto hat eigene Spielst\xC3\xA4nde und Erfolge.", "Ogni account ha i propri salvataggi e obiettivi."}},
 {{"This is the only account on this Xbox.", "Esta \xC3\xA9 a \xC3\xBAnica conta neste Xbox.", "Esta es la \xC3\xBAnica cuenta en esta Xbox.", "C'est le seul compte sur cette Xbox.", "Dies ist das einzige Konto auf dieser Xbox.", "Questo \xC3\xA8 l'unico account su questa Xbox."}},
+{{"No Name", "Sem Nome", "Sin Nombre", "Sans Nom", "Ohne Namen", "Senza Nome"}},
