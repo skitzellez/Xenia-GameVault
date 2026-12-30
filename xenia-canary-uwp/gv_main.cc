@@ -1332,11 +1332,21 @@ static void GvMoveModulesToDevStorage(Emulator* emulator, const std::filesystem:
   if (GetDriveTypeW(L"D:\\") == DRIVE_REMOVABLE) return;
   const auto from = emulator->cache_root() / "modules", to = home / "xenia cache" / "modules";
   std::error_code ec;
+  uint64_t bytes = 0;
+  for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    if (it->is_regular_file(ec)) bytes += it->file_size(ec);
+  // Most consoles have 5 GB of Dev storage, which app updates need (the test Series S: 0.3 GB free). Once moved they
+  // stay there while there is 1 GB for new ones.
+  uint64_t free_bytes = 0, total = 0;
+  std::string how;
+  const bool moved = !std::filesystem::is_directory(from, ec) && std::filesystem::is_directory(to, ec);
+  if (!xe::filesystem::DriveSpace(home, free_bytes, total, how) ||
+      free_bytes < (moved ? 1ull << 30 : bytes + (8ull << 30))) {
+    XELOGI("Game Vault: module cache stays on the console, Dev storage has {} MB free", free_bytes >> 20);
+    return;
+  }
   if (std::filesystem::is_directory(from, ec)) {
-    uint64_t bytes = 0;
-    for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-      if (it->is_regular_file(ec)) bytes += it->file_size(ec);
     // (one already there was used later: it knows more)
     if (!GvCopyTreeToDrive(from, to, [&](const std::filesystem::path& rel) {
           std::error_code e;
