@@ -21,6 +21,8 @@
 #include <stdio.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -70,6 +72,7 @@ struct Smb2 {
   int64_t (*lseek)(smb2_context*, smb2fh*, int64_t, int, uint64_t*);
   uint32_t (*get_max_read_size)(smb2_context*);
   const char* (*get_error)(smb2_context*);
+  SOCKET (*get_fd)(smb2_context*);
   // a game that is a folder of files (Games on Demand, unpacked)
   smb2dir* (*opendir)(smb2_context*, const char*);
   smb2dirent* (*readdir)(smb2_context*, smb2dir*);
@@ -100,7 +103,8 @@ const Smb2* LoadSmb2() {
        get(api.connect_share, "smb2_connect_share") && get(api.disconnect_share, "smb2_disconnect_share") &&
        get(api.open, "smb2_open") && get(api.close, "smb2_close") && get(api.pread, "smb2_pread") &&
        get(api.lseek, "smb2_lseek") && get(api.get_max_read_size, "smb2_get_max_read_size") &&
-       get(api.get_error, "smb2_get_error") && get(api.opendir, "smb2_opendir") &&
+       get(api.get_error, "smb2_get_error") && get(api.get_fd, "smb2_get_fd") &&
+       get(api.opendir, "smb2_opendir") &&
        get(api.readdir, "smb2_readdir") && get(api.closedir, "smb2_closedir") && get(api.stat, "smb2_stat");
   if (!ok) {
     XELOGE("network: smb2.dll is missing a function");
@@ -110,6 +114,86 @@ const Smb2* LoadSmb2() {
   }
   return ok ? &api : nullptr;
 }
+
+// A reply that already started coming in has no time limit in libsmb2: when the Wi-Fi blinks in the middle of one, the
+// PC gives the connection up, the console never hears of it and the read waits for good (NBA 2K15, 7 minutes). The
+// guard cuts the connection of a call that takes longer than this, so the call ends in an error and is done again.
+constexpr uint64_t kCallLimitMs = 14000;
+constexpr int kCallTimeoutSeconds = 10;   // libsmb2's own limit, for a reply that has not started
+
+class Guard {
+ public:
+  // for the time of one libsmb2 call on ctx
+  Guard(const Smb2* api, smb2_context* ctx) {
+    static std::once_flag once;
+    std::call_once(once, []() { std::thread(Loop).detach(); });
+    std::lock_guard<std::mutex> lock(mutex());
+    call_ = {api, ctx, GetTickCount64()};
+    calls().push_back(&call_);
+  }
+  ~Guard() {
+    std::lock_guard<std::mutex> lock(mutex());
+    calls().erase(std::find(calls().begin(), calls().end(), &call_));
+  }
+  // cuts every call that has waited for longer than this
+  static void CutOld(uint64_t limit_ms) {
+    std::lock_guard<std::mutex> lock(mutex());
+    for (Call* c : calls()) {
+      const uint64_t waited = GetTickCount64() - c->since;
+      if (waited < limit_ms) {
+        continue;
+      }
+      const SOCKET fd = c->api->get_fd(c->ctx);
+      if (fd != INVALID_SOCKET) {
+        XELOGW("network: no answer for {} ms, the connection is cut", waited);
+        shutdown(fd, SD_BOTH);
+      }
+      c->since = GetTickCount64();
+    }
+  }
+  Guard(const Guard&) = delete;
+  Guard& operator=(const Guard&) = delete;
+
+ private:
+  struct Call {
+    const Smb2* api;
+    smb2_context* ctx;
+    uint64_t since;
+  };
+  // (never destroyed: the thread runs until the app ends)
+  static std::mutex& mutex() {
+    static auto* m = new std::mutex;
+    return *m;
+  }
+  static std::vector<Call*>& calls() {
+    static auto* c = new std::vector<Call*>;
+    return *c;
+  }
+  static void Loop() {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      CutOld(kCallLimitMs);
+    }
+  }
+  Call call_;
+};
+
+// For a connection that failed and that no call is using: closing it does not wait for the PC's goodbye
+void HangUp(const Smb2* api, smb2_context* ctx) {
+  const SOCKET fd = ctx ? api->get_fd(ctx) : INVALID_SOCKET;
+  if (fd != INVALID_SOCKET) {
+    shutdown(fd, SD_BOTH);
+  }
+}
+
+template <typename F, typename... A>
+auto Guarded(const Smb2* api, F call, smb2_context* ctx, A... args) {
+  Guard guard(api, ctx);
+  return call(ctx, args...);
+}
+
+// How long a read keeps trying to get the connection back before the game is told that its disc cannot be read
+constexpr auto kKeepTrying = std::chrono::minutes(3);
 
 std::wstring Wide(const std::string& utf8) {
   int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0);
@@ -222,6 +306,7 @@ class SmbGame : public xe::filesystem::NetFile {
 
   SmbGame(const Smb2* api, Cred cred, std::string path) : api_(api), cred_(std::move(cred)), path_(std::move(path)) {}
   ~SmbGame() override {
+    quit_ = true;   // a read that is trying to connect again holds the lock: it gives up
     {
       std::lock_guard<std::mutex> lock(lock_);
       stop_ = true;
@@ -332,19 +417,19 @@ class SmbGame : public xe::filesystem::NetFile {
     if (!c.ctx) {
       return false;
     }
-    api_->set_timeout(c.ctx, 15);
+    api_->set_timeout(c.ctx, kCallTimeoutSeconds);
     api_->set_security_mode(c.ctx, kSigningEnabled);
     if (!domain.empty()) {
       api_->set_domain(c.ctx, domain.c_str());
     }
     api_->set_password(c.ctx, cred_.password.c_str());
-    if (api_->connect_share(c.ctx, cred_.server.c_str(), cred_.share.c_str(), user.c_str()) < 0) {
+    if (Guarded(api_, api_->connect_share, c.ctx, cred_.server.c_str(), cred_.share.c_str(), user.c_str()) < 0) {
       XELOGE("network: {}\\{}: {}", cred_.server, cred_.share, api_->get_error(c.ctx));
       api_->destroy_context(c.ctx);
       c.ctx = nullptr;
       return false;
     }
-    c.fh = api_->open(c.ctx, path_.c_str(), O_RDONLY);
+    c.fh = Guarded(api_, api_->open, c.ctx, path_.c_str(), O_RDONLY);
     if (!c.fh) {
       XELOGE("network: {} could not be opened: {}", path_, api_->get_error(c.ctx));
       Close(c);
@@ -361,9 +446,9 @@ class SmbGame : public xe::filesystem::NetFile {
   void Close(Conn& c) {
     if (c.ctx) {
       if (c.fh) {
-        api_->close(c.ctx, c.fh);
+        Guarded(api_, api_->close, c.ctx, c.fh);
       }
-      api_->disconnect_share(c.ctx);
+      Guarded(api_, api_->disconnect_share, c.ctx);
       api_->destroy_context(c.ctx);
     }
     c.ctx = nullptr;
@@ -374,7 +459,7 @@ class SmbGame : public xe::filesystem::NetFile {
     size_t done = 0;
     while (done < len) {
       uint32_t n = uint32_t(std::min<size_t>(len - done, c.max_read));
-      int got = c.ctx && c.fh ? api_->pread(c.ctx, c.fh, buf + done, n, at + done) : -1;
+      int got = c.ctx && c.fh ? Guarded(api_, api_->pread, c.ctx, c.fh, buf + done, n, at + done) : -1;
       if (got <= 0) {
         return false;
       }
@@ -410,7 +495,7 @@ class SmbGame : public xe::filesystem::NetFile {
     }
     const bool in_a_row = last_ >= 0 && int64_t(chunk) == last_ + 1;
     last_ = int64_t(chunk);
-    if (!in_a_row || ahead_failed_) {
+    if (!in_a_row || GetTickCount64() < ahead_again_) {
       return;
     }
     const uint64_t pieces = (size_ + kChunk - 1) / kChunk;
@@ -453,13 +538,23 @@ class SmbGame : public xe::filesystem::NetFile {
     pick->ahead = false;
     pick->data.resize(len);
     if (!ReadNet(main_, at, pick->data.data(), len)) {
-      // once more on a fresh connection: the PC slept, the Wi-Fi blinked
+      // again on a fresh connection: the PC slept, the Wi-Fi blinked. The game only sees a slow disc.
       XELOGW("network: read at {:X} failed ({}), connecting again", at,
              main_.ctx ? api_->get_error(main_.ctx) : "no connection");
-      if (!Connect() || !ReadNet(main_, at, pick->data.data(), len)) {
-        XELOGE("network: the game could not be read at {:X}", at);
-        return nullptr;
+      HangUp(api_, main_.ctx);
+      ahead_dead_ = true;   // the read-ahead's connection went the same way
+      const auto start = std::chrono::steady_clock::now();
+      while (!Connect() || !ReadNet(main_, at, pick->data.data(), len)) {
+        if (quit_ || std::chrono::steady_clock::now() - start > kKeepTrying) {
+          XELOGE("network: the game could not be read at {:X}", at);
+          return nullptr;
+        }
+        HangUp(api_, main_.ctx);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
       }
+      Guard::CutOld(3000);   // the read-ahead still waits on the dead connection: it connects again too
+      XELOGI("network: connected again after {} ms",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     }
     ++misses_;
     xe::gv_perf::net_demand.fetch_add(1, std::memory_order_relaxed);
@@ -489,21 +584,30 @@ class SmbGame : public xe::filesystem::NetFile {
         continue;
       }
       inflight_ = next;
+      const bool dead = ahead_dead_;
+      ahead_dead_ = false;
       lock.unlock();
       const uint64_t at = uint64_t(next) * kChunk;
       const size_t len = size_t(std::min<uint64_t>(kChunk, size_ - at));
       buf.resize(len);
-      bool ok = ahead_.ctx && ReadNet(ahead_, at, buf.data(), len);
+      bool ok = !dead && ahead_.ctx && ReadNet(ahead_, at, buf.data(), len);
+      const bool dropped = !ok && !dead && ahead_.ctx;
       if (!ok) {
+        HangUp(api_, ahead_.ctx);
         ok = Open(ahead_, &end) && ReadNet(ahead_, at, buf.data(), len);   // first use, or a dropped connection
       }
       lock.lock();
       inflight_ = -1;
+      if (dropped) {
+        HangUp(api_, main_.ctx);   // most likely gone too: the next read connects again at once
+      }
       if (!ok) {
-        XELOGW("network: read-ahead at {:X} failed, off for this game (reads go on as before)", at);
-        ahead_failed_ = true;
+        XELOGW("network: read-ahead at {:X} failed, paused for 10 seconds (reads go on as before)", at);
+        ahead_again_ = GetTickCount64() + 10000;
+        ahead_from_ = 1;   // nothing left to fetch until the game's next two pieces in a row
+        ahead_to_ = 0;
         cv_.notify_all();
-        break;
+        continue;
       }
       ++fetched;
       xe::gv_perf::net_ahead.fetch_add(1, std::memory_order_relaxed);
@@ -538,7 +642,9 @@ class SmbGame : public xe::filesystem::NetFile {
   std::vector<int64_t> touched_ = std::vector<int64_t>(256, -1);   // pieces with one short read so far
   size_t touched_at_ = 0;
   uint64_t ahead_hits_ = 0, ahead_waits_ = 0, misses_ = 0;
-  bool stop_ = false, ahead_failed_ = false;
+  bool stop_ = false, ahead_dead_ = false;
+  uint64_t ahead_again_ = 0;   // the read-ahead rests until then (GetTickCount64)
+  std::atomic<bool> quit_{false};
   std::thread ahead_thread_;
 };
 
@@ -561,15 +667,15 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
     std::lock_guard<std::mutex> lock(lock_);
     smb2_stat_64 st{};
     std::string path = Full(rel);
-    if (!ctx_ || api_->stat(ctx_, path.c_str(), &st) < 0) {
+    if (!ctx_ || Guarded(api_, api_->stat, ctx_, path.c_str(), &st) < 0) {
       // (a name that is not there fails too: once more on a fresh connection only when the connection is gone. A PC
       // drops one that nobody used for some minutes, and the context stays: the game's own folder tells the two apart)
       smb2_stat_64 root{};
-      const bool alive = ctx_ && path != base_ && api_->stat(ctx_, base_.c_str(), &root) >= 0;
+      const bool alive = ctx_ && path != base_ && Guarded(api_, api_->stat, ctx_, base_.c_str(), &root) >= 0;
       if (!alive) {
         XELOGW("network: the connection is gone (asked for {}), connecting again", path);
       }
-      if (alive || !ConnectLocked() || api_->stat(ctx_, path.c_str(), &st) < 0) {
+      if (alive || !ConnectLocked() || Guarded(api_, api_->stat, ctx_, path.c_str(), &st) < 0) {
         if (stat_misses_++ < 50) {   // (a game looking for files that are not there: the first ones, for reports)
           XELOGI("network: {} is not in the game's folder ({})", path, ctx_ ? api_->get_error(ctx_) : "no connection");
         }
@@ -584,8 +690,8 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
   bool List(const std::string& rel, std::vector<xe::filesystem::NetFolderEntry>& out) override {
     std::lock_guard<std::mutex> lock(lock_);
     std::string path = Full(rel);
-    smb2dir* dir = ctx_ ? api_->opendir(ctx_, path.c_str()) : nullptr;
-    if (!dir && (!ConnectLocked() || !(dir = api_->opendir(ctx_, path.c_str())))) {
+    smb2dir* dir = ctx_ ? Guarded(api_, api_->opendir, ctx_, path.c_str()) : nullptr;
+    if (!dir && (!ConnectLocked() || !(dir = Guarded(api_, api_->opendir, ctx_, path.c_str())))) {
       XELOGE("network: {} could not be listed", path);
       return false;
     }
@@ -605,19 +711,25 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
   // Reads a file of the folder through *fh, opened (again) when it is not open on the current connection
   bool ReadAt(const std::string& path, smb2fh** fh, uint64_t* gen, uint64_t at, uint8_t* buf, size_t len) {
     std::lock_guard<std::mutex> lock(lock_);
-    for (int attempt = 0; attempt < 2; attempt++) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int attempt = 0; attempt < 2 || std::chrono::steady_clock::now() - start < kKeepTrying; attempt++) {
       if (attempt) {
-        // once more on a fresh connection: the PC slept, the Wi-Fi blinked
-        XELOGW("network: read of {} at {:X} failed, connecting again", path, at);
+        // again on a fresh connection: the PC slept, the Wi-Fi blinked
+        if (attempt == 1) {
+          XELOGW("network: read of {} at {:X} failed, connecting again", path, at);
+        } else {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        HangUp(api_, ctx_);
         if (!ConnectLocked()) {
-          return false;
+          continue;
         }
       }
       if (!ctx_) {
         continue;
       }
       if (!*fh || *gen != generation_) {
-        *fh = api_->open(ctx_, path.c_str(), O_RDONLY);
+        *fh = Guarded(api_, api_->open, ctx_, path.c_str(), O_RDONLY);
         *gen = generation_;
         if (!*fh) {
           XELOGE("network: {} could not be opened: {}", path, api_->get_error(ctx_));
@@ -627,7 +739,7 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
       size_t done = 0;
       while (done < len) {
         uint32_t n = uint32_t(std::min<size_t>(len - done, max_read_));
-        int got = api_->pread(ctx_, *fh, buf + done, n, at + done);
+        int got = Guarded(api_, api_->pread, ctx_, *fh, buf + done, n, at + done);
         if (got <= 0) {
           break;
         }
@@ -643,7 +755,7 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
   void Close(smb2fh* fh, uint64_t gen) {
     std::lock_guard<std::mutex> lock(lock_);
     if (fh && ctx_ && gen == generation_) {
-      api_->close(ctx_, fh);
+      Guarded(api_, api_->close, ctx_, fh);
     }
   }
 
@@ -662,13 +774,13 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
     if (!ctx_) {
       return false;
     }
-    api_->set_timeout(ctx_, 15);
+    api_->set_timeout(ctx_, kCallTimeoutSeconds);
     api_->set_security_mode(ctx_, kSigningEnabled);
     if (!domain.empty()) {
       api_->set_domain(ctx_, domain.c_str());
     }
     api_->set_password(ctx_, cred_.password.c_str());
-    if (api_->connect_share(ctx_, cred_.server.c_str(), cred_.share.c_str(), user.c_str()) < 0) {
+    if (Guarded(api_, api_->connect_share, ctx_, cred_.server.c_str(), cred_.share.c_str(), user.c_str()) < 0) {
       XELOGE("network: {}\\{}: {}", cred_.server, cred_.share, api_->get_error(ctx_));
       api_->destroy_context(ctx_);
       ctx_ = nullptr;
@@ -680,7 +792,7 @@ class SmbFolder : public xe::filesystem::NetFolder, public std::enable_shared_fr
   }
   void Drop() {
     if (ctx_) {
-      api_->disconnect_share(ctx_);
+      Guarded(api_, api_->disconnect_share, ctx_);
       api_->destroy_context(ctx_);
     }
     ctx_ = nullptr;
