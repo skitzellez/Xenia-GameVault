@@ -1278,6 +1278,28 @@ static void GvMountGameCache(Emulator* emulator, const std::filesystem::path& to
   }
 }
 
+// The games' cache has to stay on the console (1.6 GB on a Series S with a full Dev storage): what no game wrote for two
+// weeks goes when less than 10 GB is free. A game remakes its own.
+static void GvTrimConsoleGameCache(const std::filesystem::path& root) {
+  uint64_t free_bytes = 0, total = 0;
+  std::string how;
+  if (!xe::filesystem::DriveSpace(root, free_bytes, total, how) || free_bytes >= (10ull << 30)) return;
+  const auto oldest = std::filesystem::file_time_type::clock::now() - std::chrono::hours(14 * 24);
+  uint64_t freed = 0;
+  std::error_code ec;
+  for (const char* name : {"cache", "cache0", "cache1", "scratch"}) {
+    std::vector<std::pair<std::filesystem::path, uint64_t>> old;
+    for (auto it = std::filesystem::recursive_directory_iterator(root / name, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      std::error_code e;
+      if (it->is_regular_file(e) && it->last_write_time(e) < oldest && !e) old.push_back({it->path(), it->file_size(e)});
+    }
+    for (const auto& [file, size] : old)
+      if (std::filesystem::remove(file, ec)) freed += size;
+  }
+  if (freed) XELOGI("Game Vault: {} MB of games' cache not used for two weeks removed from the console", freed >> 20);
+}
+
 // The games' cache partitions and scratch (cache, cache0, cache1, scratch): only scratch data the games remake, so
 // the console's are removed, not copied, once the drive's folder is in use (12-06, player Pitfall3D: the 30 GB filled)
 static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path& home) {
@@ -1294,6 +1316,7 @@ static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path&
            drive_free >> 20, console_free >> 20);
     if (on_drive) GvMountGameCache(emulator, emulator->storage_root());
     on_drive = false;
+    GvTrimConsoleGameCache(emulator->storage_root());
     return;
   }
   if (xe::filesystem::CreateFolder(to)) {
@@ -3674,13 +3697,15 @@ namespace app {
 // 12-30: what Xenia keeps in the console's 30 GB for every app when all else is on the games drive (GvUseDriveFor...).
 
 // Windows' own cache of compiled shaders (AC\<guid>.dxcache, one file, 1.5 GB on the test console) only grows. It goes
-// when it is over 1 GB, or over 300 MB with less than 3 GB free: BEFORE the first Direct3D device, which opens it.
+// only on a console that gets full (over 1 GB with less than 10 GB free, over 300 MB with less than 3 GB): the next start
+// of a game takes some seconds longer after it, which nobody should have for nothing. BEFORE the first Direct3D device.
 // Xenia's own stored shaders stay, so the next start of a game builds the console's versions once more.
 static void GvTrimWindowsShaderCache(const std::filesystem::path& storage_root) {
   std::error_code ec;
   uint64_t free_bytes = 0, total = 0;
   std::string how;
-  const bool low = xe::filesystem::DriveSpace(storage_root, free_bytes, total, how) && free_bytes < (3ull << 30);
+  if (!xe::filesystem::DriveSpace(storage_root, free_bytes, total, how)) return;
+  const bool low = free_bytes < (3ull << 30);
   std::vector<std::filesystem::path> files;
   uint64_t bytes = 0;
   for (const auto& f : std::filesystem::directory_iterator(storage_root.parent_path() / "AC", ec)) {
@@ -3688,7 +3713,7 @@ static void GvTrimWindowsShaderCache(const std::filesystem::path& storage_root) 
     files.push_back(f.path());
     bytes += f.file_size(ec);
   }
-  if (bytes < (low ? 300ull << 20 : 1ull << 30)) {
+  if (bytes < (low ? 300ull << 20 : 1ull << 30) || free_bytes >= (10ull << 30)) {
     if (bytes) XELOGI("Game Vault: Windows shader cache {} MB", bytes >> 20);
     return;
   }
