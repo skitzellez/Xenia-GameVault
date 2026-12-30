@@ -3626,6 +3626,80 @@ void GvShaderShareInstall();   // gv_shader_share.cc (global)
 namespace xe {
 namespace app {
 
+// 12-30: what Xenia keeps in the console's 30 GB for every app when all else is on the games drive (GvUseDriveFor...).
+
+// Windows' own cache of compiled shaders (AC\<guid>.dxcache, one file, 1.5 GB on the test console) only grows. It goes
+// when it is over 1 GB, or over 300 MB with less than 3 GB free: BEFORE the first Direct3D device, which opens it.
+// Xenia's own stored shaders stay, so the next start of a game builds the console's versions once more.
+static void GvTrimWindowsShaderCache(const std::filesystem::path& storage_root) {
+  std::error_code ec;
+  uint64_t free_bytes = 0, total = 0;
+  std::string how;
+  const bool low = xe::filesystem::DriveSpace(storage_root, free_bytes, total, how) && free_bytes < (3ull << 30);
+  std::vector<std::filesystem::path> files;
+  uint64_t bytes = 0;
+  for (const auto& f : std::filesystem::directory_iterator(storage_root.parent_path() / "AC", ec)) {
+    if (!f.is_regular_file(ec) || xe::path_to_utf8(f.path().filename()).find(".dxcache") == std::string::npos) continue;
+    files.push_back(f.path());
+    bytes += f.file_size(ec);
+  }
+  if (bytes < (low ? 300ull << 20 : 1ull << 30)) {
+    if (bytes) XELOGI("Game Vault: Windows shader cache {} MB", bytes >> 20);
+    return;
+  }
+  int gone = 0;
+  for (const auto& f : files) gone += std::filesystem::remove(f, ec) ? 1 : 0;
+  XELOGI("Game Vault: Windows shader cache of {} MB cleared ({} of {} files), {} MB were free", bytes >> 20, gone,
+         files.size(), free_bytes >> 20);
+}
+
+// cache_host\modules: 16 bytes for every instruction-sized address of a game's program, nearly all zero (6 MB a file,
+// 495 MB for 84 of them on the test console). NTFS keeps them packed: the folders (new files take it over) and the files.
+static void GvPackModuleCache(const std::filesystem::path& cache_root) {
+  const auto modules = cache_root / "modules";
+  std::error_code ec;
+  std::filesystem::create_directories(modules, ec);
+  std::vector<std::filesystem::path> all{modules};
+  for (auto it = std::filesystem::recursive_directory_iterator(modules, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    all.push_back(it->path());
+  int packed = 0, failed = 0;
+  DWORD error = 0;
+  uint64_t before = 0, after = 0;
+  for (const auto& p : all) {
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &attributes) ||
+        (attributes.dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED))
+      continue;
+    CREATEFILE2_EXTENDED_PARAMETERS how{sizeof(how)};
+    how.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS;
+    HANDLE h = CreateFile2(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, &how);
+    if (h == INVALID_HANDLE_VALUE) {
+      failed++;
+      error = GetLastError();
+      continue;
+    }
+    USHORT format = 1;   // COMPRESSION_FORMAT_DEFAULT
+    DWORD got = 0;
+    if (DeviceIoControl(h, 0x0009C040 /* FSCTL_SET_COMPRESSION */, &format, sizeof(format), nullptr, 0, &got, nullptr)) {
+      packed++;
+      FILE_COMPRESSION_INFO info{};
+      if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+          GetFileInformationByHandleEx(h, FileCompressionInfo, &info, sizeof(info))) {
+        before += (uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+        after += uint64_t(info.CompressedFileSize.QuadPart);
+      }
+    } else {
+      failed++;
+      error = GetLastError();
+    }
+    CloseHandle(h);
+  }
+  if (packed || failed)
+    XELOGI("Game Vault: module cache packed: {} of {} files and folders, {} KB -> {} KB, {} failed (error {})", packed,
+           all.size(), before >> 10, after >> 10, failed, error);
+}
+
 bool GameVaultXeniaApp::OnInitialize() {
   Profiler::Initialize();
   Profiler::ThreadEnter("Main");
@@ -3671,6 +3745,8 @@ bool GameVaultXeniaApp::OnInitialize() {
   }
   XELOGI("Host cache root: {}", cache_root);
   XELOGI("Game Vault: Xenia Edge build {}", UWP::GetPackageVersion());
+  GvTrimWindowsShaderCache(storage_root);
+  std::thread([cache_root] { GvPackModuleCache(cache_root); }).detach();
   ::GvShaderShareInstall();   // (gv_shader_share.cc) shared shader records from cdn.gamevault.fyi
 
   emulator_ =
