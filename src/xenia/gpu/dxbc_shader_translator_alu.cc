@@ -18,6 +18,7 @@
 DEFINE_bool(gv_pso_fake_ieee_mul, false, "Game Vault test only (may draw wrong): plain multiplies without the Xbox 360 zero rule, to measure the driver build time.", "D3D12");
 
 DEFINE_bool(gv_smart_multiply, true, "Game Vault: pixel shaders only check multiplies for the Xbox 360 zero rule where a factor may be infinite - shorter shaders the Xbox builds and runs faster. Same picture.", "D3D12");
+DEFINE_bool(gv_abs_compare_constant, true, "Game Vault: |x| >= 0 and -|x| > 0 are written as the constants they always are. The Xbox drew skinned people see-through with the comparisons (The Amazing Spider-Man).", "D3D12");
 DEFINE_bool(gv_short_rounding, true, "Game Vault: the reduced precision of rcp, rsq, exp, log and sqrt in 2 instructions instead of 10 (same results).", "D3D12");
 
 namespace xe {
@@ -1304,10 +1305,18 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
       a_.OpAnd(ps_dest, ps_src, dxbc::Src::LF(1.0f));
       break;
     case AluScalarOpcode::kSgts:
+      if (cvars::gv_abs_compare_constant && instr.scalar_operands[0].is_absolute_value && instr.scalar_operands[0].is_negated) {
+        a_.OpMov(ps_dest, dxbc::Src::LF(0.0f));
+        break;
+      }
       a_.OpLT(ps_dest, dxbc::Src::LF(0.0f), operand_0_a);
       a_.OpAnd(ps_dest, ps_src, dxbc::Src::LF(1.0f));
       break;
     case AluScalarOpcode::kSges:
+      if (cvars::gv_abs_compare_constant && instr.scalar_operands[0].is_absolute_value && !instr.scalar_operands[0].is_negated) {
+        a_.OpMov(ps_dest, dxbc::Src::LF(1.0f));
+        break;
+      }
       a_.OpGE(ps_dest, operand_0_a, dxbc::Src::LF(0.0f));
       a_.OpAnd(ps_dest, ps_src, dxbc::Src::LF(1.0f));
       break;
