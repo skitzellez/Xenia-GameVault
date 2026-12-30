@@ -1533,13 +1533,16 @@ std::unique_ptr<Function> XexModule::CreateFunction(uint32_t address) {
   return std::unique_ptr<Function>(
       processor_->backend()->CreateGuestFunction(this, address));
 }
+// Game Vault: where "modules" is kept when not in cache_root (gv_main.cc, GvMoveModulesToDevStorage)
+std::filesystem::path gv_module_cache_root;
+
 void XexInfoCache::Init(XexModule* xexmod) {
   if (cvars::disable_instruction_infocache) {
     return;
   }
 
   auto emu = xexmod->kernel_state_->emulator();
-  std::filesystem::path infocache_path = emu->cache_root();
+  std::filesystem::path infocache_path = gv_module_cache_root.empty() ? emu->cache_root() : gv_module_cache_root;
 
   infocache_path.append(L"modules");
 

@@ -156,6 +156,7 @@ DEFINE_transient_path(target, "",
 
 namespace xe {
 namespace cpu {
+extern std::filesystem::path gv_module_cache_root;   // xex_module.cc
 void GvTakeFaultStats(uint64_t out[5]);  // mmio_handler.cc
 }  // namespace cpu
 }  // namespace xe
@@ -1320,7 +1321,40 @@ static void GvUseDriveGameCache(Emulator* emulator, const std::filesystem::path&
          freed ? fmt::format(" ({} MB removed from the console)", freed >> 20) : std::string());
 }
 
+// What Xenia learned about each game's program (<cache_host>\modules, 6 to 22 MB a program, 494 MB on the test
+// console): on Dev storage when Game Vault's folder is there. Not on a USB drive: the files stay mapped into memory while
+// a game runs, and a drive that drops out for a moment would end the game.
+static void GvMoveModulesToDevStorage(Emulator* emulator, const std::filesystem::path& home) {
+  cpu::gv_module_cache_root.clear();
+  const std::string drive = xe::path_to_utf8(home).substr(0, 2);
+  if (drive != "D:" && drive != "d:") return;
+  // D: is a USB drive on a console without Dev storage: only a fixed one counts
+  if (GetDriveTypeW(L"D:\\") == DRIVE_REMOVABLE) return;
+  const auto from = emulator->cache_root() / "modules", to = home / "xenia cache" / "modules";
+  std::error_code ec;
+  if (std::filesystem::is_directory(from, ec)) {
+    uint64_t bytes = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+      if (it->is_regular_file(ec)) bytes += it->file_size(ec);
+    // (one already there was used later: it knows more)
+    if (!GvCopyTreeToDrive(from, to, [&](const std::filesystem::path& rel) {
+          std::error_code e;
+          return std::filesystem::exists(to / rel, e);
+        })) {
+      XELOGW("Game Vault: the module cache could not be copied to Dev storage; it stays on the console");
+      return;
+    }
+    std::filesystem::remove_all(from, ec);
+    XELOGI("Game Vault: module cache of {} MB moved to Dev storage", bytes >> 20);
+  } else if (xe::filesystem::CreateFolder(to)) {
+    return;
+  }
+  cpu::gv_module_cache_root = to.parent_path();
+}
+
 static void GvUseDriveForSavesAndShaders(Emulator* emulator) {
+  cpu::gv_module_cache_root.clear();
   emulator->set_save_root({});
   emulator->set_shader_root({});
   emulator->set_game_cache_root({});
@@ -1334,6 +1368,7 @@ static void GvUseDriveForSavesAndShaders(Emulator* emulator) {
   GvMoveSavesToDrive(emulator, home / "xbox 360 content");
   GvMoveStatesToDrive(home);
   GvMoveShadersToDrive(emulator, home);
+  GvMoveModulesToDevStorage(emulator, home);
   GvUseDriveGameCache(emulator, home);
 }
 
@@ -3653,52 +3688,6 @@ static void GvTrimWindowsShaderCache(const std::filesystem::path& storage_root) 
          files.size(), free_bytes >> 20);
 }
 
-// cache_host\modules: 16 bytes for every instruction-sized address of a game's program, nearly all zero (6 MB a file,
-// 495 MB for 84 of them on the test console). NTFS keeps them packed: the folders (new files take it over) and the files.
-static void GvPackModuleCache(const std::filesystem::path& cache_root) {
-  const auto modules = cache_root / "modules";
-  std::error_code ec;
-  std::filesystem::create_directories(modules, ec);
-  std::vector<std::filesystem::path> all{modules};
-  for (auto it = std::filesystem::recursive_directory_iterator(modules, ec);
-       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-    all.push_back(it->path());
-  int packed = 0, failed = 0;
-  DWORD error = 0;
-  uint64_t before = 0, after = 0;
-  for (const auto& p : all) {
-    WIN32_FILE_ATTRIBUTE_DATA attributes{};
-    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &attributes) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED))
-      continue;
-    CREATEFILE2_EXTENDED_PARAMETERS how{sizeof(how)};
-    how.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS;
-    HANDLE h = CreateFile2(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, &how);
-    if (h == INVALID_HANDLE_VALUE) {
-      failed++;
-      error = GetLastError();
-      continue;
-    }
-    USHORT format = 1;   // COMPRESSION_FORMAT_DEFAULT
-    DWORD got = 0;
-    if (DeviceIoControl(h, 0x0009C040 /* FSCTL_SET_COMPRESSION */, &format, sizeof(format), nullptr, 0, &got, nullptr)) {
-      packed++;
-      FILE_COMPRESSION_INFO info{};
-      if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-          GetFileInformationByHandleEx(h, FileCompressionInfo, &info, sizeof(info))) {
-        before += (uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
-        after += uint64_t(info.CompressedFileSize.QuadPart);
-      }
-    } else {
-      failed++;
-      error = GetLastError();
-    }
-    CloseHandle(h);
-  }
-  if (packed || failed)
-    XELOGI("Game Vault: module cache packed: {} of {} files and folders, {} KB -> {} KB, {} failed (error {})", packed,
-           all.size(), before >> 10, after >> 10, failed, error);
-}
 
 bool GameVaultXeniaApp::OnInitialize() {
   Profiler::Initialize();
@@ -3746,7 +3735,6 @@ bool GameVaultXeniaApp::OnInitialize() {
   XELOGI("Host cache root: {}", cache_root);
   XELOGI("Game Vault: Xenia Edge build {}", UWP::GetPackageVersion());
   GvTrimWindowsShaderCache(storage_root);
-  std::thread([cache_root] { GvPackModuleCache(cache_root); }).detach();
   ::GvShaderShareInstall();   // (gv_shader_share.cc) shared shader records from cdn.gamevault.fyi
 
   emulator_ =
