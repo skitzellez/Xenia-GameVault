@@ -43,8 +43,10 @@ bool HostPathEntry::has_open_files() const {
 }
 
 void HostPathEntry::ReleaseFile() {
+  GvTreeLock tree_lock(delete_on_close());
   auto global_lock = global_critical_region_.Acquire();
   if (open_files_.fetch_sub(1) == 1 && delete_on_close() && parent()) {
+    global_lock.unlock();
     Delete();
   }
 }

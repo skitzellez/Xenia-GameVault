@@ -87,8 +87,19 @@ Entry* Entry::IterateChildren(const xe::filesystem::WildcardEngine& engine,
   return nullptr;
 }
 
+std::recursive_mutex Entry::GvTreeLock::mutex_;
+
+bool Entry::GvTreeLock::Lock() {
+  if (locked_ || xe::global_critical_region::is_held_by_current_thread()) {
+    return false;
+  }
+  mutex_.lock();
+  locked_ = true;
+  return true;
+}
+
 Entry* Entry::CreateEntry(const std::string_view name, uint32_t attributes) {
-  auto global_lock = global_critical_region_.Acquire();
+  GvTreeLock tree_lock;
   if (is_read_only()) {
     return nullptr;
   }
@@ -100,6 +111,7 @@ Entry* Entry::CreateEntry(const std::string_view name, uint32_t attributes) {
   if (!entry) {
     return nullptr;
   }
+  auto global_lock = global_critical_region_.Acquire();
   children_.push_back(std::move(entry));
   // TODO(benvanik): resort? would break iteration?
   Touch();
@@ -107,6 +119,7 @@ Entry* Entry::CreateEntry(const std::string_view name, uint32_t attributes) {
 }
 
 bool Entry::Delete(Entry* entry) {
+  GvTreeLock tree_lock;
   auto global_lock = global_critical_region_.Acquire();
   if (is_read_only()) {
     return false;
@@ -117,14 +130,24 @@ bool Entry::Delete(Entry* entry) {
   if (entry->parent() != this) {
     return false;
   }
-  if (!DeleteEntryInternal(entry)) {
-    return false;
-  }
+  // Game Vault: out of the list first, so nobody opens it while the host deletes it; back in if the host refuses.
+  std::unique_ptr<Entry> removed;
   for (auto it = children_.begin(); it != children_.end(); ++it) {
     if (it->get() == entry) {
+      removed = std::move(*it);
       children_.erase(it);
       break;
     }
+  }
+  if (!removed) {
+    return false;
+  }
+  global_lock.unlock();
+  const bool deleted = DeleteEntryInternal(entry);
+  global_lock.lock();
+  if (!deleted) {
+    children_.push_back(std::move(removed));
+    return false;
   }
   Touch();
   return true;
@@ -141,6 +164,7 @@ void Entry::Touch() {
 
 X_STATUS Entry::Rename(const std::filesystem::path file_path,
                        bool replace_existing) {
+  GvTreeLock tree_lock;
   auto global_lock = global_critical_region_.Acquire();
   // Store the string to ensure string_views from split_path remain valid
   const std::string path_str = xe::path_to_utf8(file_path);

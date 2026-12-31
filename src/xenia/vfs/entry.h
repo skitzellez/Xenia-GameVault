@@ -11,6 +11,7 @@
 #define XENIA_VFS_ENTRY_H_
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,29 @@ enum FileAttributeFlags : uint32_t {
 
 class Entry {
  public:
+  // Game Vault: held while a file or folder is made, deleted or renamed. The host's part of that takes about 1.8 s on the
+  // Xbox (NCAA Football 10's cache files), and it ran under the kernel's global lock, so the whole game stood still. Now
+  // only other changes wait; the global lock is taken just to touch children_. Order: this one first, then the global
+  // lock. A caller that already holds the global lock goes without this one (as before: the global lock then stays held
+  // through the host's part), so the two can never wait for each other.
+  class GvTreeLock {
+   public:
+    explicit GvTreeLock(bool lock_now = true) {
+      if (lock_now) Lock();
+    }
+    ~GvTreeLock() {
+      if (locked_) mutex_.unlock();
+    }
+    GvTreeLock(const GvTreeLock&) = delete;
+    GvTreeLock& operator=(const GvTreeLock&) = delete;
+    // false when it was held already or cannot be taken here
+    bool Lock();
+
+   private:
+    static std::recursive_mutex mutex_;
+    bool locked_ = false;
+  };
+
   virtual ~Entry();
 
   void Dump(xe::StringBuffer* string_buffer, int indent);

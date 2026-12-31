@@ -43,6 +43,7 @@ bool VirtualFileSystem::RegisterDevice(std::unique_ptr<Device> device) {
 }
 
 bool VirtualFileSystem::UnregisterDevice(const std::string_view path) {
+  Entry::GvTreeLock tree_lock;  // Game Vault: never while a file is being made on it
   auto global_lock = global_critical_region_.Acquire();
   for (auto it = devices_.begin(); it != devices_.end(); ++it) {
     if ((*it)->mount_path() == path) {
@@ -287,11 +288,18 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
   // If no device or parent, fail.
   Entry* parent_entry = nullptr;
   Entry* entry = nullptr;
+  // Game Vault: an open that may change the folder waits for the change that is running, so it sees its result. One that
+  // only opens waits only when the file is missing in a folder that can change: it may be the one being made.
+  Entry::GvTreeLock tree_lock(creation_disposition != FileDisposition::kOpen);
 
   auto base_path = xe::utf8::find_base_guest_path(path);
   if (!base_path.empty()) {
     parent_entry = !root_entry ? ResolvePath(base_path)
                                : root_entry->ResolvePath(base_path);
+    if (!parent_entry && tree_lock.Lock()) {
+      parent_entry = !root_entry ? ResolvePath(base_path)
+                                 : root_entry->ResolvePath(base_path);
+    }
     if (!parent_entry) {
       *out_action = FileAction::kDoesNotExist;
       return X_STATUS_OBJECT_PATH_NOT_FOUND;
@@ -299,6 +307,9 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
 
     auto file_name = xe::utf8::find_name_from_guest_path(path);
     entry = parent_entry->GetChild(file_name);
+    if (!entry && !parent_entry->is_read_only() && tree_lock.Lock()) {
+      entry = parent_entry->GetChild(file_name);
+    }
   } else if (path.empty() && root_entry) {
     // An empty relative path is the root entry itself. Replacing it would
     // delete what the root handle still refers to.
