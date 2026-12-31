@@ -807,6 +807,10 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     // changed") it drives at ~30 fps.
     {"45410961",
      "[GPU]\nreadback_memexport = true\nreadback_resolve = \"fast\"\n"},
+    // Need for Speed The Run: the first stage never finished loading (main thread waits for exported data, 2 of 2 on the
+    // Series X 2026-12-31); with the read-back it loads and drives. Upstream game-compatibility #116 says the same.
+    {"4541094A",
+     "[GPU]\nreadback_memexport = true\nreadback_resolve = \"fast\"\n"},
     {"545408B2",   // WWE 2K14
      "[Memory]\nignore_offset_for_ranged_allocations = true\n"
      "[GPU]\nreadback_resolve = \"fast\"\n"
