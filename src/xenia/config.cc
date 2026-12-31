@@ -776,7 +776,10 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     {"545408BA",
      "[Memory]\nignore_offset_for_ranged_allocations = true\n"
      "[GPU]\nreadback_resolve = \"fast\"\n"
-     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\n"},
+     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\ndxbc_switch = false\n"},
+    // dxbc_switch off as well (2026-12-31): the bodies were whole with the "if" form of the main loop, the default until
+    // 1.1.8.504 (11-26). With the "switch" form WWE '12's wrestlers lost legs, boots, shirts and heads again and the
+    // referee was gone; off = whole (Series X, demo match and own match). The other WWE games: same engine, not seen yet.
     // The other WWE games crash when a match starts without it, like WWE 2K17 (xenia-canary game-compatibility
     // 72 WWE '12, 32 WWE 2K14, 85 SvR 2011: "ignore_offset_for_ranged_allocations = true to prevent crashes at the
     // start of matches"; a player asked 11-02 "whenever I start a match the game crashes").
@@ -787,7 +790,7 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
 #define GV_WWE_SETTINGS                                       \
   "[Memory]\nignore_offset_for_ranged_allocations = true\n" \
   "[GPU]\nreadback_resolve = \"fast\"\n"                    \
-  "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\n"
+  "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\ndxbc_switch = false\n"
     {"545107E0", GV_WWE_SETTINGS},   // SmackDown vs. Raw 2007
     {"5451080B", GV_WWE_SETTINGS},   // SmackDown vs. Raw 2008
     {"54510826", GV_WWE_SETTINGS},   // SmackDown vs. Raw 2009
@@ -807,15 +810,15 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     {"545408B2",   // WWE 2K14
      "[Memory]\nignore_offset_for_ranged_allocations = true\n"
      "[GPU]\nreadback_resolve = \"fast\"\n"
-     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\n"},
+     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\ndxbc_switch = false\n"},
     {"545408B6",   // WWE 2K15
      "[Memory]\nignore_offset_for_ranged_allocations = true\n"
      "[GPU]\nreadback_resolve = \"fast\"\n"
-     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\n"},
+     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\ndxbc_switch = false\n"},
     {"315A07D2",   // WWE 2K16 (a 2K title ID)
      "[Memory]\nignore_offset_for_ranged_allocations = true\n"
      "[GPU]\nreadback_resolve = \"fast\"\n"
-     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\n"},
+     "[GPU.Debug]\ndxbc_forward_jumps_without_loop = false\ndxbc_switch = false\n"},
     // Naruto: The Broken Bond (+ demo): black, stretched textures
     // (xenia-canary game-compatibility issue 87, xenia-canary issue 906).
     {"55530825",
