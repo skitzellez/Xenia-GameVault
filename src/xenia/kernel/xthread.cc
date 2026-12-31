@@ -43,6 +43,11 @@ DEFINE_int64(main_xthread_stack_size_multiplier_hack, 1,
              "A hack for games with setjmp/longjmp issues.", "Kernel");
 #endif
 
+DEFINE_bool(gv_sleep0_ends_slice, true,
+            "Game Vault: a guest thread sleeping for 0 ms ends its time slice, so a temporary priority boost wears off "
+            "(false = as before 1.1.8.883).",
+            "Kernel");
+
 namespace xe {
 namespace kernel {
 
@@ -1331,7 +1336,10 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
     // deadline, returning early on a user APC when alertable.
     auto* scheduler = kernel_state()->guest_scheduler();
     if (timeout_ms == 0) {
-      scheduler->YieldExecution(false);
+      // Game Vault: the same as NtYieldExecution, so a wake boost wears off here. Injustice's four worker threads kept
+      // theirs (14) while they spun on Sleep(0), and its main thread (13) on the same CPU never ran again: a hang at
+      // the first screen, one start in several (2026-12-31).
+      scheduler->YieldExecution(cvars::gv_sleep0_ends_slice);
       return X_STATUS_SUCCESS;
     }
     uint64_t deadline = Clock::QueryHostUptimeMillis() + timeout_ms;
