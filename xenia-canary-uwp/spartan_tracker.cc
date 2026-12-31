@@ -54,6 +54,7 @@
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/emulator.h"
+#include "xenia/gpu/d3d12/deferred_command_list.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
@@ -588,6 +589,8 @@ void LeaveReport(const char* when) {
     return;
   }
   g_leave_report_us.store(now);
+  // a GPU hang on the console freezes the app before Xenia sees a lost device (Fable III); no-op without gv_gpu_crumbs
+  xe::gpu::d3d12::GvCrumbsDump(when);
   WriteReport(when);
   xe::FlushLog();
 }
