@@ -927,6 +927,13 @@ const BuiltInGameConfig kBuiltInGameConfigs[] = {
     // PSYCHO; console check 2026-12-29 on the Series S: gym, two fights in a row, entrances, 60 fps.
     {"45410894", "[GPU]\nreadback_resolve = \"fast\"\n"
                  "[D3D12]\ngv_decompress_cubes = true\ngv_readback_resolve_at_fence = true\n"},
+    // NCAA Football 10 and 12: black field and jerseys (12), black sideline uniforms (10). The game paints them while
+    // loading and compresses the pictures on the CPU. Whole-screen pictures stop coming back after 300 frames: always
+    // reading them took NCAA 12 from 60 to 33-48 fps in play (Series X, 2026-12-30).
+    {"454108A4", "[GPU]\nreadback_resolve = \"fast\"\n"
+                 "[D3D12]\ngv_readback_resolve_at_fence = true\ngv_readback_settle_frames = 300\ngv_readback_settle_all = true\n"},
+    {"4541094E", "[GPU]\nreadback_resolve = \"fast\"\n"
+                 "[D3D12]\ngv_readback_resolve_at_fence = true\ngv_readback_settle_frames = 300\ngv_readback_settle_all = true\n"},
 };
 
 void ApplyBuiltInGameConfig(const std::string_view title_id) {

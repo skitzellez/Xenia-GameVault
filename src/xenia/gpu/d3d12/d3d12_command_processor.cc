@@ -104,6 +104,14 @@ DEFINE_int32(gv_probe_draw_every, 0, "Game Vault debugging: during a sequence tr
 DEFINE_int32(gv_command_list_split_kb, 4096, "Game Vault: the recorded commands are submitted when they pass this many KB (of 8192) without a swap.", "D3D12");
 DEFINE_int32(gv_readback_full_max_kb, 512, "Game Vault: with readback_resolve = \"full\", only copies up to this size (KB) wait for the GPU; bigger ones take the fast path. 0 = all full.", "D3D12");
 DEFINE_int32(gv_readback_max_kb, 0, "Game Vault: resolves bigger than this many KB are not read back (a game that only needs small ones, for its brightness). 0 = no limit.", "D3D12");
+DEFINE_int32(gv_readback_settle_frames, 0,
+             "Game Vault: a screen-shaped resolve above 64 KB to the same place is read back only in its first this many "
+             "frames, so screen effects redrawn every frame stop costing. Textures always arrive. 0 = always.",
+             "D3D12");
+DEFINE_bool(gv_readback_settle_all, false,
+            "Game Vault: gv_readback_settle_frames for every size, textures and shadow maps too. A place left alone for 120 "
+            "frames counts as new again. Only for games that never use such a picture on the CPU later (not FIFA 13).",
+            "D3D12");
 DEFINE_bool(gv_readback_resolve_at_fence, false,
             "Game Vault: with readback_resolve = fast and deferred, the data is in memory before the game is told how far "
             "the GPU got (exact, one wait), instead of some time later.",
@@ -516,6 +524,11 @@ void GameVaultTakeGpuTiming(double secs, std::vector<std::string>* lines) {
     lines->push_back(fmt::format(
         "Game Vault: resolve read-backs {:.0f}/s, {:.0f}/s waited for the GPU",
         readbacks / secs, readback_waits / secs));
+  }
+  if (const uint64_t gave_way = xe::xe_global_mutex::gv_gave_way.exchange(0)) {
+    lines->push_back(fmt::format(
+        "Game Vault: shared lock: {:.0f}/s let a longer waiter go first, the longest wait {} us", gave_way / secs,
+        xe::xe_global_mutex::gv_longest_wait.exchange(0) * 1000000 / Clock::host_tick_frequency_platform()));
   }
   const uintptr_t base = uintptr_t(&__ImageBase);
   for (auto& [caller, n] : gv_timing::wait_callers) {
@@ -4816,6 +4829,33 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   if (cvars::gv_readback_max_kb > 0 && readback_length > uint32_t(cvars::gv_readback_max_kb) * 1024u) {
     return true;
+  }
+  // Game Vault: NHL Legacy needs the jerseys it paints while loading, but its whole screen went back every frame too
+  // (60 -> 36-50 fps on the Series X, 2026-12-30). A place that rested for 600 frames counts as new again.
+  // Only screen-shaped sizes (an odd part of 9 and up: 1280x720 and its halves). Textures and shadow maps are powers of
+  // two and always come back: FIFA 13 paints its stadium's shade from a shadow map that is redrawn every frame.
+  if (cvars::gv_readback_settle_frames > 0 &&
+      (cvars::gv_readback_settle_all ||
+       (readback_length > 64u * 1024u && (readback_length >> xe::tzcnt(readback_length)) >= 9))) {
+    struct GvSettle {
+      uint64_t last_frame = 0;
+      uint32_t frames = 0;
+    };
+    static std::unordered_map<uint64_t, GvSettle> gv_settle;  // only the GPU thread gets here
+    if (gv_settle.size() > 4096) {
+      gv_settle.clear();
+    }
+    GvSettle& settle = gv_settle[(uint64_t(written_address) << 32) | readback_length];
+    if (frame_current_ > settle.last_frame + (cvars::gv_readback_settle_all ? 120 : 600)) {
+      settle.frames = 0;
+    }
+    if (settle.frames == 0 || frame_current_ != settle.last_frame) {
+      ++settle.frames;
+      settle.last_frame = frame_current_;
+    }
+    if (settle.frames > uint32_t(cvars::gv_readback_settle_frames)) {
+      return true;
+    }
   }
   ReadbackResolveMode readback_mode = GetReadbackResolveMode();
   // Game Vault: "full" waits for the GPU on every read-back. Source engine games need it for their letters (small

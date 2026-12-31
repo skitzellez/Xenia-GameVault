@@ -117,7 +117,7 @@ void ContentPackage::LoadPackageLicenseMask(
 }
 
 
-// Game Vault: how long a save call waited for the kernel's global lock (Spec Ops: opening a
+// Game Vault: how long a save call waited for the save lock (the kernel's global lock until 2026-12-31) (Spec Ops: opening a
 // save took 3.9 s at an autosave; is it the lock or the disk?).
 namespace {
 struct GvLockWait {
@@ -126,7 +126,7 @@ struct GvLockWait {
   void Done() {
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - t0).count();
-    if (ms >= 50) XELOGW("Game Vault: saves: {} waited {} ms for the kernel lock", where, ms);
+    if (ms >= 50) XELOGW("Game Vault: saves: {} waited {} ms for the save lock", where, ms);
   }
 };
 }  // namespace
@@ -444,7 +444,7 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
     return nullptr;
   }
 
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
 
   // A multi-disc title's update ships as one package holding a discNNN
   // directory per disc; mount the one this disc needs.
@@ -615,7 +615,7 @@ X_RESULT ContentManager::ReadContentHeaderFile(
 X_RESULT ContentManager::CreatePackage(const uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
   GvLockWait gv_lw{"CreatePackage"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   gv_lw.Done();
 
   std::filesystem::path package_path;
@@ -647,7 +647,7 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name,
                                        const uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
   GvLockWait gv_lw{"CreateContent"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   gv_lw.Done();
 
   if (open_packages_.count(string_key_insensitive(root_name))) {
@@ -680,7 +680,7 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name,
                                      uint32_t& content_license,
                                      const uint32_t disc_number) {
   GvLockWait gv_lw{"OpenContent"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   gv_lw.Done();
 
   if (open_packages_.count(string_key_insensitive(root_name))) {
@@ -726,7 +726,7 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name,
 }
 
 bool ContentManager::IsSavedGameRoot(const std::string_view root_name) {
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   auto it = open_packages_.find(string_key_insensitive(root_name));
   return it != open_packages_.end() &&
          it->second->GetPackageContentData().content_type ==
@@ -736,7 +736,7 @@ bool ContentManager::IsSavedGameRoot(const std::string_view root_name) {
 X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
   GvStep gv_s{"CloseContent"};
   GvLockWait gv_lw{"CloseContent"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   gv_lw.Done();
 
   // 415607D6 - Uses XamContentCreate with name "save", but XamContentClose with
@@ -759,7 +759,7 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
 X_RESULT ContentManager::GetContentThumbnail(
     const uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
     std::vector<uint8_t>* buffer) {
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
 
   std::filesystem::path package_path;
   if (const X_RESULT result = ResolvePackagePath(xuid, data, package_path)) {
@@ -802,7 +802,7 @@ X_RESULT ContentManager::GetContentThumbnail(
 X_RESULT ContentManager::SetContentThumbnail(
     const uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
     std::vector<uint8_t> buffer) {
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   std::filesystem::path package_path;
   if (const X_RESULT result = ResolvePackagePath(xuid, data, package_path)) {
     return result;
@@ -822,7 +822,7 @@ X_RESULT ContentManager::SetContentThumbnail(
 
 X_RESULT ContentManager::TruncateContent(const uint64_t xuid,
                                          const XCONTENT_AGGREGATE_DATA& data) {
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
 
   std::filesystem::path package_path;
   if (const X_RESULT result = ResolvePackagePath(xuid, data, package_path)) {
@@ -954,7 +954,7 @@ void ContentManager::RestoreSaveIfEmpty(
 // game looks for it.
 void ContentManager::RecoverLeftSave(const std::filesystem::path& package_path) {
   GvStep gv_s{"RecoverLeftSave"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   std::error_code ec;
   if (replaced_saves_.count(SaveKey(package_path)) ||
       !std::filesystem::exists(package_path, ec) ||
@@ -978,7 +978,7 @@ X_RESULT ContentManager::DeleteContent(const uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data,
                                        bool keep_old) {
   GvLockWait gv_lw{"DeleteContent"};
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard<std::recursive_mutex> content_lock(content_lock_);
   gv_lw.Done();
 
   std::filesystem::path package_path;

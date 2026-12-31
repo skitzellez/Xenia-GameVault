@@ -31,8 +31,17 @@ class alignas(4096) xe_global_mutex {
   SRWLOCK srwlock_ = SRWLOCK_INIT;
   DWORD owner_thread_ = 0;
   uint32_t recursion_count_ = 0;
+  // Game Vault: a slim lock is not fair. A game thread spinning on it (NCAA Football, 2026-12-31) kept a sleeping
+  // waiter, the GPU thread, out for 4 to 7 seconds. When someone waited over a millisecond, newcomers let it go first.
+  std::atomic<uint32_t> gv_waiters_{0};
+  std::atomic<uint64_t> gv_waiting_since_{0};  // host ticks, 0 = nobody waits
+  void GvLockSlow();
+  void GvGiveWay();
 
  public:
+  // for reports: how often newcomers gave way, and the longest wait in host ticks
+  static std::atomic<uint64_t> gv_gave_way;
+  static std::atomic<uint64_t> gv_longest_wait;
   xe_global_mutex() = default;
   ~xe_global_mutex() = default;
 

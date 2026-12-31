@@ -11,6 +11,7 @@
 #define XENIA_KERNEL_XAM_CONTENT_MANAGER_H_
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -337,8 +338,10 @@ class ContentManager {
   KernelState* kernel_state_;
   std::filesystem::path root_path_;
 
-  // TODO(benvanik): remove use of global lock, it's bad here!
-  xe::global_critical_region global_critical_region_;
+  // Game Vault: the packages' own lock. This was the kernel's global lock, which stopped every game thread and the GPU
+  // thread while a slow drive listed a save's folder (3.3 s in NCAA Football 10, 2026-12-31). Order: this one first,
+  // the global lock may be taken inside it, never the other way round.
+  std::recursive_mutex content_lock_;
   std::unordered_map<string_key_insensitive, ContentPackage*> open_packages_;
 };
 

@@ -42,9 +42,66 @@ void xe_global_mutex::lock() {
     ++recursion_count_;
     return;
   }
-  AcquireSRWLockExclusive(&srwlock_);
+  if (gv_waiters_.load(std::memory_order_relaxed)) {
+    GvGiveWay();
+  }
+  if (!TryAcquireSRWLockExclusive(&srwlock_)) {
+    GvLockSlow();
+  }
   owner_thread_ = self;
   recursion_count_ = 1;
+}
+
+std::atomic<uint64_t> xe_global_mutex::gv_gave_way{0};
+std::atomic<uint64_t> xe_global_mutex::gv_longest_wait{0};
+
+namespace {
+uint64_t GvTicks() {
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return uint64_t(t.QuadPart);
+}
+uint64_t GvTicksPerMs() {
+  static const uint64_t per_ms = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return uint64_t(f.QuadPart) / 1000;
+  }();
+  return per_ms;
+}
+}  // namespace
+
+void xe_global_mutex::GvLockSlow() {
+  const uint64_t start = GvTicks();
+  gv_waiters_.fetch_add(1);
+  uint64_t none = 0;
+  gv_waiting_since_.compare_exchange_strong(none, start);
+  AcquireSRWLockExclusive(&srwlock_);
+  // Held now. Anyone still waiting starts a new millisecond.
+  const uint64_t now = GvTicks();
+  gv_waiting_since_.store(gv_waiters_.fetch_sub(1) > 1 ? now : 0);
+  if (now - start > gv_longest_wait.load(std::memory_order_relaxed)) {
+    gv_longest_wait.store(now - start, std::memory_order_relaxed);
+  }
+}
+
+void xe_global_mutex::GvGiveWay() {
+  // Not holding the lock here, so standing aside is the same as queueing for it. Never for long: a missed update must
+  // not turn into a hang.
+  uint64_t since = gv_waiting_since_.load();
+  const uint64_t now = GvTicks();
+  if (!since) {
+    // a waiter whose start was lost to another one leaving: its millisecond starts here
+    gv_waiting_since_.compare_exchange_strong(since, now);
+    return;
+  }
+  if (now < since + GvTicksPerMs()) {
+    return;
+  }
+  gv_gave_way.fetch_add(1, std::memory_order_relaxed);
+  while (gv_waiting_since_.load() == since && GvTicks() < now + 2 * GvTicksPerMs()) {
+    SwitchToThread();
+  }
 }
 
 void xe_global_mutex::unlock() {
