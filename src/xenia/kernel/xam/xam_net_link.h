@@ -13,6 +13,8 @@ namespace linkpath {
 
 // True when this game is not on Xbox Live: the released System Link path runs it.
 bool Active();
+// The game is over: the next one picks its path again.
+void EndRun();
 // Closes the System Link sockets left at a title's end (KernelState's reset).
 void AbandonSockets(KernelState* kernel_state);
 

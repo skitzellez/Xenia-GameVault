@@ -718,7 +718,7 @@ uint32_t DxbcShaderTranslator::FindOrAddSamplerBinding(
 
 void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
                                            uint32_t used_components,
-                                           uint32_t signs_temp) {
+                                           uint32_t signs_temp, bool all_gamma) {
   // PWLGammaToLinear for all components at once, for the ones that have gamma.
   dxbc::Dest result_dest(dxbc::Dest::R(system_temp_result_, used_components));
   dxbc::Src result_src(dxbc::Src::R(system_temp_result_));
@@ -749,6 +749,12 @@ void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
   a_.OpRoundZ(scale_dest, scale_src);
   a_.OpAdd(value_dest, value_src, scale_src);
   a_.OpMul(value_dest, value_src, dxbc::Src::LF(1.0f / 1023.0f));
+  if (all_gamma) {
+    // Every component asked for is known to have gamma.
+    a_.OpMov(result_dest, value_src);
+    PopSystemTemp(3);
+    return;
+  }
   if (signs_temp != UINT32_MAX) {
     a_.OpIEq(scale_dest, dxbc::Src::R(signs_temp),
              dxbc::Src::LU(uint32_t(xenos::TextureSign::kGamma)));
@@ -2590,10 +2596,25 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
     // Apply the bias and gamma correction (gamma is after filtering here,
     // likely should be before, but it's outside Xenia's control for host
     // sampler filtering).
+    // The components known to have gamma when there are two or more: one conversion for all of them instead of a
+    // copy for each (a Halo: Reach shader with 208 texture reads had 624 copies and took the driver 23 s).
+    auto gv_known_gamma_together = [&]() -> uint32_t {
+      uint32_t components = 0;
+      for (uint32_t i = 0; i < 4 && gv_known && cvars::gv_signs_together; ++i) {
+        if ((used_result_nonzero_components & (1 << i)) && gv_sign(i) == xenos::TextureSign::kGamma) {
+          components |= 1 << i;
+        }
+      }
+      return components & (components - 1) ? components : 0;
+    };
     if (gv_compact) {
       if (gv_known) {
         // Only what the known signs need.
-        for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t gamma_components = gv_known_gamma_together();
+        if (gamma_components) {
+          GvGammaToLinear(tfetch_index, gamma_components, UINT32_MAX, true);
+        }
+        for (uint32_t i = 0; i < 4 && !gamma_components; ++i) {
           if ((used_result_nonzero_components & (1 << i)) &&
               gv_sign(i) == xenos::TextureSign::kGamma) {
             uint32_t gamma_temp = PushSystemTemp();
@@ -2610,6 +2631,10 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       // Game Vault: unknown signs for all components at once, instead of a switch with a copy of the gamma code for
       // each of them.
       const bool gv_signs_together = !gv_known && cvars::gv_signs_together;
+      const uint32_t gamma_components = gv_known_gamma_together();
+      if (gamma_components) {
+        GvGammaToLinear(tfetch_index, gamma_components, UINT32_MAX, true);
+      }
       if (gv_signs_together) {
         // Biased (2) and gamma (3) are the only ones with something to do.
         const uint32_t c = used_result_nonzero_components;
@@ -2653,7 +2678,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
           // Game Vault: only what this component's known sign needs.
           if (gv_sign(i) == xenos::TextureSign::kUnsignedBiased) {
             a_.OpMAd(component_dest, component_src, dxbc::Src::LF(2.0f), dxbc::Src::LF(-1.0f));
-          } else if (gv_sign(i) == xenos::TextureSign::kGamma) {
+          } else if (gv_sign(i) == xenos::TextureSign::kGamma && !gamma_components) {
             uint32_t gamma_temp = PushSystemTemp();
             PWLGammaToLinear(a_, system_temp_result_, i, system_temp_result_, i, false, gamma_temp, 0, gamma_temp,
                              1);

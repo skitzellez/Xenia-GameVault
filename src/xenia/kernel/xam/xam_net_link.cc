@@ -1985,7 +1985,21 @@ dword_result_t NetDll_XHttpCrackUrl_entry(dword_t caller, lpvoid_t url_ptr,
 
 
 
-bool Active() { return cvars::network_mode != 2; }  // 2: Xbox Live (Xenia Netplay)
+// The two paths have their own socket class, so a game stays on the one its first network call took: when Xbox Live
+// drops out, network_mode changes while the game runs (user_tracker.cc), and the game's sockets were then read as the
+// other class (Halo 3 froze for good at "Disconnected from Xbox Live", 12-31).
+static std::atomic<int> active_this_run{-1};
+
+bool Active() {
+  int active = active_this_run.load(std::memory_order_relaxed);
+  if (active < 0) {
+    int now = cvars::network_mode != 2 ? 1 : 0;  // 2: Xbox Live (Xenia Netplay)
+    active = active_this_run.compare_exchange_strong(active, now) ? now : active;
+  }
+  return active != 0;
+}
+
+void EndRun() { active_this_run = -1; }
 
 void AbandonSockets(KernelState* kernel_state) {
   for (auto& socket : kernel_state->object_table()->GetObjectsByType<XSocket>()) {

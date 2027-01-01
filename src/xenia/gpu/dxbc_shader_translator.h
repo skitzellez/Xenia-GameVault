@@ -1421,7 +1421,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
             sizeof(SystemConstants::GvTexture) * tfetch_index + offset,
         swizzle);
   }
-  void GvGammaToLinear(uint32_t tfetch_index, uint32_t used_components, uint32_t signs_temp = UINT32_MAX);
+  void GvGammaToLinear(uint32_t tfetch_index, uint32_t used_components, uint32_t signs_temp = UINT32_MAX,
+                       bool all_gamma = false);
   // Game Vault: the texture setup this translation is for (gv_texture_setup slot), mask 0 if none.
   GvTextureSetup gv_texture_setup_;
   // Temporary register ID for previous scalar result, program counter,

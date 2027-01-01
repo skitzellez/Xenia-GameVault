@@ -141,6 +141,7 @@ KernelState::~KernelState() {
 
   // Delete all objects.
   object_table_.Reset();
+  xam::linkpath::EndRun();
 
   xam_state_.reset();
 
