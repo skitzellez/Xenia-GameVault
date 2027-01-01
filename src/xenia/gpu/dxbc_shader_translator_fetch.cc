@@ -20,6 +20,7 @@
 
 DEFINE_bool(gv_compact_vertex, true, "Game Vault: byte order and buffer end of vertices are worked out once per vertex stream without branches, and the zero rule of multiplications is only applied where needed - much shorter vertex shaders. Same picture.", "D3D12");
 DEFINE_int32(gv_compact_max_conditional, 0, "Game Vault: shaders with more texture fetches behind a condition than this are translated without gv_compact_textures (the Xbox driver fails on some of them and the graphics device is lost).", "D3D12");
+DEFINE_bool(gv_signs_together, true, "Game Vault: the signs and the gamma of a texture read are handled for all its components at once - shorter shaders where gv_compact_textures is not used. Same picture.", "D3D12");
 DEFINE_bool(gv_compact_textures, true, "Game Vault: signs, scales, sizes and LOD biases of textures are worked out once on the CPU instead of in every texture read of every shader - much shorter shaders the Xbox builds and runs faster. Same picture.", "D3D12");
 
 namespace xe {
@@ -716,7 +717,8 @@ uint32_t DxbcShaderTranslator::FindOrAddSamplerBinding(
 }
 
 void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
-                                           uint32_t used_components) {
+                                           uint32_t used_components,
+                                           uint32_t signs_temp) {
   // PWLGammaToLinear for all components at once, for the ones that have gamma.
   dxbc::Dest result_dest(dxbc::Dest::R(system_temp_result_, used_components));
   dxbc::Src result_src(dxbc::Src::R(system_temp_result_));
@@ -747,10 +749,15 @@ void DxbcShaderTranslator::GvGammaToLinear(uint32_t tfetch_index,
   a_.OpRoundZ(scale_dest, scale_src);
   a_.OpAdd(value_dest, value_src, scale_src);
   a_.OpMul(value_dest, value_src, dxbc::Src::LF(1.0f / 1023.0f));
+  if (signs_temp != UINT32_MAX) {
+    a_.OpIEq(scale_dest, dxbc::Src::R(signs_temp),
+             dxbc::Src::LU(uint32_t(xenos::TextureSign::kGamma)));
+  } else {
   a_.OpAnd(scale_dest,
            GvTextureConstant(
                  tfetch_index, offsetof(SystemConstants::GvTexture, flags), dxbc::Src::kXXXX),
            dxbc::Src::LU(1 << 4, 1 << 5, 1 << 6, 1 << 7));
+  }
   a_.OpMovC(result_dest, scale_src, value_src, result_src);
   PopSystemTemp(3);
 }
@@ -2600,7 +2607,43 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                       !gv_known && !gv_simple);
     } else if (instr.opcode == FetchOpcode::kTextureFetch) {
       assert_true(signs_temp != UINT32_MAX);
-      for (uint32_t i = 0; i < 4; ++i) {
+      // Game Vault: unknown signs for all components at once, instead of a switch with a copy of the gamma code for
+      // each of them.
+      const bool gv_signs_together = !gv_known && cvars::gv_signs_together;
+      if (gv_signs_together) {
+        // Biased (2) and gamma (3) are the only ones with something to do.
+        const uint32_t c = used_result_nonzero_components;
+        uint32_t check_temp = PushSystemTemp();
+        dxbc::Dest check_dest(dxbc::Dest::R(check_temp, c));
+        dxbc::Src check_src(dxbc::Src::R(check_temp));
+        a_.OpUShR(check_dest, dxbc::Src::R(signs_temp), dxbc::Src::LU(1));
+        uint32_t first = UINT32_MAX;
+        for (uint32_t i = 0; i < 4; ++i) {
+          if (!(c & (1 << i))) {
+            continue;
+          }
+          if (first == UINT32_MAX) {
+            first = i;
+          } else {
+            a_.OpOr(dxbc::Dest::R(check_temp, 1 << first), check_src.Select(first), check_src.Select(i));
+          }
+        }
+        a_.OpIf(true, check_src.Select(first));
+        {
+          dxbc::Dest result_dest(dxbc::Dest::R(system_temp_result_, c));
+          dxbc::Src result_src(dxbc::Src::R(system_temp_result_));
+          GvGammaToLinear(tfetch_index, c, signs_temp);
+          uint32_t biased_temp = PushSystemTemp();
+          a_.OpMAd(dxbc::Dest::R(biased_temp, c), result_src, dxbc::Src::LF(2.0f), dxbc::Src::LF(-1.0f));
+          a_.OpIEq(check_dest, dxbc::Src::R(signs_temp),
+                   dxbc::Src::LU(uint32_t(xenos::TextureSign::kUnsignedBiased)));
+          a_.OpMovC(result_dest, check_src, dxbc::Src::R(biased_temp), result_src);
+          PopSystemTemp();
+        }
+        a_.OpEndIf();
+        PopSystemTemp();
+      }
+      for (uint32_t i = 0; i < 4 && !gv_signs_together; ++i) {
         if (!(used_result_nonzero_components & (1 << i))) {
           continue;
         }

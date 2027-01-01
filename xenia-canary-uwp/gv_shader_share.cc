@@ -255,16 +255,18 @@ std::filesystem::path HotPath(const xe::gpu::ShaderShareFiles& f) {
          fmt::format("{:08X}.gvhot", f.title_id);
 }
 std::atomic<uint64_t> g_mark_hot{0};   // third number of the mark: used-list size sent/taken
+std::atomic<uint64_t> g_mark_tex{0};   // fourth: texture notes size sent/taken
 void ReadMark(const xe::gpu::ShaderShareFiles& f, uint64_t& xsh, uint64_t& xpso) {
   xsh = xpso = 0;
-  uint64_t hot = 0;
+  uint64_t hot = 0, tex = 0;
   std::ifstream in(MarkPath(f));
-  in >> xsh >> xpso >> hot;
+  in >> xsh >> xpso >> hot >> tex;
   g_mark_hot = hot;
+  g_mark_tex = tex;
 }
 void WriteMark(const xe::gpu::ShaderShareFiles& f, uint64_t xsh, uint64_t xpso) {
   std::ofstream out(MarkPath(f), std::ios::trunc);
-  out << xsh << " " << xpso << " " << g_mark_hot.load() << "\n";
+  out << xsh << " " << xpso << " " << g_mark_hot.load() << " " << g_mark_tex.load() << "\n";
 }
 
 void SendGrown(const xe::gpu::ShaderShareFiles& f, const std::string& base) {
@@ -302,6 +304,23 @@ void SendGrown(const xe::gpu::ShaderShareFiles& f, const std::string& base) {
         any = true;
         g_mark_hot = now_hot;
         XELOGI("Game Vault: shader sharing: sent the used-list ({} KB): {}", file.size() >> 10,
+               std::string(reply.begin(), reply.end()));
+      }
+    }
+  }
+  // The texture notes: only numbers about how each shader reads its textures.
+  auto tex_path = HotPath(f);
+  tex_path.replace_extension(".gvtex");
+  const uint64_t now_tex = FileSize(tex_path);
+  if (now_tex > g_mark_tex.load()) {
+    Bytes file, reply;
+    if (ReadFile(tex_path, file)) {
+      std::string url = fmt::format("{}/api/x360/v1/upload?tid={:08X}&kind=tex&fmt={}", base, f.title_id,
+                                    Hex(f.xpso_header.data(), f.xpso_header.size()));
+      if (Http(url, &file, std::chrono::seconds(20), reply)) {
+        any = true;
+        g_mark_tex = now_tex;
+        XELOGI("Game Vault: shader sharing: sent the texture notes ({} KB): {}", file.size() >> 10,
                std::string(reply.begin(), reply.end()));
       }
     }
@@ -362,24 +381,26 @@ void MergePackageSeed(const xe::gpu::ShaderShareFiles& f) {
 // playing). With them the stored pixel shaders are made for the textures they are used with, much shorter than the
 // general version, and the Xbox driver builds them faster. Only when this console has none for the game: the numbers
 // in the draw setups count in this file's order.
-void TakeTextureNotes(const xe::gpu::ShaderShareFiles& f, const std::string& base) {
+bool TakeTextureNotes(const xe::gpu::ShaderShareFiles& f, const std::string& base) {
   auto path = HotPath(f);
   path.replace_extension(".gvtex");
-  if (FileSize(path) != 0) return;
+  if (FileSize(path) != 0) return false;
   Bytes shared;
   if (!Http(fmt::format("{}/x360/shaders/{}/{:08X}.gvtex", base, Hex(f.xpso_header.data(), f.xpso_header.size()),
                         f.title_id),
             nullptr, std::chrono::seconds(3), shared) ||
       shared.empty() || shared.size() > (4u << 20)) {
-    return;
+    return false;
   }
   for (uint8_t c : shared) {
-    if (!std::isxdigit(c) && c != ' ' && c != '\r' && c != '\n') return;   // (an error page, not the notes)
+    if (!std::isxdigit(c) && c != ' ' && c != '\r' && c != '\n') return false;   // (an error page, not the notes)
   }
   std::ofstream(path, std::ios::trunc | std::ios::binary)
       .write(reinterpret_cast<const char*>(shared.data()), std::streamsize(shared.size()));
   xe::gpu::DxbcShaderTranslator::GvTextureSetupOpenFile(path);
   XELOGI("Game Vault: shader sharing: {:08X} took texture notes of {} KB", f.title_id, shared.size() >> 10);
+  g_mark_tex = FileSize(path);   // (taken, not this console's to send)
+  return true;
 }
 
 void OnTitleStorage(const xe::gpu::ShaderShareFiles& f) {
@@ -418,9 +439,9 @@ void OnTitleStorage(const xe::gpu::ShaderShareFiles& f) {
   if (before[0] <= mark_xsh) mark_xsh = FileSize(f.xsh);
   if (before[1] <= mark_xpso) mark_xpso = FileSize(f.xpso);
   size_t hot_lines = TakeHotList(f, base);
-  TakeTextureNotes(f, base);
+  const bool tex_taken = TakeTextureNotes(f, base);
   if (hot_lines) g_mark_hot = FileSize(HotPath(f));   // (taken, not this console's to send)
-  if (added[0] || added[1] || hot_lines) WriteMark(f, mark_xsh, mark_xpso);
+  if (added[0] || added[1] || hot_lines || tex_taken) WriteMark(f, mark_xsh, mark_xpso);
   XELOGI("Game Vault: shader sharing: {:08X} took {} shaders + {} draw setups + a used-list of {} "
          "from other players ({} ms)",
          f.title_id, added[0], added[1], hot_lines,
