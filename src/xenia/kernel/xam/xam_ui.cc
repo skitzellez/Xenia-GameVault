@@ -13,6 +13,9 @@
 #include "xenia/kernel/xam/xam_ui.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <vector>
 
 #if !XE_PLATFORM_WINRT  // (not used here; the desktop window header pulls in wxWidgets)
 #include "xenia/app/emulator_window.h"
@@ -712,12 +715,31 @@ static bool GameCacheIsFull() {
     return false;
   }
   XELOGI("Game Vault: {} MB free where the games' cache is", free_bytes >> 20);
-  return free_bytes < (200ull << 20);
+  if (free_bytes < (200ull << 20)) {
+    return true;
+  }
+  // The console's own number can be far too high: a Series S said 7.8 GB free and had no room for 100 MB (2027-01-01,
+  // Halo: Reach). Only a write tells, so 160 MB are written and taken away again.
+  const std::filesystem::path probe = kernel_state()->emulator()->game_cache_base() / "gv_space_test.tmp";
+  FILE* file = xe::filesystem::OpenFile(probe, "wb");
+  if (!file) {
+    return false;
+  }
+  const std::vector<uint8_t> block(4 << 20, 0x5A);
+  uint32_t written_mb = 0;
+  while (written_mb < 160 && fwrite(block.data(), 1, block.size(), file) == block.size()) {
+    written_mb += 4;
+  }
+  const bool flushed = fclose(file) == 0;
+  std::error_code ec;
+  xe::filesystem::RemoveFile(probe, ec);
+  XELOGI("Game Vault: a test write there took {} of 160 MB", written_mb);
+  return written_mb < 160 || !flushed;
 }
 const char kStorageFullTitle[] = "Storage Is Full";
 const char kStorageFullDescription[] =
     "This game needs free space to load, and there is none left.\n"
-    "Free up some space on your games drive, then start it again.";
+    "Free up some space on the console or your games drive, then start it again.";
 
 void XamShowDirtyDiscErrorUI_entry(dword_t user_index,
                                    const ppc_context_t& context) {
