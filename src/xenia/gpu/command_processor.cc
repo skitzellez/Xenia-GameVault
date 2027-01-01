@@ -360,7 +360,7 @@ void CommandProcessor::WorkerThreadMain() {
   // Spartan trackers: this is the GPU thread (phase scopes act only here; its CPU time goes in the stall lines)
   xe::spartan::tls_is_gpu_thread = true;
   xe::spartan::gpu_thread_handle.store(xe::spartan::CurrentThreadQueryHandle(), std::memory_order_relaxed);
-  xe::spartan::gpu_phase.store(uint8_t(xe::spartan::GpuPhase::kCommands), std::memory_order_relaxed);
+  xe::spartan::SwitchGpuPhase(uint8_t(xe::spartan::GpuPhase::kCommands));
 
   while (worker_running_) {
     while (!pending_fns_.empty()) {

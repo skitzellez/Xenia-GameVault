@@ -750,10 +750,51 @@ class GraphicsReadyOverlay final : public ui::ImGuiDialog {
  public:
   explicit GraphicsReadyOverlay(ui::ImGuiDrawer* drawer) : ui::ImGuiDialog(drawer) {}
   void Restart() { done_ = {}, gone_ = false, started_ = std::chrono::steady_clock::now(); }
-  bool GvQuiet() override { return gone_ || !gv_perf::hot_total.load(std::memory_order_relaxed); }
+  bool GvQuiet() override {
+    if (gv_perf::preparing.load(std::memory_order_relaxed)) return false;
+    return gone_ || !gv_perf::hot_total.load(std::memory_order_relaxed);
+  }
 
  protected:
+  // The whole screen while the game's start waits for its shaders (emulator.cc, gv_prepare_game).
+  void DrawPreparing(ImGuiIO& io) {
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) gv_perf::prepare_skip.store(true);
+    const uint64_t total = gv_perf::hot_total.load(std::memory_order_relaxed);
+    const uint64_t built = std::min(gv_perf::hot_built.load(std::memory_order_relaxed), total);
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float w = io.DisplaySize.x, h = io.DisplaySize.y, unit = h / 1080.0f;
+    list->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(8, 11, 18, 255));
+    const auto centred = [&](const char* text, float size, float y, ImU32 colour) {
+      const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+      list->AddText(font, size, ImVec2((w - t.x) * 0.5f, y), colour, text);
+    };
+    centred(GvT("Preparing Game"), 54 * unit, 430 * unit, IM_COL32(255, 255, 255, 245));
+    const float bar_w = 720 * unit, bar_h = 10 * unit, x = (w - bar_w) * 0.5f, y = 530 * unit;
+    const float part = total ? float(built) / float(total) : 0.0f;
+    list->AddRectFilled(ImVec2(x, y), ImVec2(x + bar_w, y + bar_h), IM_COL32(255, 255, 255, 38), bar_h * 0.5f);
+    if (part > 0.0f) {
+      list->AddRectFilled(ImVec2(x, y), ImVec2(x + std::max(bar_w * part, bar_h), y + bar_h),
+                          IM_COL32(60, 140, 255, 255), bar_h * 0.5f);
+    }
+    centred(GvT("Loading graphics now so the game runs smoothly"), 27 * unit, 566 * unit, IM_COL32(200, 210, 226, 220));
+    // the A button and "Skip", bottom right
+    const char* skip = GvT("Skip");
+    const float size = 30 * unit;
+    const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, skip);
+    const float right = w - 96 * unit, middle = h - 84 * unit, r = 21 * unit;
+    list->AddText(font, size, ImVec2(right - t.x, middle - t.y * 0.5f), IM_COL32(255, 255, 255, 235), skip);
+    const ImVec2 at(right - t.x - 16 * unit - r, middle);
+    list->AddCircleFilled(at, r, IM_COL32(16, 124, 16, 255), 32);
+    const ImVec2 a = font->CalcTextSizeA(size * 0.9f, FLT_MAX, 0.0f, "A");
+    list->AddText(font, size * 0.9f, ImVec2(at.x - a.x * 0.5f, at.y - a.y * 0.5f), IM_COL32(255, 255, 255, 255), "A");
+  }
+
   void OnDraw(ImGuiIO& io) override {
+    if (gv_perf::preparing.load(std::memory_order_relaxed)) {
+      DrawPreparing(io);
+      return;
+    }
     if (gone_) {
       return;
     }
@@ -4320,8 +4361,27 @@ void GameVaultXeniaApp::EmulatorThread() {
           r.stage[6], r.stage[7], gp::tex_count.load(), gp::tex_mb.load(), r.tex_made, gp::tex_reused.exchange(0), r.tex_gone, gp::upload_wait.count.exchange(0), gp::upload_wait.us.exchange(0) / 1000.0, gp::mem_faults.exchange(0), gp::mem_slow_requests.exchange(0), r.up_count,
           gp::net_demand.exchange(0), gp::net_ahead.exchange(0), gp::net_ahead_used.exchange(0), gp::net_ahead_waits.exchange(0), r.jit, r.jit_ms);
     };
+    const auto hitch_path = std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_hitches.log";
+    std::ofstream(hitch_path, std::ios::trunc)
+        << "at_ms long_ms | idle commands waitregmem awaitgpu query pipeline texture upload swap (ms) | built n ms "
+           "waited n ms | files n ms | code n ms\n";
+    uint64_t hitches_seen = 0;
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
+      if (const uint64_t n = gp::hitches_written.load(std::memory_order_acquire); n != hitches_seen) {
+        std::error_code ec;
+        if (std::filesystem::file_size(hitch_path, ec) < (1u << 20)) {
+          std::ofstream out(hitch_path, std::ios::app);
+          for (uint64_t i = std::max(hitches_seen, n > 200 ? n - 200 : 0); i < n; ++i) {
+            const gp::Hitch& h = gp::hitches[i & 255];
+            out << fmt::format("{} {} |", h.at_ms, h.us / 1000);
+            for (int p = 1; p < 10; ++p) out << ' ' << h.phase_us[p] / 1000;
+            out << fmt::format(" | {} {} {} {} | {} {} | {} {}\n", h.built_now, h.built_now_us / 1000, h.waited,
+                               h.waited_us / 1000, h.files, h.files_us / 1000, h.jit, h.jit_us / 1000);
+          }
+        }
+        hitches_seen = n;
+      }
       auto* presenter = presenter_painting_;
       if (!presenter || !emulator_->is_title_open()) {
         last = 0;

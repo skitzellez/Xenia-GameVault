@@ -36,6 +36,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/config.h"
+#include "xenia/gpu/dxbc_shader_translator.h"
 #include "xenia/gpu/shader_storage.h"
 
 #if __has_include("gv_share_key.h")
@@ -48,6 +49,11 @@ DEFINE_bool(gv_shader_share, true,
             "Game Vault: share Xbox 360 shader records with other players "
             "(take theirs at a game's start, send this console's new ones).",
             "GPU");
+DEFINE_string(gv_shader_share_test, "",
+              "Game Vault test: another list server instead of the real one (\"http://<PC>:<port>\"); sends nothing.",
+              "GPU");
+DEFINE_bool(gv_shader_share_send, true, "Game Vault test: off = take shared records, send none.", "GPU");
+DEFINE_bool(gv_shader_seed, true, "Game Vault test: off = no records from the package either.", "GPU");
 DEFINE_string(gv_shader_share_url, "https://cdn.gamevault.fyi",
               "Game Vault: shader sharing server.", "GPU");
 
@@ -335,6 +341,7 @@ size_t TakeHotList(const xe::gpu::ShaderShareFiles& f, const std::string& base) 
 // that played the game before a bigger seed shipped gets the records it lacks here.
 // (Fall of Cybertron: 352 -> 2,156 pipelines from PSYCHOsmurf / Spartan Test.)
 void MergePackageSeed(const xe::gpu::ShaderShareFiles& f) {
+  if (!cvars::gv_shader_seed) return;
   std::filesystem::path dir = xe::filesystem::GetExecutablePath().parent_path() / "shader_seed";
   size_t added[2] = {0, 0};
   for (int i = 0; i < 2; ++i) {
@@ -351,9 +358,33 @@ void MergePackageSeed(const xe::gpu::ShaderShareFiles& f) {
            f.title_id, added[0], added[1]);
 }
 
+// The shared texture notes (<TID>.gvtex: which textures of each pixel shader are signed or scaled, learned while
+// playing). With them the stored pixel shaders are made for the textures they are used with, much shorter than the
+// general version, and the Xbox driver builds them faster. Only when this console has none for the game: the numbers
+// in the draw setups count in this file's order.
+void TakeTextureNotes(const xe::gpu::ShaderShareFiles& f, const std::string& base) {
+  auto path = HotPath(f);
+  path.replace_extension(".gvtex");
+  if (FileSize(path) != 0) return;
+  Bytes shared;
+  if (!Http(fmt::format("{}/x360/shaders/{}/{:08X}.gvtex", base, Hex(f.xpso_header.data(), f.xpso_header.size()),
+                        f.title_id),
+            nullptr, std::chrono::seconds(3), shared) ||
+      shared.empty() || shared.size() > (4u << 20)) {
+    return;
+  }
+  for (uint8_t c : shared) {
+    if (!std::isxdigit(c) && c != ' ' && c != '\r' && c != '\n') return;   // (an error page, not the notes)
+  }
+  std::ofstream(path, std::ios::trunc | std::ios::binary)
+      .write(reinterpret_cast<const char*>(shared.data()), std::streamsize(shared.size()));
+  xe::gpu::DxbcShaderTranslator::GvTextureSetupOpenFile(path);
+  XELOGI("Game Vault: shader sharing: {:08X} took texture notes of {} KB", f.title_id, shared.size() >> 10);
+}
+
 void OnTitleStorage(const xe::gpu::ShaderShareFiles& f) {
   uint32_t session = ++g_session;
-  std::string base = cvars::gv_shader_share_url;
+  std::string base = cvars::gv_shader_share_test.empty() ? cvars::gv_shader_share_url : cvars::gv_shader_share_test;
   while (!base.empty() && base.back() == '/') base.pop_back();
   if (!cvars::gv_shader_share || base.empty()) {
     MergePackageSeed(f);
@@ -387,6 +418,7 @@ void OnTitleStorage(const xe::gpu::ShaderShareFiles& f) {
   if (before[0] <= mark_xsh) mark_xsh = FileSize(f.xsh);
   if (before[1] <= mark_xpso) mark_xpso = FileSize(f.xpso);
   size_t hot_lines = TakeHotList(f, base);
+  TakeTextureNotes(f, base);
   if (hot_lines) g_mark_hot = FileSize(HotPath(f));   // (taken, not this console's to send)
   if (added[0] || added[1] || hot_lines) WriteMark(f, mark_xsh, mark_xpso);
   XELOGI("Game Vault: shader sharing: {:08X} took {} shaders + {} draw setups + a used-list of {} "
@@ -398,7 +430,7 @@ void OnTitleStorage(const xe::gpu::ShaderShareFiles& f) {
 
   // 2) In the background: send what this console added last time (at once), then what this
   //    game adds now (after 4 minutes, then every 10).
-  if (!kGvShareKey[0]) return;
+  if (!kGvShareKey[0] || !cvars::gv_shader_share_send || !cvars::gv_shader_share_test.empty()) return;
   xe::gpu::ShaderShareFiles copy = f;
   std::thread([copy, base, session]() {
     auto wait = std::chrono::seconds(20);

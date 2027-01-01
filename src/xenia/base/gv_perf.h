@@ -31,6 +31,12 @@ inline std::atomic<uint64_t> file_read_bytes{0};
 // network read-ahead: pieces fetched ahead, of those read by the game, waits on one in flight, pieces read on demand
 // frame times (presenter): longest in the second, frames over 25 ms and over 50 ms
 inline std::atomic<uint64_t> frame_max_us{0}, frames_over_25{0}, frames_over_50{0};
+// Each frame over 50 ms: when (ms since the start), how long, and what was counted during it (gv_hitches.log).
+struct Hitch {
+  uint64_t at_ms, us, phase_us[16], built_now, built_now_us, waited, waited_us, files, files_us, disc_us, jit, jit_us;
+};
+inline Hitch hitches[256];
+inline std::atomic<uint64_t> hitches_written{0};
 inline std::atomic<uint64_t> net_ahead{0}, net_ahead_used{0}, net_ahead_waits{0}, net_demand{0};
 // 1.1.8.485: draws_total never reset (creation threads read it to see a quiet game); pipelines built in the
 // background this second and how many are still waiting in the queue.
@@ -38,6 +44,9 @@ inline std::atomic<uint64_t> draws_total{0}, pipelines_built{0}, pipelines_left{
 // 1.1.8.488: the pipelines on the title's used list (gvhot) and how many are built: the "getting graphics ready"
 // counter on screen (emulator_window.cc)
 inline std::atomic<uint64_t> hot_total{0}, hot_built{0};
+// The Preparing Game screen (emulator.cc holds the game's start, gv_main.cc draws it): the used list is read and its
+// pipelines are queued; the screen is up; the player skips it.
+inline std::atomic<bool> hot_list_ready{false}, preparing{false}, prepare_skip{false};
 // Draws that used the generic pixel shader pipeline while the one for their texture setup was being built.
 inline std::atomic<uint64_t> draws_generic{0};
 inline std::atomic<uint64_t> upload_bytes{0}, draws{0}, draws_skipped{0}, pipelines_queued{0}, pipelines_not_waited{0};

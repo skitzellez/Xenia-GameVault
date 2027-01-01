@@ -26,6 +26,7 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -33,6 +34,8 @@
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/shader.h"
 #include "xenia/gpu/xenos.h"
+
+DECLARE_bool(gv_shader_seed);
 
 namespace xe {
 namespace gpu {
@@ -134,6 +137,7 @@ inline void ClearShaderStorageIfRequested(
 // are built in the background at the start as on any later start.
 inline void SeedShaderStorageFile(const std::filesystem::path& file,
                                   uint32_t title_id) {
+  if (!cvars::gv_shader_seed) return;
   if (title_id && ShaderStorageClearedTitle().load() == title_id) return;
   std::error_code ec;
   if (std::filesystem::exists(file, ec) && std::filesystem::file_size(file, ec) > 0)

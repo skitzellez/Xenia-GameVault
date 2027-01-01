@@ -349,6 +349,7 @@ void PipelineCache::InitializeShaderStorage(
             TranslateShadersForStorage(translations_needed, edram_rov_used);
           },
           pipeline_stored_descriptions)) {
+    xe::gv_perf::hot_list_ready.store(true, std::memory_order_release);
     return;
   }
   shader_storage_file_flush_needed_ = false;
@@ -709,6 +710,7 @@ void PipelineCache::InitializeShaderStorage(
   }
 
   shader_storage_title_id_ = title_id;
+  xe::gv_perf::hot_list_ready.store(true, std::memory_order_release);
 
   // Invoke completion callback if provided (for blocking mode or when no
   // background work was needed). For non-blocking mode with background work,
@@ -3907,6 +3909,7 @@ void PipelineCache::CreationThread(size_t thread_index) {
             xe::gv_perf::hot_total.load(std::memory_order_relaxed)) {
           limit = SIZE_MAX;
         }
+        if (xe::gv_perf::preparing.load(std::memory_order_relaxed)) limit = SIZE_MAX;
         if (thread_index >= limit) {
           // 1.1.8.485: look again now and then: the game may have gone quiet (a loading screen) without anyone
           // notifying.

@@ -17,6 +17,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/gv_perf.h"
+#include "xenia/base/spartan_trace.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/ui/window.h"
@@ -81,6 +82,42 @@ DEFINE_int32(gv_record_frames, 0,
 
 namespace xe {
 namespace ui {
+
+// Game Vault: what was counted during a frame that took over 50 ms, for gv_hitches.log. On the GPU thread (it hands
+// the pictures over), so the time so far of the phase it is in is added first.
+static void GvNoteFrame(uint64_t us) {
+  namespace gp = xe::gv_perf;
+  namespace sp = xe::spartan;
+  if (!sp::tls_is_gpu_thread) return;
+  sp::SwitchGpuPhase(sp::gpu_phase.load(std::memory_order_relaxed));
+  static gp::Hitch last;
+  static uint64_t last_tsc = 0, last_us = 0;
+  const uint64_t tsc = __rdtsc(), now_us = sp::NowUs();
+  gp::Hitch now{};
+  for (int i = 0; i < 16; ++i) now.phase_us[i] = sp::gpu_phase_ticks[i].load(std::memory_order_relaxed);
+  now.built_now = sp::pipelines.now_built.load(), now.waited = sp::pipelines.now_waited.load();
+  now.built_now_us = sp::pipelines.now_translate_us.load() + sp::pipelines.now_driver_us.load();
+  now.waited_us = sp::pipelines.now_wait_us.load();
+  now.files = gp::file_read.count.load(), now.files_us = gp::file_read.us.load();
+  now.jit = gp::jit_compile.count.load(), now.jit_us = gp::jit_compile.us.load();
+  if (last_us && us > 50000 && now_us > last_us) {
+    const double ticks_per_us = double(tsc - last_tsc) / double(now_us - last_us);
+    gp::Hitch h = now;
+    for (int i = 0; i < 16; ++i) h.phase_us[i] = uint64_t(double(now.phase_us[i] - last.phase_us[i]) / ticks_per_us);
+    h.at_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - gp::process_start)
+                           .count());
+    h.us = us;
+    h.built_now -= last.built_now, h.built_now_us -= last.built_now_us;
+    h.waited -= last.waited, h.waited_us -= last.waited_us;
+    h.files -= last.files, h.files_us -= last.files_us;
+    h.jit -= last.jit, h.jit_us -= last.jit_us;
+    const uint64_t n = gp::hitches_written.load(std::memory_order_relaxed);
+    gp::hitches[n & 255] = h;
+    gp::hitches_written.store(n + 1, std::memory_order_release);
+  }
+  last = now, last_tsc = tsc, last_us = now_us;
+}
 
 // Game Vault testing: see gv_record_frames. Called for each new game picture, on the thread that made it.
 static void GvRecordFrame(Presenter& presenter) {
@@ -491,6 +528,7 @@ bool Presenter::RefreshGuestOutput(
       }
       if (us > 25000) xe::gv_perf::frames_over_25.fetch_add(1, std::memory_order_relaxed);
       if (us > 50000) xe::gv_perf::frames_over_50.fetch_add(1, std::memory_order_relaxed);
+      GvNoteFrame(us);
     }
   }
 

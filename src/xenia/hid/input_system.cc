@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/base/gv_perf.h"
 #include "xenia/base/logging.h"
 
 #include <algorithm>
@@ -321,6 +322,10 @@ bool GvPressApply(X_INPUT_STATE* state) {
         gv_press_start = now;
         gv_press_seen = now;
         XELOGI("Game Vault: test presses: {} steps", gv_press_steps.size());
+        std::ofstream(xe::filesystem::GetUserFolder() / "gv_hitches.log", std::ios::app)
+            << "PRESS "
+            << std::chrono::duration_cast<std::chrono::milliseconds>(now - xe::gv_perf::process_start).count() << ' '
+            << text.str().substr(0, 60) << "\n";
       }
     }
   }

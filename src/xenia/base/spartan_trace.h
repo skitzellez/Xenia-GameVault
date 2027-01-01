@@ -73,16 +73,29 @@ inline std::atomic<uint32_t> gpu_read_ptr{0}, gpu_write_ptr{0};
 inline std::atomic<uint32_t> wait_addr{0}, wait_ref{0}, wait_mask{0}, wait_value{0};
 inline std::atomic<bool> wait_is_memory{false};
 
+// Clock ticks the GPU thread spent in each phase since the start (GPU thread writes): a long frame's time by phase.
+inline std::atomic<uint64_t> gpu_phase_ticks[16] = {};
+inline uint64_t gpu_phase_since = 0;
+inline uint8_t SwitchGpuPhase(uint8_t phase) {
+  const uint64_t now = __rdtsc();
+  const uint8_t before = gpu_phase.exchange(phase, std::memory_order_relaxed);
+  if (gpu_phase_since) {
+    gpu_phase_ticks[before & 15].fetch_add(now - gpu_phase_since, std::memory_order_relaxed);
+  }
+  gpu_phase_since = now;
+  return before;
+}
+
 class GpuPhaseScope {
  public:
   explicit GpuPhaseScope(GpuPhase phase) : active_(tls_is_gpu_thread) {
     if (active_) {
-      previous_ = gpu_phase.exchange(uint8_t(phase), std::memory_order_relaxed);
+      previous_ = SwitchGpuPhase(uint8_t(phase));
     }
   }
   ~GpuPhaseScope() {
     if (active_) {
-      gpu_phase.store(previous_, std::memory_order_relaxed);
+      SwitchGpuPhase(previous_);
     }
   }
   GpuPhaseScope(const GpuPhaseScope&) = delete;

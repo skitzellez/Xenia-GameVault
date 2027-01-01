@@ -58,6 +58,7 @@
 #include "xenia/memory.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/imgui_dialog.h"
+#include "xenia/base/gv_perf.h"
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
@@ -89,6 +90,17 @@
 DEFINE_bool(gv_open_zero_on_fault, true,
             "Game Vault: a game that uses a null pointer goes on with the zero page open instead of being ended.",
             "Memory");
+DEFINE_bool(gv_prepare_game, true,
+            "Game Vault: build the shaders the game is known to use before it starts, behind a Preparing Game screen "
+            "(the player can skip it). The rest is built while playing.",
+            "D3D12");
+DEFINE_int32(gv_prepare_game_max_s, 25, "Game Vault: the Preparing Game screen ends after this many seconds.",
+             "D3D12");
+DEFINE_string(gv_test_new_player, "",
+              "Game Vault test: play like somebody who never started this game. Stored shaders, used list and program "
+              "notes go to LocalState\\gvtest\\<this name>; the player's own are not touched. A name ending in '!' "
+              "is emptied at each start.",
+              "General");
 DEFINE_bool(gv_test_restart_hang, false, "Game Vault test: a restarting game never stops.", "General");
 
 DEFINE_double(time_scalar, 1.0,
@@ -203,6 +215,9 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not th
 DECLARE_bool(upnp);
 
 namespace xe {
+namespace cpu {
+extern std::filesystem::path gv_module_cache_root;  // xex_module.cc
+}
 using namespace xe::literals;
 
 Emulator::Emulator(const std::filesystem::path& command_line,
@@ -2583,6 +2598,23 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
         package && package->content_type() ==
                        static_cast<uint32_t>(XContentType::kArcadeTitle);
     config::LoadGameConfig(fmt::format("{:08X}", title_id_.value()), arcade);
+    if (!cvars::gv_test_new_player.empty()) {
+      std::string name = cvars::gv_test_new_player;
+      const bool empty_it = name.back() == '!';
+      if (empty_it) name.pop_back();
+      std::erase_if(name, [](unsigned char c) { return !std::isalnum(c) && c != '-' && c != '_'; });
+      if (!name.empty()) {
+        const auto folder = storage_root_ / "gvtest" / name;
+        std::error_code ec;
+        if (empty_it) std::filesystem::remove_all(folder, ec);
+        xe::filesystem::CreateFolder(folder);
+        set_shader_root(folder);
+        xe::filesystem::CreateFolder(folder / "saves");
+        set_save_root(folder / "saves");
+        cpu::gv_module_cache_root = folder;
+        XELOGI("Game Vault test: new player folder {} ({})", name, empty_it ? "emptied" : "kept");
+      }
+    }
   }
 #endif
 
@@ -2768,10 +2800,36 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     // XeFu's shaders come from the original Xbox game it runs, its own without
     // one.
     const uint32_t storage_title_id = game_config_title_id();
+    xe::gv_perf::hot_list_ready.store(false);
+    xe::gv_perf::hot_built.store(0);
+    xe::gv_perf::hot_total.store(0);
     graphics_system_->InitializeShaderStorage(
         shader_root(), storage_title_id ? storage_title_id : title_id_.value(),
         false, [this]() { on_shader_storage_initialization(true); },
         [this]() { on_shader_storage_initialization(false); });
+    if (cvars::gv_prepare_game && cvars::gv_prepare_game_max_s > 0) {
+      // Game Vault: the list is read and its shaders are translated on the GPU thread, then the builders make the
+      // pipelines. Nothing of the game runs yet, so they have every core.
+      namespace gp = xe::gv_perf;
+      const auto from = std::chrono::steady_clock::now();
+      const auto seconds = [&from]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+      };
+      const double max_s = double(cvars::gv_prepare_game_max_s);
+      gp::prepare_skip.store(false);
+      gp::preparing.store(true);
+      while (!gp::hot_list_ready.load(std::memory_order_acquire) && !gp::prepare_skip && seconds() < max_s) {
+        xe::threading::Sleep(std::chrono::milliseconds(20));
+      }
+      const double listed = seconds();
+      while (gp::hot_list_ready.load(std::memory_order_acquire) && gp::hot_built.load() < gp::hot_total.load() &&
+             !gp::prepare_skip && seconds() < max_s) {
+        xe::threading::Sleep(std::chrono::milliseconds(20));
+      }
+      gp::preparing.store(false);
+      XELOGI("Game Vault: prepared {} of {} shaders in {:.1f} s (list after {:.1f} s){}", gp::hot_built.load(),
+             gp::hot_total.load(), seconds(), listed, gp::prepare_skip ? ", skipped by the player" : "");
+    }
   }
 
   auto main_thread = kernel_state_->LaunchModule(module);
