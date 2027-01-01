@@ -378,8 +378,10 @@ void PipelineCache::InitializeShaderStorage(
       }
     }
   }
-  // Game Vault: a used-list pipeline with the generic pixel shader is left out of the used list when the same
-  // pipeline built for a known texture setup is on it too (that one is used now; the generic one is only a fallback).
+  // Game Vault: a used-list pipeline with the generic pixel shader goes to the end of the used list when the same
+  // pipeline built for a known texture setup is on it too. Left out before 1.1.8.900, but the game's first draw with it
+  // comes before its textures' setup is known and uses the generic one: every shader freeze left in Halo: Reach with a
+  // full list (12-31) was one of these.
   size_t gv_generic_dropped = 0;
   {
     const uint64_t bits = GvTextureSetupBits();
@@ -397,7 +399,11 @@ void PipelineCache::InitializeShaderStorage(
       }
     }
     for (uint64_t hash : generic_of_hot_specialised) {
-      gv_generic_dropped += gv_hot_list.erase(hash);
+      auto it = gv_hot_list.find(hash);
+      if (it != gv_hot_list.end()) {
+        it->second += uint32_t(gv_hot_list.size());   // behind all others, in their own order
+        ++gv_generic_dropped;
+      }
     }
     if (gv_generic_dropped) {
       // Keep the order numbers dense (they index gv_hot_by_order_).
@@ -412,7 +418,7 @@ void PipelineCache::InitializeShaderStorage(
       }
     }
   }
-  XELOGI("Game Vault: {} generic pipelines left off the used list (built for their texture setup instead)",
+  XELOGI("Game Vault: {} generic pipelines at the end of the used list (built for their texture setup first)",
          gv_generic_dropped);
   gv_have_hot_list_ = !gv_hot_list.empty();
   gv_hot_by_order_.assign(gv_hot_list.size(), nullptr);
@@ -4298,6 +4304,7 @@ bool PipelineCache::GvBuildPipelineNow(void* handle, bool must_wait) {
   // Spartan Test trackers: which pipeline the GPU thread is on, for the freeze reports.
   uint64_t spartan_vs = 0, spartan_ps = 0;
   SpartanShaderHashes(pipeline, spartan_vs, spartan_ps);
+  const uint64_t gv_wait_from = xe::spartan::NowUs();
   if (!pipeline->gv_claimed.test_and_set()) {
     const uint64_t spartan_start = xe::spartan::NowUs();
     xe::spartan::gpu_pipeline_current.Write(spartan_start, spartan_vs, spartan_ps);
@@ -4378,6 +4385,17 @@ bool PipelineCache::GvBuildPipelineNow(void* handle, bool must_wait) {
              "{:016X} PS {:016X}",
              spartan_us / 1000, spartan_vs, spartan_ps);
     }
+  }
+  // A pause a player can see, and why: a pipeline this title's used list has was still being built, one it has not is
+  // new to us (or known with another texture setup only).
+  if (const uint64_t ms = (xe::spartan::NowUs() - gv_wait_from) / 1000; ms >= 30) {
+    const auto* ps = pipeline->description.pixel_shader;
+    const auto* vs = pipeline->description.vertex_shader;
+    XELOGI("Game Vault: play waited {} ms for VS {:016X} {:X} PS {:016X} {:X}: {}, texture setup {}, {} of {} listed ones built",
+           ms, spartan_vs, vs ? vs->modification() : 0, spartan_ps, ps ? ps->modification() : 0,
+           pipeline->gv_hot ? "on the list" : "NOT on the list",
+           ps && (ps->modification() & GvTextureSetupBits()) ? "known" : "not known",
+           xe::gv_perf::hot_built.load(std::memory_order_relaxed), xe::gv_perf::hot_total.load(std::memory_order_relaxed));
   }
   return pipeline->state.load(std::memory_order_acquire) != nullptr;
 }
