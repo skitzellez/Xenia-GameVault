@@ -19,6 +19,7 @@
 #include "xenia/base/gv_perf.h"
 #include "xenia/base/spartan_trace.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/platform_win.h"
 #include "xenia/base/platform.h"
 #include "xenia/ui/window.h"
 
@@ -99,6 +100,13 @@ static void GvNoteFrame(uint64_t us) {
   now.built_now_us = sp::pipelines.now_translate_us.load() + sp::pipelines.now_driver_us.load();
   now.waited_us = sp::pipelines.now_wait_us.load();
   now.files = gp::file_read.count.load(), now.files_us = gp::file_read.us.load();
+  {
+    FILETIME made, ended, kernel, user;   // (moves in steps of 15.6 ms: good enough for frames over 50 ms)
+    if (GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user)) {
+      now.cpu_us = ((uint64_t(kernel.dwHighDateTime) << 32 | kernel.dwLowDateTime) +
+                    (uint64_t(user.dwHighDateTime) << 32 | user.dwLowDateTime)) / 10;
+    }
+  }
   now.jit = gp::jit_compile.count.load(), now.jit_us = gp::jit_compile.us.load();
   if (last_us && us > 50000 && now_us > last_us) {
     const double ticks_per_us = double(tsc - last_tsc) / double(now_us - last_us);
@@ -108,6 +116,7 @@ static void GvNoteFrame(uint64_t us) {
                            std::chrono::steady_clock::now() - gp::process_start)
                            .count());
     h.us = us;
+    h.cpu_us -= last.cpu_us;
     h.built_now -= last.built_now, h.built_now_us -= last.built_now_us;
     h.waited -= last.waited, h.waited_us -= last.waited_us;
     h.files -= last.files, h.files_us -= last.files_us;

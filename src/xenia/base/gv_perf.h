@@ -33,7 +33,7 @@ inline std::atomic<uint64_t> file_read_bytes{0};
 inline std::atomic<uint64_t> frame_max_us{0}, frames_over_25{0}, frames_over_50{0};
 // Each frame over 50 ms: when (ms since the start), how long, and what was counted during it (gv_hitches.log).
 struct Hitch {
-  uint64_t at_ms, us, phase_us[16], built_now, built_now_us, waited, waited_us, files, files_us, disc_us, jit, jit_us;
+  uint64_t at_ms, us, phase_us[16], built_now, built_now_us, waited, waited_us, files, files_us, cpu_us, jit, jit_us;
 };
 inline Hitch hitches[256];
 inline std::atomic<uint64_t> hitches_written{0};

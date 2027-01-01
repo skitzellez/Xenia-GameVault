@@ -10,8 +10,13 @@
 #include <cstdint>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/dxbc_shader_translator.h"
+
+DEFINE_bool(gv_small_memexport, true,
+            "Game Vault: make the shaders that write to memory much smaller, so the console builds them faster.",
+            "GPU");
 
 namespace xe {
 namespace gpu {
@@ -84,6 +89,159 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
             dxbc::Src::LU(8, 16, 17, 0),
             dxbc::Src::R(system_temp_memexport_address_, dxbc::Src::kZZZZ));
 
+  if (cvars::gv_small_memexport) {
+    // Game Vault: one packing routine for every format, driven by the widths,
+    // instead of a copy of it per format. Halo 3's memory export shaders took
+    // the Xbox driver up to 31 s each because of the copies.
+    // temp.w = 0 nothing to convert, 1 integer formats, 2 float16 formats.
+    uint32_t widths_temp = PushSystemTemp();
+    uint32_t offsets_temp = PushSystemTemp();
+    a_.OpMov(dxbc::Dest::R(temp, 0b1000), dxbc::Src::LU(0));
+    a_.OpMov(dxbc::Dest::R(widths_temp), dxbc::Src::LU(0));
+    a_.OpMov(dxbc::Dest::R(offsets_temp), dxbc::Src::LU(0));
+    a_.OpSwitch(dxbc::Src::R(temp, dxbc::Src::kXXXX));
+    auto pack_case = [&](std::initializer_list<xenos::ColorFormat> formats,
+                         uint32_t size_log2, uint32_t kind, uint32_t w0 = 0,
+                         uint32_t w1 = 0, uint32_t w2 = 0, uint32_t w3 = 0) {
+      for (xenos::ColorFormat format : formats) {
+        a_.OpCase(dxbc::Src::LU(uint32_t(format)));
+      }
+      if (w0) {
+        a_.OpMov(dxbc::Dest::R(widths_temp), dxbc::Src::LU(w0, w1, w2, w3));
+        a_.OpMov(dxbc::Dest::R(offsets_temp),
+                 dxbc::Src::LU(0, w0, w0 + w1, w0 + w1 + w2));
+      }
+      a_.OpMov(dxbc::Dest::R(temp, 0b1001),
+               dxbc::Src::LU(size_log2, 0, 0, kind));
+      a_.OpBreak();
+    };
+    using CF = xenos::ColorFormat;
+    pack_case({CF::k_8, CF::k_8_A, CF::k_8_B}, 0, 1, 8);
+    pack_case({CF::k_1_5_5_5}, 1, 1, 5, 5, 5, 1);
+    pack_case({CF::k_5_6_5}, 1, 1, 5, 6, 5);
+    pack_case({CF::k_6_5_5}, 1, 1, 5, 5, 6);
+    pack_case({CF::k_8_8_8_8, CF::k_8_8_8_8_A, CF::k_8_8_8_8_AS_16_16_16_16}, 2,
+              1, 8, 8, 8, 8);
+    pack_case({CF::k_2_10_10_10, CF::k_2_10_10_10_AS_16_16_16_16}, 2, 1, 10, 10,
+              10, 2);
+    pack_case({CF::k_8_8}, 1, 1, 8, 8);
+    pack_case({CF::k_4_4_4_4}, 1, 1, 4, 4, 4, 4);
+    pack_case({CF::k_10_11_11, CF::k_10_11_11_AS_16_16_16_16}, 2, 1, 11, 11,
+              10);
+    pack_case({CF::k_11_11_10, CF::k_11_11_10_AS_16_16_16_16}, 2, 1, 10, 11,
+              11);
+    pack_case({CF::k_16}, 1, 1, 16);
+    pack_case({CF::k_16_16}, 2, 1, 16, 16);
+    pack_case({CF::k_16_16_16_16}, 3, 1, 16, 16, 16, 16);
+    pack_case({CF::k_16_FLOAT}, 1, 2);
+    pack_case({CF::k_16_16_FLOAT}, 2, 2);
+    pack_case({CF::k_16_16_16_16_FLOAT}, 3, 2);
+    // Already in eM#.
+    pack_case({CF::k_32_FLOAT}, 2, 0);
+    pack_case({CF::k_32_32_FLOAT}, 3, 0);
+    pack_case({CF::k_32_32_32_32_FLOAT}, 4, 0);
+    a_.OpDefault();
+    a_.OpMov(dxbc::Dest::R(temp, 0b0001), dxbc::Src::LU(UINT32_MAX));
+    a_.OpBreak();
+    a_.OpEndSwitch();
+
+    auto for_each_eM = [&](auto&& fn) {
+      uint8_t remaining = export_eM;
+      uint32_t index;
+      while (xe::bit_scan_forward(remaining, &index)) {
+        remaining &= ~(uint8_t(1) << index);
+        fn(system_temps_memexport_data_[index]);
+      }
+    };
+
+    uint32_t kind_temp = PushSystemTemp();
+    dxbc::Src kind_src(dxbc::Src::R(kind_temp, dxbc::Src::kXXXX));
+    a_.OpIEq(dxbc::Dest::R(kind_temp, 0b0001),
+             dxbc::Src::R(temp, dxbc::Src::kWWWW), dxbc::Src::LU(1));
+    a_.OpIf(true, kind_src);
+    {
+      dxbc::Src is_signed(dxbc::Src::R(temp, dxbc::Src::kYYYY));
+      dxbc::Src is_integer(dxbc::Src::R(temp, dxbc::Src::kZZZZ));
+      uint32_t scale_temp = PushSystemTemp();
+      uint32_t low_temp = PushSystemTemp();
+      uint32_t high_temp = PushSystemTemp();
+      uint32_t work_temp = PushSystemTemp();
+      dxbc::Dest scale_dest(dxbc::Dest::R(scale_temp));
+      dxbc::Src scale_src(dxbc::Src::R(scale_temp));
+      // The largest value: 2^(width - 1) - 1 if signed, 2^width - 1 if not.
+      // Components with a width of 0 are never packed.
+      a_.OpIAdd(scale_dest, dxbc::Src::R(widths_temp), -is_signed);
+      a_.OpIShL(scale_dest, dxbc::Src::LU(1), scale_src);
+      a_.OpIAdd(scale_dest, scale_src, dxbc::Src::LI(-1));
+      a_.OpUToF(scale_dest, scale_src);
+      // Range: integers -1 - max (or 0) to max, normalized -1 (or 0) to 1.
+      a_.OpAdd(dxbc::Dest::R(low_temp), dxbc::Src::LF(-1.0f), -scale_src);
+      a_.OpMovC(dxbc::Dest::R(low_temp), is_integer, dxbc::Src::R(low_temp),
+                dxbc::Src::LF(-1.0f));
+      a_.OpMovC(dxbc::Dest::R(low_temp), is_signed, dxbc::Src::R(low_temp),
+                dxbc::Src::LF(0.0f));
+      a_.OpMovC(dxbc::Dest::R(high_temp), is_integer, scale_src,
+                dxbc::Src::LF(1.0f));
+      // A signed 1-bit normalized component isn't scaled.
+      a_.OpMax(scale_dest, scale_src, dxbc::Src::LF(1.0f));
+      a_.OpMovC(scale_dest, is_integer, dxbc::Src::LF(1.0f), scale_src);
+      for_each_eM([&](uint32_t eM) {
+        dxbc::Dest eM_dest(dxbc::Dest::R(eM));
+        dxbc::Src eM_src(dxbc::Src::R(eM));
+        // NaN to 0.
+        a_.OpNE(dxbc::Dest::R(work_temp), eM_src, eM_src);
+        a_.OpMovC(eM_dest, dxbc::Src::R(work_temp), dxbc::Src::LF(0.0f),
+                  eM_src);
+        a_.OpMax(eM_dest, dxbc::Src::R(low_temp), eM_src);
+        a_.OpMin(eM_dest, dxbc::Src::R(high_temp), eM_src);
+        a_.OpMul(eM_dest, eM_src, scale_src);
+        // Add 0.5 with the sign of the value and truncate. No unsigned value
+        // here is over 65535, so the signed conversion is right for both.
+        a_.OpBFI(dxbc::Dest::R(work_temp), dxbc::Src::LU(31), dxbc::Src::LU(0),
+                 dxbc::Src::LF(0.5f), eM_src);
+        a_.OpAdd(eM_dest, eM_src, dxbc::Src::R(work_temp));
+        a_.OpFToI(eM_dest, eM_src);
+      });
+      // Release scale_temp, low_temp, high_temp and work_temp.
+      PopSystemTemp(4);
+    }
+    a_.OpEndIf();
+
+    a_.OpIEq(dxbc::Dest::R(kind_temp, 0b0001),
+             dxbc::Src::R(temp, dxbc::Src::kWWWW), dxbc::Src::LU(2));
+    a_.OpIf(true, kind_src);
+    for_each_eM([&](uint32_t eM) { Float32ToF16ExtendedRange(eM, 0b1111); });
+    a_.OpEndIf();
+
+    // 4 x 16 bits and the float16 formats: two halves in each of eM#.xy.
+    a_.OpIEq(dxbc::Dest::R(kind_temp, 0b0010),
+             dxbc::Src::R(temp, dxbc::Src::kXXXX), dxbc::Src::LU(3));
+    a_.OpAnd(dxbc::Dest::R(kind_temp, 0b0010),
+             dxbc::Src::R(kind_temp, dxbc::Src::kYYYY),
+             dxbc::Src::R(temp, dxbc::Src::kWWWW));
+    a_.OpOr(dxbc::Dest::R(kind_temp, 0b0001), kind_src,
+            dxbc::Src::R(kind_temp, dxbc::Src::kYYYY));
+    a_.OpIf(true, kind_src);
+    for_each_eM([&](uint32_t eM) {
+      a_.OpBFI(dxbc::Dest::R(eM, 0b0011), dxbc::Src::LU(16), dxbc::Src::LU(16),
+               dxbc::Src::R(eM, 0b1101), dxbc::Src::R(eM, 0b1000));
+    });
+    a_.OpElse();
+    a_.OpIf(true, dxbc::Src::R(temp, dxbc::Src::kWWWW));
+    for_each_eM([&](uint32_t eM) {
+      // Inserting 0 bits leaves the value as it is.
+      for (uint32_t i = 1; i < 4; ++i) {
+        a_.OpBFI(dxbc::Dest::R(eM, 0b0001),
+                 dxbc::Src::R(widths_temp).Select(i),
+                 dxbc::Src::R(offsets_temp).Select(i),
+                 dxbc::Src::R(eM).Select(i), dxbc::Src::R(eM, dxbc::Src::kXXXX));
+      }
+    });
+    a_.OpEndIf();
+    a_.OpEndIf();
+    // Release widths_temp, offsets_temp and kind_temp.
+    PopSystemTemp(3);
+  } else {
   // Perform format packing.
   // After the switch, temp.x must contain log2 of the number of bytes in an
   // element, of UINT32_MAX if the format is unknown.
@@ -563,6 +721,7 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
   }
   // Close the color format switch.
   a_.OpEndSwitch();
+  }
 
   dxbc::Src element_size_src(dxbc::Src::R(temp, dxbc::Src::kXXXX));
 

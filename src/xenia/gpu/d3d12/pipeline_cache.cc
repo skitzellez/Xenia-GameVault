@@ -108,6 +108,9 @@ DEFINE_bool(d3d12_tessellation_wireframe, false,
 DECLARE_bool(gv_fixed16_dual_source_alpha);
 DECLARE_bool(snorm16_render_target_full_range);
 
+DEFINE_bool(gv_no_double_builds, true,
+            "Game Vault: two builder threads never make the same shader at the same time.", "GPU");
+
 namespace xe {
 namespace gpu {
 namespace d3d12 {
@@ -3841,6 +3844,12 @@ void SpartanShaderHashes(const PipelineT* pipeline, uint64_t& vs, uint64_t& ps) 
 
 }  // namespace
 
+// The shader that decides what the driver has to do for a pipeline.
+static const void* GvDriverShader(const auto& description) {
+  return description.pixel_shader ? static_cast<const void*>(description.pixel_shader)
+                                  : static_cast<const void*>(description.vertex_shader);
+}
+
 void PipelineCache::CreationThread(size_t thread_index) {
   // Spartan Test trackers (PSYCHOsmurf / Spartan Test): this builder's CPU time for the stall and freeze reports.
   if (thread_index < size_t(xe::spartan::kBuilderSlots)) {
@@ -3976,8 +3985,38 @@ void PipelineCache::CreationThread(size_t thread_index) {
           gv_lookahead_waiting_ = false;
         }
       } else {
-        pipeline_to_create = creation_queue_.top();
-        creation_queue_.pop();
+        // Game Vault: pass over pipelines whose shader another builder is on right now: built at the same time each
+        // costs the full price, afterwards almost nothing (Halo 3: 0.54 s three times over).
+        constexpr size_t kLookPast = 64;
+        std::array<Pipeline*, kLookPast> passed;
+        size_t passed_count = 0;
+        while (!creation_queue_.empty()) {
+          Pipeline* candidate = creation_queue_.top();
+          const void* shader = GvDriverShader(candidate->description);
+          const bool taken = cvars::gv_no_double_builds && thread_index < gv_in_hand_.size() &&
+                             std::find(gv_in_hand_.begin(), gv_in_hand_.end(), shader) != gv_in_hand_.end();
+          if (!taken) {
+            pipeline_to_create = candidate;
+            creation_queue_.pop();
+            break;
+          }
+          if (passed_count == kLookPast) {
+            break;
+          }
+          passed[passed_count++] = candidate;
+          creation_queue_.pop();
+        }
+        for (size_t i = 0; i < passed_count; ++i) {
+          creation_queue_.push(passed[i]);
+        }
+        if (!pipeline_to_create) {
+          // Everything near the top waits for a shader in the works.
+          creation_request_cond_.wait_for(lock, std::chrono::milliseconds(5));
+          continue;
+        }
+      }
+      if (thread_index < gv_in_hand_.size()) {
+        gv_in_hand_[thread_index] = GvDriverShader(pipeline_to_create->description);
       }
       ++creation_threads_busy_;
     }
@@ -3986,6 +4025,9 @@ void PipelineCache::CreationThread(size_t thread_index) {
       // The GPU thread needed it first and has it.
       std::lock_guard<xe_mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
+      if (thread_index < gv_in_hand_.size()) {
+        gv_in_hand_[thread_index] = nullptr;
+      }
       continue;
     }
 
@@ -4058,6 +4100,9 @@ void PipelineCache::CreationThread(size_t thread_index) {
     {
       std::lock_guard<xe_mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
+      if (thread_index < gv_in_hand_.size()) {
+        gv_in_hand_[thread_index] = nullptr;
+      }
       xe::gv_perf::pipelines_left.store(creation_queue_.size(), std::memory_order_relaxed);
     }
   }

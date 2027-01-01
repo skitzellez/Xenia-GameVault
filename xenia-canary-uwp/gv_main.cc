@@ -4364,7 +4364,7 @@ void GameVaultXeniaApp::EmulatorThread() {
     const auto hitch_path = std::filesystem::path(xe::to_path(UWP::GetLocalState())) / "gv_hitches.log";
     std::ofstream(hitch_path, std::ios::trunc)
         << "at_ms long_ms | idle commands waitregmem awaitgpu query pipeline texture upload swap (ms) | built n ms "
-           "waited n ms | files n ms | code n ms\n";
+           "waited n ms | files n ms | code n ms | gpu thread on a core ms\n";
     uint64_t hitches_seen = 0;
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -4376,8 +4376,8 @@ void GameVaultXeniaApp::EmulatorThread() {
             const gp::Hitch& h = gp::hitches[i & 255];
             out << fmt::format("{} {} |", h.at_ms, h.us / 1000);
             for (int p = 1; p < 10; ++p) out << ' ' << h.phase_us[p] / 1000;
-            out << fmt::format(" | {} {} {} {} | {} {} | {} {}\n", h.built_now, h.built_now_us / 1000, h.waited,
-                               h.waited_us / 1000, h.files, h.files_us / 1000, h.jit, h.jit_us / 1000);
+            out << fmt::format(" | {} {} {} {} | {} {} | {} {} | {}\n", h.built_now, h.built_now_us / 1000, h.waited,
+                               h.waited_us / 1000, h.files, h.files_us / 1000, h.jit, h.jit_us / 1000, h.cpu_us / 1000);
           }
         }
         hitches_seen = n;

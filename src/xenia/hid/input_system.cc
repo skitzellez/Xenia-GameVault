@@ -282,6 +282,10 @@ bool GvPressParse(const std::string& text, std::vector<GvPressStep>& steps) {
         size_t plus = name.find('+', from);
         std::string part = name.substr(from, plus == std::string::npos ? std::string::npos : plus - from);
         bool found = false;
+        if (part == "lt" || part == "rt") {
+          (part == "lt" ? step.lt : step.rt) = 255;
+          found = true;
+        }
         for (const auto& n : kNames) {
           if (part == n.name) {
             step.buttons |= n.mask;

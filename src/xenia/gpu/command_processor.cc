@@ -34,6 +34,12 @@
 
 #define XE_ENABLE_GPU_REG_WRITE_LOGGING 1
 #endif
+DEFINE_int32(gv_gpu_thread_priority, 1,
+             "Game Vault: priority of the thread that runs the game's graphics commands: 0 normal, 1 above normal, "
+             "2 highest. At normal the six emulated processors, when all are busy, kept it off a core for 50-80 ms "
+             "now and then (one long frame).",
+             "GPU");
+
 DEFINE_bool(
     log_guest_driven_gpu_register_written_values, false,
     "Only does anything in debug builds, if set will log every write to a gpu "
@@ -361,6 +367,9 @@ void CommandProcessor::WorkerThreadMain() {
   xe::spartan::tls_is_gpu_thread = true;
   xe::spartan::gpu_thread_handle.store(xe::spartan::CurrentThreadQueryHandle(), std::memory_order_relaxed);
   xe::spartan::SwitchGpuPhase(uint8_t(xe::spartan::GpuPhase::kCommands));
+  if (cvars::gv_gpu_thread_priority > 0) {
+    xe::threading::Thread::GetCurrentThread()->set_priority(std::min(cvars::gv_gpu_thread_priority, 2));
+  }
 
   while (worker_running_) {
     while (!pending_fns_.empty()) {

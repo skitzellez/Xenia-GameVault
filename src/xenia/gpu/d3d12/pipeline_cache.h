@@ -11,6 +11,7 @@
 #define XENIA_GPU_D3D12_PIPELINE_CACHE_H_
 
 #include <filesystem>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -496,6 +497,9 @@ class PipelineCache {
   // a pipeline is dequeued (the completion event can't be triggered before this
   // is zero). Protected with creation_request_lock_.
   size_t creation_threads_busy_ = 0;
+  // Game Vault: the shader each builder has in hand (its pixel shader, or the vertex shader without one; under
+  // creation_request_lock_). The driver builds a shader once: others with the same one wait and are nearly free then.
+  std::array<const void*, 32> gv_in_hand_{};
   // Manual-reset event set when the last queued pipeline is created and there
   // are no more pipelines to create. This is triggered by the thread creating
   // the last pipeline.
