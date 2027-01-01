@@ -758,6 +758,7 @@ class GraphicsReadyOverlay final : public ui::ImGuiDialog {
  protected:
   // The whole screen while the game's start waits for its shaders (emulator.cc, gv_prepare_game).
   void DrawPreparing(ImGuiIO& io) {
+    gv_perf::prepare_drawn.fetch_add(1, std::memory_order_relaxed);
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) gv_perf::prepare_skip.store(true);
     const uint64_t total = gv_perf::hot_total.load(std::memory_order_relaxed);
     const uint64_t built = std::min(gv_perf::hot_built.load(std::memory_order_relaxed), total);

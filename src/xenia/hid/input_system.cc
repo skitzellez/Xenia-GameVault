@@ -37,10 +37,11 @@
 #include "xenia/hid/portal/virtual_portal.h"
 #endif
 
+DECLARE_string(gv_test_new_player);
+
 namespace xe {
 namespace hid {
 
-DECLARE_string(gv_test_new_player);
 DEFINE_bool(vibration, true, "Toggle controller vibration.", "HID");
 
 DEFINE_double(left_stick_deadzone_percentage, 0.0,
@@ -451,7 +452,7 @@ X_RESULT InputSystem::GetStateForUI(uint32_t user_index, uint32_t flags,
   }
   if (user_index == 0) {
     if (connected_driver) {
-      if (!cvars::gv_test_new_player.empty()) {
+      if (!::cvars::gv_test_new_player.empty()) {
         // A stutter test plays by itself: a real controller (left on, a drifting stick) must not join in.
         std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
       }

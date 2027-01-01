@@ -47,6 +47,7 @@ inline std::atomic<uint64_t> hot_total{0}, hot_built{0};
 // The Preparing Game screen (emulator.cc holds the game's start, gv_main.cc draws it): the used list is read and its
 // pipelines are queued; the screen is up; the player skips it.
 inline std::atomic<bool> hot_list_ready{false}, preparing{false}, prepare_skip{false};
+inline std::atomic<uint32_t> prepare_drawn{0};   // pictures of that screen made so far
 // Draws that used the generic pixel shader pipeline while the one for their texture setup was being built.
 inline std::atomic<uint64_t> draws_generic{0};
 inline std::atomic<uint64_t> upload_bytes{0}, draws{0}, draws_skipped{0}, pipelines_queued{0}, pipelines_not_waited{0};

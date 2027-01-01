@@ -2451,6 +2451,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
         result = PrepareLaunch(path, module_path);
       });
   if (XFAILED(result)) {
+    xe::gv_perf::preparing.store(false);
     return result;
   }
 
@@ -2462,6 +2463,30 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
     module->xex_module()->PrecompileDiscoveredFunctions();
     module->xex_module()->PrecompileStaticInitializers();
     module->xex_module()->GvPrecompileUsedFunctions();
+  }
+
+  if (xe::gv_perf::preparing.load()) {
+    // Game Vault: the list is read and its shaders are translated on the GPU thread, then the builders make the
+    // pipelines. Nothing of the game runs yet, so they have every core. Not on the UI thread: that draws the screen
+    // and sees the player's Skip.
+    namespace gp = xe::gv_perf;
+    const auto from = std::chrono::steady_clock::now();
+    const auto seconds = [&from]() {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    const double max_s = double(cvars::gv_prepare_game_max_s);
+    while (!gp::hot_list_ready.load(std::memory_order_acquire) && !gp::prepare_skip && seconds() < max_s) {
+      xe::threading::Sleep(std::chrono::milliseconds(20));
+    }
+    const double listed = seconds();
+    while (gp::hot_list_ready.load(std::memory_order_acquire) && gp::hot_built.load() < gp::hot_total.load() &&
+           !gp::prepare_skip && seconds() < max_s) {
+      xe::threading::Sleep(std::chrono::milliseconds(20));
+    }
+    gp::preparing.store(false);
+    XELOGI("Game Vault: prepared {} of {} shaders in {:.1f} s (list after {:.1f} s){}, its screen drawn {} times",
+           gp::hot_built.load(), gp::hot_total.load(), seconds(), listed,
+           gp::prepare_skip ? ", skipped by the player" : "", gp::prepare_drawn.load());
   }
 
   // Drops only the launch suspend, so a debugger break still holds.
@@ -2803,33 +2828,16 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     xe::gv_perf::hot_list_ready.store(false);
     xe::gv_perf::hot_built.store(0);
     xe::gv_perf::hot_total.store(0);
+    if (cvars::gv_prepare_game && cvars::gv_prepare_game_max_s > 0) {
+      // Game Vault: CompleteLaunch waits for them, off this thread (it draws the Preparing Game screen).
+      xe::gv_perf::prepare_skip.store(false);
+      xe::gv_perf::prepare_drawn.store(0);
+      xe::gv_perf::preparing.store(true);
+    }
     graphics_system_->InitializeShaderStorage(
         shader_root(), storage_title_id ? storage_title_id : title_id_.value(),
         false, [this]() { on_shader_storage_initialization(true); },
         [this]() { on_shader_storage_initialization(false); });
-    if (cvars::gv_prepare_game && cvars::gv_prepare_game_max_s > 0) {
-      // Game Vault: the list is read and its shaders are translated on the GPU thread, then the builders make the
-      // pipelines. Nothing of the game runs yet, so they have every core.
-      namespace gp = xe::gv_perf;
-      const auto from = std::chrono::steady_clock::now();
-      const auto seconds = [&from]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
-      };
-      const double max_s = double(cvars::gv_prepare_game_max_s);
-      gp::prepare_skip.store(false);
-      gp::preparing.store(true);
-      while (!gp::hot_list_ready.load(std::memory_order_acquire) && !gp::prepare_skip && seconds() < max_s) {
-        xe::threading::Sleep(std::chrono::milliseconds(20));
-      }
-      const double listed = seconds();
-      while (gp::hot_list_ready.load(std::memory_order_acquire) && gp::hot_built.load() < gp::hot_total.load() &&
-             !gp::prepare_skip && seconds() < max_s) {
-        xe::threading::Sleep(std::chrono::milliseconds(20));
-      }
-      gp::preparing.store(false);
-      XELOGI("Game Vault: prepared {} of {} shaders in {:.1f} s (list after {:.1f} s){}", gp::hot_built.load(),
-             gp::hot_total.load(), seconds(), listed, gp::prepare_skip ? ", skipped by the player" : "");
-    }
   }
 
   auto main_thread = kernel_state_->LaunchModule(module);
